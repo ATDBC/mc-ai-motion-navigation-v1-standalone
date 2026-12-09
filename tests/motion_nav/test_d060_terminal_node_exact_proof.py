@@ -1,6 +1,8 @@
 """D060 proves an equality terminal without keeping selection-only facts."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import math
 import unittest
@@ -131,14 +133,9 @@ def _admit_equal_terminal(
     world = _world(revision, unknown_z)
     goal = _goal(target_z)
     goal_node = SurfaceNodeId(0, unknown_z - 1, -60, 0)
-    graph = build_surface_graph(
-        world.view(),
-        KnownMapBounds(
+    graph = build_surface_graph(world.view(), KnownMapBounds(
             0, 0, -60, -60, start_z, goal_node.column_z, False,
-        ),
-        ordinary_profile(),
-        step_profile(),
-    )
+        ), ordinary_profile(), ActionProfiles({'step': step_profile()}))
     request = SurfacePlanningRequest(
         revision,
         f"d060-request-{revision}",
@@ -190,6 +187,42 @@ def _snapshot(sequence: int, z: float):
 
 
 class D060TerminalNodeExactProofTests(unittest.TestCase):
+    def test_terminal_reference_at_penultimate_point_keeps_a_positive_walk_leg(self):
+        world = _world(1, 9)
+        graph = build_surface_graph(world.view(), KnownMapBounds(
+            0, 0, -60, -60, 5, 8, False,
+        ), ordinary_profile(), ActionProfiles({'step': step_profile()}))
+        request = SurfacePlanningRequest(
+            1, "clipped-prefix", "clipped-goal", 1, world.session.value,
+            SurfaceNodeId(0, 5, -60, 0), SurfaceNodeId(0, 8, -60, 0),
+            goal_state=_goal(8.5),
+        )
+        candidate = astar_surface_plan(graph, request)
+        node = candidate.path[-1]
+        clipped = (.5, -60., 8.75)
+        candidate = replace(candidate,
+            path=(*candidate.path, replace(node, surface=replace(node.surface, position=clipped))),
+            segments=(*candidate.segments, replace(candidate.segments[-1], start=node.node_id)),
+        )
+        completion = _equal_region(node.position, node.dependencies)
+        completion = replace(completion, completion_region=replace(
+            completion.completion_region, bounds=Aabb(.4, -60.01, 8.4, .6, -59.99, 8.8),
+        ))
+        with patch("mc2p.motion_nav.route_admission.standable_region_in_goal", return_value=completion):
+            admitted = RouteAdmitter().admit_surface(
+                candidate, frame(world, 21, candidate.path[0].position),
+                expected_request_id=request.request_id, goal_id=request.goal_id,
+                goal_revision=request.goal_revision, changed_cells=(),
+            )
+        self.assertIs(admitted.status, AdmissionStatus.ACCEPTED)
+        route = admitted.route
+        fixed = route.action_route.actions[-1].fixed_route
+        self.assertEqual((fixed.points[-1].x, fixed.points[-1].y, fixed.points[-1].z), clipped)
+        self.assertNotEqual(fixed.points[-2], fixed.points[-1])
+        self.assertEqual(fixed.execution_contract.completion_region.reference_point, clipped)
+        leg = route.validation_plan.action_plans[-1].legs[-1]
+        self.assertGreater(leg.end_progress_blocks, leg.start_progress_blocks)
+
     @staticmethod
     def _terminal_recipe(route):
         action = route.action_route.actions[-1]
@@ -237,19 +270,15 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
                     terminal.standable_connection.connection_from,
                     (points[-2].x, points[-2].y, points[-2].z),
                 )
-                action_plan = next(
-                    plan for plan in route.validation_plan.action_plans
-                    if plan.action_index == action_index
-                )
-                last_leg = next(
-                    leg for leg in action_plan.legs
-                    if leg.recipe_ref == terminal.recipe_id
-                )
-                owner = route.validation_plan.owner(last_leg.owner_ref)
+                plan = route.validation_plan
+                self.assertEqual(len(points), 2)
+                self.assertIsNotNone(plan.initial_connection)
+                owner = plan.owner(plan.initial_connection.owner_ref)
+                self.assertEqual(owner.recipe_ref, terminal.recipe_id)
                 self.assertEqual(owner.action_index, action_index)
                 self.assertEqual(owner.fixed_route_id, action.fixed_route.route_id)
-                self.assertEqual(last_leg.start_point_index, len(points) - 2)
-                self.assertEqual(last_leg.end_point_index, len(points) - 1)
+                self.assertAlmostEqual(plan.initial_connection.retire_after_progress_blocks,
+                                       route.connection_length_blocks)
 
                 self.assertNotIn(selection_only, candidate.dependencies)
                 self.assertNotIn(
@@ -298,12 +327,7 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
         world = _world(21, 10)
         goal = _goal(9.926195412950081)
         goal_node = SurfaceNodeId(0, 9, -60, 0)
-        graph = build_surface_graph(
-            world.view(),
-            KnownMapBounds(0, 0, -60, -60, 9, 9, False),
-            ordinary_profile(),
-            step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, -60, -60, 9, 9, False), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         request = SurfacePlanningRequest(
             21,
             "d060-one-node-request",
@@ -357,7 +381,10 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
             "mc2p.motion_nav.route_admission.query_standable_connection",
             return_value=StandablePointResult(QueryStatus.BLOCKED),
         ):
-            _, _, route, selection_only = _admit_equal_terminal(*_CASES[0])
+            revision, target_z, start_z, _, unknown_z = _CASES[0]
+            _, _, route, selection_only = _admit_equal_terminal(
+                revision, target_z, start_z, start_z + .5, unknown_z,
+            )
 
         self.assertIn(
             selection_only,
@@ -389,9 +416,7 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
         adapter = NavigationObservationAdapter()
         session = NavigationSession(
             "d060-consumer-session",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
@@ -472,11 +497,9 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
         world, candidate, route, _ = _admit_equal_terminal(*_CASES[0])
         terminal = self._terminal_recipe(route)
         if kind == "support":
-            changed = next(
-                position for position in terminal.dependencies
-                if world.view().cell(position).knowledge
-                    is CellKnowledge.BLOCK
-            )
+            x, y, z = terminal.standable_connection.position
+            changed = math.floor(x), math.floor(y) - 1, math.floor(z)
+            self.assertIn(changed, terminal.dependencies)
             world.confirm_air(
                 ObservationStamp(
                     world.session, 80, 80, "test-clock", 4_000_000_000,
@@ -497,9 +520,7 @@ class D060TerminalNodeExactProofTests(unittest.TestCase):
             )
         point = route.action_route.actions[0].fixed_route.points[0]
         initial = frame(world, 79, (point.x, point.y, point.z))
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         supervisor = ExecutionSupervisor()
         ledger = InputApplicationLedger()

@@ -1,0 +1,8 @@
+{
+  "files": {
+    "config/motion-navigation/standalone-export-v1.json": "b619d93ce9210112c8edd1866a9e2b736ead4fe58a647834bbcecacc6f11b230",
+    "scripts/d130_scheduled_trial.py": "08392e80595036c153a35dc2cb958b62357dc2dd4c1d3fd8111b465b1520ddbb",
+    "tests/motion_nav/test_d130_scheduled_trial.py": "f9cadc643251943984786ee84c24b81652b7b64d39997047315caf23aba50085"
+  },
+  "schema_version": "mc2p.d130-harness-semantic-hashes.v1"
+}

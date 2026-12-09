@@ -1,12 +1,14 @@
-"""Run each ``tests/motion_nav/test_*.py`` module in a bounded process."""
+"""Run top-level and motion navigation test modules in bounded processes."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -41,6 +43,7 @@ except ModuleNotFoundError:  # Direct ``python scripts/run_motion_nav_shards.py`
 
 
 SCHEMA_VERSION = "mc2p.motion-nav-shards.v1"
+TEST_TIERS_PATH = Path("config/motion-navigation/test-tiers-v1.json")
 STATUSES = ("passed", "failed", "error", "timeout", "launch_error")
 PROCESS_POLL_SECONDS = 0.025
 TREE_TERMINATE_GRACE_SECONDS = 1.0
@@ -57,6 +60,13 @@ def _default_module_timeout(platform_name: str) -> float:
 
 
 DEFAULT_MODULE_TIMEOUT_SECONDS = _default_module_timeout(os.name)
+MEASURED_DEFAULT_JOBS = 8
+
+
+def _default_jobs() -> int:
+    if sys.platform.startswith("linux"):
+        return 1
+    return min(MEASURED_DEFAULT_JOBS, max(1, (os.cpu_count() or 1) - 2))
 
 
 if os.name == "nt":
@@ -470,6 +480,13 @@ def _positive_seconds(value: str) -> float:
     return parsed
 
 
+def _positive_jobs(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be an integer greater than zero")
+    return parsed
+
+
 def _write_json_atomic(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -504,17 +521,66 @@ def _module_name(root: Path, path: Path) -> str:
     return ".".join(relative.parts)
 
 
+def _load_test_tiers(root: Path) -> tuple[dict[str, list[str]], str]:
+    path = root / TEST_TIERS_PATH
+    raw = path.read_bytes()
+    document = json.loads(raw.decode("utf-8"))
+    if not isinstance(document, dict) or document.get("schema") != "mc2p.motion-nav-test-tiers.v1":
+        raise ValueError("invalid test tiers schema")
+    modules = {
+        _module_name(root, item)
+        for directory in (root / "tests", root / "tests/motion_nav")
+        for item in directory.glob("test_*.py")
+    }
+    tiers: dict[str, list[str]] = {}
+    for name in ("frozen", "publish", "exclusive"):
+        values = document.get(name, [] if name == "exclusive" else None)
+        if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+            raise ValueError(f"{name} must be a list of module names")
+        if len(values) != len(set(values)):
+            raise ValueError(f"{name} contains duplicate modules")
+        if values != sorted(values):
+            raise ValueError(f"{name} modules must be sorted")
+        missing = set(values) - modules
+        if missing:
+            raise ValueError(f"{name} modules do not exist: {sorted(missing)}")
+        tiers[name] = values
+    overlap = set(tiers["frozen"]) & set(tiers["publish"])
+    if overlap:
+        raise ValueError(f"frozen and publish overlap: {sorted(overlap)}")
+    external = document.get("external_environment", {})
+    if not isinstance(external, dict) or any(
+        not isinstance(module, str) or not isinstance(reason, str) or not reason.strip()
+        for module, reason in external.items()
+    ):
+        raise ValueError("external_environment must map module names to nonempty reasons")
+    if set(external) - modules:
+        raise ValueError(f"external_environment modules do not exist: {sorted(set(external) - modules)}")
+    tiers["external_environment"] = sorted(external)
+    return tiers, hashlib.sha256(raw).hexdigest()
+
+
 def _discover_modules(
     root: Path,
     tests_directory: Path,
     includes: tuple[str, ...],
     filters: tuple[re.Pattern[str], ...],
     *,
+    suite: str,
+    tiers: dict[str, list[str]],
     reverse: bool,
 ) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
-    for path in sorted(tests_directory.glob("test_*.py"), key=lambda item: item.name):
+    excluded = set(tiers["frozen"]) | set(tiers["publish"]) | set(tiers.get("external_environment", []))
+    paths = list(tests_directory.glob("test_*.py"))
+    if tests_directory == root / "tests":
+        paths.extend((tests_directory / "motion_nav").glob("test_*.py"))
+    for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix()):
         module = _module_name(root, path)
+        if suite == "milestone" and module in excluded:
+            continue
+        if suite in ("frozen", "publish") and module not in tiers[suite]:
+            continue
         relative = path.relative_to(root).as_posix()
         names = (path.name, path.stem, module, relative)
         if includes and not any(
@@ -767,6 +833,8 @@ def _merge_child_registration(
             continue
         authorized = authorized_identities.get(identity.pid)
         if authorized is None:
+            if not _identity_is_alive(identity):
+                continue
             diagnostics.append(
                 f"ignored unconfirmed child process identity pid {identity.pid}"
             )
@@ -1115,6 +1183,7 @@ def _run_module(
             process = subprocess.Popen(
                 command,
                 cwd=root,
+                env={**os.environ, **{name: str(child_report.parent) for name in ("TMP", "TEMP", "TMPDIR")}},
                 stdout=stdout_file,
                 stderr=stderr_file,
                 text=True,
@@ -1416,8 +1485,8 @@ def _main_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tests-directory",
         type=Path,
-        default=Path("tests/motion_nav"),
-        help="directory relative to --root (default: tests/motion_nav)",
+        default=Path("tests"),
+        help="directory relative to --root (default: tests, including motion_nav)",
     )
     parser.add_argument(
         "--report",
@@ -1432,6 +1501,14 @@ def _main_parser() -> argparse.ArgumentParser:
               f"(default: {DEFAULT_MODULE_TIMEOUT_SECONDS:g} on this platform)"),
     )
     parser.add_argument("--python", default=sys.executable)
+    parser.add_argument(
+        "--jobs", type=_positive_jobs, default=_default_jobs(), metavar="N",
+        help="maximum concurrent modules (Linux requires 1 due to shared subreaper state)",
+    )
+    parser.add_argument(
+        "--suite", choices=("milestone", "frozen", "publish", "all"),
+        default="milestone", help="verification tier (default: milestone)",
+    )
     parser.add_argument(
         "--include",
         action="append",
@@ -1453,6 +1530,8 @@ def _main_parser() -> argparse.ArgumentParser:
 def _run_parent(argv: list[str]) -> int:
     parser = _main_parser()
     args = parser.parse_args(argv)
+    if sys.platform.startswith("linux") and args.jobs > 1:
+        parser.error("--jobs > 1 is unsupported on Linux: subreaper state is shared between modules")
     root = args.root.resolve()
     tests_directory = args.tests_directory
     if not tests_directory.is_absolute():
@@ -1468,11 +1547,17 @@ def _run_parent(argv: list[str]) -> int:
         filters = tuple(re.compile(value) for value in args.filter)
     except re.error as error:
         parser.error(f"invalid --filter expression: {error}")
+    try:
+        tiers, tiers_sha256 = _load_test_tiers(root)
+    except (OSError, ValueError, UnicodeError) as error:
+        parser.error(f"invalid test tiers config {root / TEST_TIERS_PATH}: {error}")
     modules = _discover_modules(
         root,
         tests_directory,
         tuple(args.include),
         filters,
+        suite=args.suite,
+        tiers=tiers,
         reverse=args.reverse,
     )
     if not modules:
@@ -1488,12 +1573,16 @@ def _run_parent(argv: list[str]) -> int:
         "python_version": sys.version,
         "platform": platform.platform(),
         "order": "reverse" if args.reverse else "forward",
+        "suite": args.suite,
+        "test_tiers_sha256": tiers_sha256,
         "timeout_seconds": args.timeout_seconds,
+        "jobs": args.jobs,
         "includes": list(args.include),
         "filters": list(args.filter),
         "selected_modules": len(modules),
         "completed_modules": 0,
         "current_module": None,
+        "running_modules": [],
         "summary": _summary([]),
         "modules": [],
     }
@@ -1522,13 +1611,20 @@ def _run_parent(argv: list[str]) -> int:
         payload["posix_subreaper"] = {"status": "not_applicable"}
     _write_json_atomic(report, payload)
     script = Path(__file__).resolve()
-    with TemporaryDirectory(prefix="motion-nav-shards-") as temporary:
+    temporary_parent = root / ".tmp"
+    temporary_parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="motion-nav-shards-", dir=temporary_parent) as temporary:
         temporary_root = Path(temporary)
-        for index, (module, path) in enumerate(modules, start=1):
-            payload["current_module"] = module
+        results: dict[int, dict] = {}
+
+        def start(index: int, module: str) -> None:
+            payload["running_modules"].append(module)
+            payload["current_module"] = payload["running_modules"][0]
             _write_json_atomic(report, payload)
             print(f"[{index}/{len(modules)}] START {module}", flush=True)
-            result = _run_module(
+
+        def run(index: int, module: str, path: Path) -> dict:
+            return _run_module(
                 args.python,
                 script,
                 root,
@@ -1538,15 +1634,52 @@ def _run_parent(argv: list[str]) -> int:
                 temporary_root / f"{index:04d}.json",
                 subreaper_guard=subreaper_guard,
             )
-            payload["modules"].append(result)
-            payload["completed_modules"] = index
+
+        def finish(index: int, module: str, result: dict) -> None:
+            results[index] = result
+            payload["modules"] = [results[key] for key in sorted(results)]
+            payload["completed_modules"] = len(results)
             payload["summary"] = _summary(payload["modules"])
+            payload["running_modules"].remove(module)
+            if args.jobs > 1:
+                payload["current_module"] = next(iter(payload["running_modules"]), None)
             print(
                 f"[{index}/{len(modules)}] END   {module} {result['status']} "
                 f"{result['duration_seconds']:.3f}s",
                 flush=True,
             )
             _write_json_atomic(report, payload)
+
+        selected = [(index, module, path) for index, (module, path)
+                    in enumerate(modules, start=1)]
+        if args.jobs == 1:
+            # Keep the original selection order, including exclusive modules.
+            for index, module, path in selected:
+                start(index, module)
+                finish(index, module, run(index, module, path))
+        else:
+            exclusive = set(tiers["exclusive"])
+            parallel = iter(item for item in selected if item[1] not in exclusive)
+            with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+                active = {}
+                while True:
+                    while len(active) < args.jobs:
+                        item = next(parallel, None)
+                        if item is None:
+                            break
+                        index, module, path = item
+                        start(index, module)
+                        active[executor.submit(run, index, module, path)] = (index, module)
+                    if not active:
+                        break
+                    completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        index, module = active.pop(future)
+                        finish(index, module, future.result())
+            for index, module, path in selected:
+                if module in exclusive:
+                    start(index, module)
+                    finish(index, module, run(index, module, path))
     payload["state"] = "complete"
     payload["current_module"] = None
     payload["finished_at"] = _utc_now()

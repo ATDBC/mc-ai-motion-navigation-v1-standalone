@@ -1,4 +1,5 @@
 """Recovery evidence keeps its own horizon across short moving air actions."""
+from mc2p.motion_nav.motion_solver import DEFAULT_AIR_TRANSITION_POLICIES
 
 from mc2p.motion_nav.async_work import AsyncComputationScope
 from dataclasses import replace
@@ -16,10 +17,15 @@ from mc2p.motion_nav.world_model import (
 )
 from mc2p.motion_nav.online_motion import project_movement_command
 from mc2p.motion_nav.motion_solver import (
-    AirTransitionSolveRequest, GapSolveRequest, LandingRegion, MotionCommandTick,
-    MotionSolveKind,
-    SolveStatus, load_air_transition_solver_policies, revalidate_air_transition,
-    revalidate_gap_motion, solve_air_transition, solve_one_cell_gap,
+    AirTransitionSolveRequest,
+    LandingRegion,
+    MotionCommandTick,
+
+    SolveStatus,
+    load_air_transition_solver_policies,
+    revalidate_air_transition,
+    revalidate_gap_motion,
+    solve_air_transition,
 )
 from mc2p.motion_nav.online_motion import CandidateExecutionWindow
 from mc2p.motion_nav.retry_ledger import RetryLedger
@@ -40,15 +46,22 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
                 ),
             ),
         )
-        request = GapSolveRequest(
-            (0, 1), LandingRegion(*target), CandidateExecutionWindow(11, 12),
-            exit_direction=(0, 1), exit_motion_ticks=1,
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(11, 12),
+            exit_direction=(0, 1),
+            exit_motion_ticks=1,
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
         return anchor, world, request
 
     def test_short_gap_followed_by_walk_revalidates_without_changing_trajectory(self):
         anchor, world, request = self.moving_gap()
-        solved = solve_one_cell_gap(anchor, world, request)
+        solved = solve_air_transition(anchor, world, request)
         self.assertIs(solved.status, SolveStatus.SOLVED)
         proof = solved.proof
         self.assertLess(len(proof.commands), request.max_ticks)
@@ -66,7 +79,7 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
 
     def test_one_tick_later_entry_retains_the_published_recovery_horizon(self):
         anchor, world, request = self.moving_gap()
-        proof = solve_one_cell_gap(anchor, world, request).proof
+        proof = solve_air_transition(anchor, world, request).proof
         delayed = proof.start_variant(12)
         later_anchor = replace(
             anchor, observation_sequence_id=anchor.observation_sequence_id + 1,
@@ -89,19 +102,19 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
         anchor, world, request = self.moving_gap()
         request = replace(request, max_ticks=13, recovery_horizon_ticks=20)
 
-        solved = solve_one_cell_gap(anchor, world, request)
+        solved = solve_air_transition(anchor, world, request)
 
         self.assertIs(solved.status, SolveStatus.SOLVED, solved.reasons)
         self.assertLessEqual(len(solved.proof.commands), 13)
         self.assertEqual(solved.proof.recovery_horizon_ticks, 20)
-        self.assertEqual(request.as_air_transition().max_ticks, 13)
-        self.assertEqual(request.as_air_transition().recovery_horizon_ticks, 20)
+        self.assertEqual(request.max_ticks, 13)
+        self.assertEqual(request.recovery_horizon_ticks, 20)
 
     def test_insufficient_recovery_time_is_rejected_in_solve_and_revalidation(self):
         anchor, world, request = self.moving_gap()
-        proof = solve_one_cell_gap(anchor, world, request).proof
+        proof = solve_air_transition(anchor, world, request).proof
 
-        solved = solve_one_cell_gap(
+        solved = solve_air_transition(
             anchor, world, replace(request, recovery_horizon_ticks=1),
         )
         self.assertIs(solved.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
@@ -125,7 +138,8 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
                     elif fact.knowledge is CellKnowledge.BLOCK:
                         blocks[cell] = fact.block
         blocks[(0, 63, 2)] = BlockGeometry(
-            "minecraft:stone", "boxes", (Aabb(0., 0., 0., 1., 1., .5),),
+            "minecraft:oak_stairs", "boxes",
+            (Aabb(0., 0., 0., 1., .5, 1.), Aabb(0., .5, 0., 1., 1., .5)),
         )
         changed.confirm_air(stamp, tuple(air))
         changed.observe_blocks(stamp, blocks)
@@ -156,18 +170,20 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
     def test_each_request_keeps_its_original_recovery_limit_when_omitted(self):
         anchor, world, gap_request = self.moving_gap()
         self.assertEqual(gap_request.recovery_horizon_ticks, 20)
-        self.assertEqual(gap_request.as_air_transition().recovery_horizon_ticks, 20)
         policies = load_air_transition_solver_policies(Path(
             "config/motion-navigation/verified-height-transitions-v1.json",
         ))
         for kind, ticks in (
-                (MotionSolveKind.JUMP_UP, 40),
-                (MotionSolveKind.CONTROLLED_DROP, 80)):
+                ('jump_up', 40),
+                ('controlled_drop', 80)):
             with self.subTest(kind=kind):
                 anchor, world, target = air_fixture(kind)
                 request = AirTransitionSolveRequest(
-                    kind, (0, 1), LandingRegion(*target),
-                    CandidateExecutionWindow(11, 12), max_ticks=ticks,
+                    kind,
+                    (0, 1),
+                    LandingRegion(*target),
+                    CandidateExecutionWindow(11, 12),
+                    max_ticks=ticks,
                     policy=policies[kind],
                 )
                 self.assertEqual(request.recovery_horizon_ticks, ticks)
@@ -184,7 +200,7 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
 
     def test_proof_serialization_retains_the_recovery_limit(self):
         anchor, world, request = self.moving_gap()
-        proof = solve_one_cell_gap(anchor, world, request).proof
+        proof = solve_air_transition(anchor, world, request).proof
 
         restored = pickle.loads(pickle.dumps(proof))
 
@@ -197,14 +213,11 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
 
     def test_invalid_limits_and_missing_proof_limit_are_not_guessed(self):
         anchor, world, request = self.moving_gap()
-        proof = solve_one_cell_gap(anchor, world, request).proof
+        proof = solve_air_transition(anchor, world, request).proof
         for invalid in (0, -1, True, 1.5, 81):
             with self.subTest(limit=invalid):
                 with self.assertRaises(ContractViolation):
                     replace(request, recovery_horizon_ticks=invalid)
-                with self.assertRaises(ContractViolation):
-                    replace(request.as_air_transition(),
-                            recovery_horizon_ticks=invalid)
                 with self.assertRaises(ContractViolation):
                     replace(proof, recovery_horizon_ticks=invalid)
         with self.assertRaises(ContractViolation):
@@ -271,8 +284,14 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
     def test_preparation_unknown_space_is_reported_before_air_search(self):
         from mc2p.motion_nav.motion_solver import solve_prepared_air_transition
         anchor, world, target, _ = gap_fixture(missing=((0, 65, 0),))
-        request = GapSolveRequest(
-            (0, 1), LandingRegion(*target), CandidateExecutionWindow(12, 13),
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(12, 13),
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
 
         result = solve_prepared_air_transition(
@@ -284,7 +303,7 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
         self.assertEqual(result.candidates_evaluated, 0)
         self.assertIsNone(result.proof)
 
-    def test_preparation_wall_contact_and_unsupported_state_do_not_create_proof(self):
+    def test_preparation_wall_contact_and_slowed_gap_do_not_create_proof(self):
         from mc2p.motion_nav.motion_solver import solve_prepared_air_transition
         from mc2p.motion_nav.physics_adapter import PhysicsWorldView
         from mc2p.motion_nav.world_model import (
@@ -324,7 +343,8 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
             replace(request, execution_window=CandidateExecutionWindow(12, 13)),
             (forward,),
         )
-        self.assertIs(rejected.status, SolveStatus.UNSUPPORTED)
+        self.assertIs(rejected.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
+        self.assertGreater(rejected.candidates_evaluated, 0)
         self.assertIsNone(rejected.proof)
 
     def test_preparation_cannot_be_rebound_to_a_different_source_or_entry(self):
@@ -387,7 +407,7 @@ class ActionContinuitySolverLimitsTests(unittest.TestCase):
         with self.assertRaises(ContractViolation):
             solve_prepared_air_transition(anchor, world, request, (command,) * 6)
 
-        old = solve_one_cell_gap(anchor, world, request)
+        old = solve_air_transition(anchor, world, request)
         no_prefix = solve_prepared_air_transition(anchor, world, request, ())
         self.assertEqual(no_prefix, old)
         self.assertIsNone(no_prefix.proof.preparation)

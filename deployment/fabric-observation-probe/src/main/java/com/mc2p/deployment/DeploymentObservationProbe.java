@@ -3,6 +3,7 @@ package com.mc2p.deployment;
 import com.google.gson.JsonObject;
 import com.mc2p.actions.ClientActionRequest;
 import com.mc2p.actions.ClientBehaviorExecutor;
+import com.mc2p.actions.ClientBehaviorInput;
 import com.mc2p.observation.ClientObservationCollector;
 import com.mc2p.observation.ClientObservationRequestV3;
 import com.mc2p.diagnostics.ClientTimeDiagnostics;
@@ -12,6 +13,10 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.DeathScreen;
+import net.minecraft.client.gui.screen.DownloadingTerrainScreen;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.world.World;
 
 /** Deployment-only lifecycle bridge. Shared actor logic cannot access the transport or server. */
 public final class DeploymentObservationProbe implements ClientModInitializer {
@@ -21,7 +26,9 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
     private int serverPort;
     private long generation, deadline;
     private Object world, player, connection;
+    private RegistryKey<World> dimensionKey;
     private boolean ready, pending, failed;
+    private boolean allowRespawn, playerRespawned, respawnRequested;
     private ClientObservationRequestV3 observationRequest = ClientObservationRequestV3.navigation();
 
     public static void keyboardCallback() { if (executor != null) executor.keyboardCallback(); }
@@ -36,9 +43,11 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
     }
 
     @Override public void onInitializeClient() {
+        ServerAggroClientBridge.install();
         SurfacePerception.install();
         ClientTimeDiagnostics.initialize();
         token = System.getenv("MC2P_SESSION_TOKEN");
+        allowRespawn = "1".equals(System.getenv("MC2P_ALLOW_RESPAWN"));
         if (token == null || !token.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("missing session credential");
         serverPort = port("MC2P_SERVER_PORT");
         transport = new ProbeTransport(port("MC2P_IPC_PORT"), 30000);
@@ -98,6 +107,7 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
                 if (client.world == null || client.player == null || client.getNetworkHandler() == null) {
                     bootstrap("waiting_world"); return;
                 }
+                dismissHeadlessTerrainScreen(client);
                 if (client.currentScreen != null) {
                     bootstrap("waiting_screen:" + client.currentScreen.getClass().getSimpleName()); return;
                 }
@@ -108,6 +118,7 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
                     throw new IllegalStateException("not the configured independent loopback server");
                 remoteAddress = remote.getAddress().getHostAddress() + ":" + remote.getPort();
                 world = client.world; player = client.player; connection = client.getNetworkHandler();
+                dimensionKey = client.world.getRegistryKey();
                 ready = true; pending = true;
                 executor.enableMining(client);
                 bootstrap("ready");
@@ -115,6 +126,7 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
             }
             requireWorld(client);
             executor.tick(client);
+            if (!playerAvailable(client)) return;
             // A coupled attack may wait until the next actual player-input sample.
             // Keep the current request exclusive until that sample has happened.
             if (pending && !executor.receiptReady()) {
@@ -132,7 +144,7 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
                 nextRequest = step.observationRequest();
                 if (!action.episode().equals(episode))
                     throw new IllegalArgumentException("wrong deployment episode");
-                executor.execute(client, actionPayload);
+                executor.execute(client, actionPayload, playerRespawned);
                 observationRequest = nextRequest;
                 generation = Math.incrementExact(generation);
                 pending = true;
@@ -150,24 +162,70 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
     }
 
     private void requireWorld(MinecraftClient client) {
-        if (client.world != world || client.player != player || client.getNetworkHandler() != connection)
+        if (client.getNetworkHandler() != connection || client.world == null || client.player == null)
             throw new IllegalStateException("deployment world/player/connection changed");
+        if (client.world != world || client.player != player) {
+            if (!allowRespawn || !client.world.getRegistryKey().equals(dimensionKey))
+                throw new IllegalStateException("deployment world/player/connection changed");
+            world = client.world; player = client.player;
+            executor.onPlayerRespawn(client);
+            playerRespawned = true;
+            respawnRequested = false;
+        }
+    }
+
+    private boolean playerAvailable(MinecraftClient client) {
+        if (!allowRespawn) return true;
+        if (!client.player.isAlive()) {
+            // The formal Runtime ends the episode on a death observation. Wait for the new body.
+            if (!respawnRequested && client.currentScreen instanceof DeathScreen) {
+                respawnRequested = true;
+                client.player.requestRespawn();
+            }
+            return false;
+        }
+        if (playerRespawned) dismissHeadlessTerrainScreen(client);
+        return !playerRespawned || client.currentScreen == null;
+    }
+
+    private void dismissHeadlessTerrainScreen(MinecraftClient client) {
+        if (allowRespawn
+                && client.currentScreen instanceof DownloadingTerrainScreen
+                && client.world != null
+                && client.player != null
+                && client.player.isAlive()
+                && client.world.isChunkLoaded(client.player.getChunkPos().x, client.player.getChunkPos().z)) {
+            // A headless client may never signal renderer readiness for the loaded chunk.
+            client.setScreen(null);
+        }
     }
 
     private void endTick(MinecraftClient client) {
         if (failed || !pending) return;
         try {
             requireWorld(client);
+            if (!playerAvailable(client)) return;
+            if (playerRespawned && generation != 0
+                    && (!(client.player.input instanceof ClientBehaviorInput input) || input.lastSample() == null
+                        || "disallowed".equals(input.lastSample().state())))
+                return;
             if (!executor.receiptReady()) return;
             ClientObservationRequestV3 request = observationRequest;
             observationRequest = ClientObservationRequestV3.navigation();
+            var sampleStarted = ClientObservationCollector.diagnosticSampleClock();
             var collected = ClientObservationCollector.collectV3Diagnostic(
                     client, generation, request);
+            var sampleCompleted = ClientObservationCollector.diagnosticSampleClock();
             byte[] payload = collected.payload();
             ClientTimeDiagnostics.observation(client, generation);
             var receipt = executor.observe(client, generation);
+            if (playerRespawned && generation != 0) {
+                if (!"cancelled".equals(receipt.get("status").getAsString()))
+                    receipt.addProperty("status", "pending_confirmation");
+                receipt.addProperty("reason", "player_respawned");
+            }
             var pipeline = new JsonObject();
-            pipeline.addProperty("schema_version", "mc2p.jvm-observation-pipeline.v1");
+            pipeline.addProperty("schema_version", "mc2p.jvm-observation-pipeline.v2");
             pipeline.addProperty("observation_state_build_ns", collected.stateBuildNs());
             pipeline.addProperty("json_build_ns", collected.jsonBuildNs());
             pipeline.addProperty("observation_payload_bytes", payload.length);
@@ -184,10 +242,43 @@ public final class DeploymentObservationProbe implements ClientModInitializer {
             pipeline.addProperty("culled_block_count", surface.culled_block_count());
             pipeline.addProperty("halo_read_count", surface.halo_read_count());
             pipeline.addProperty("cache_rebuilt", surface.cache_rebuilt());
+            pipeline.addProperty("visibility_reused", surface.visibility_reused());
+            pipeline.addProperty("air_candidate_count", surface.air_candidate_count());
+            pipeline.addProperty("visible_air_count", surface.visible_air_count());
+            pipeline.addProperty("delta_air_count", surface.delta_air_count());
+            pipeline.addProperty("visibility_compute_ns", surface.visibility_compute_ns());
+            pipeline.addProperty("air_limit_hit", surface.air_limit_hit());
+            pipeline.addProperty("air_deferred_count", surface.air_deferred_count());
+            pipeline.addProperty("air_preoccluded_count", surface.air_preoccluded_count());
+            pipeline.addProperty("air_exact_count", surface.air_exact_count());
+            pipeline.addProperty("air_real_surface_excluded_count", surface.air_real_surface_excluded_count());
+            pipeline.addProperty("air_precheck_build_ns", surface.air_precheck_build_ns());
+            pipeline.addProperty("air_precheck_query_ns", surface.air_precheck_query_ns());
+            pipeline.addProperty("air_exact_auto_ns", surface.air_exact_auto_ns());
+            pipeline.addProperty("air_explicit_ns", surface.air_explicit_ns());
+            pipeline.addProperty("skipped_yaw_min_degrees", surface.skipped_yaw_min_degrees());
+            pipeline.addProperty("skipped_yaw_max_degrees", surface.skipped_yaw_max_degrees());
+            pipeline.addProperty("skipped_abs_yaw_min_degrees", surface.skipped_abs_yaw_min_degrees());
+            pipeline.addProperty("skipped_abs_yaw_max_degrees", surface.skipped_abs_yaw_max_degrees());
+            pipeline.addProperty("air_first_frame_unlimited", surface.air_first_frame_unlimited());
+            pipeline.addProperty("air_automatic_budget", surface.air_automatic_budget());
+            pipeline.addProperty("air_a1_java_ns", surface.air_a1_java_ns());
+            pipeline.addProperty("air_a1_native_ns", surface.air_a1_native_ns());
+            pipeline.addProperty("air_work_ns", surface.air_work_ns());
+            pipeline.addProperty("air_a1_input_count", surface.air_a1_input_count());
+            pipeline.addProperty("air_a1_removed_count", surface.air_a1_removed_count());
+            pipeline.addProperty("air_a1_reachable_count", surface.air_a1_reachable_count());
+            pipeline.addProperty("air_a1_reused", surface.air_a1_reused());
+            var frameTelemetry = DeploymentFrameTelemetry.sample(
+                    sampleStarted.clockId(), sampleStarted.sampledAtMonotonicNs(),
+                    sampleCompleted.sampledAtMonotonicNs(),
+                    ClientObservationCollector.diagnosticSampleClock().sampledAtMonotonicNs());
+            if (frameTelemetry != null) pipeline.add("frame_telemetry", frameTelemetry);
             var diagnostics = DeploymentDiagnostics.sample(client, remoteAddress, pipeline);
             transport.offer(DeploymentSampleEncoder.encode(
                     episode, payload, receipt, diagnostics));
             pending = false;
+            playerRespawned = false;
         } catch (RuntimeException error) { fail(client, error); }
     }
 

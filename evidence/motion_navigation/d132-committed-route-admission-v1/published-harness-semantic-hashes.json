@@ -1,0 +1,21 @@
+{
+  "files": {
+    "AGENTS.md": "f2533b5d05a490b38ce07fe737df0757e3824ac1c994cc604df863244af4accf",
+    "config/motion-navigation/standalone-export-v1.json": "432088af662339ddcab4ae8be9237aa54783d28cac8855291de0eb8736fbc8e7",
+    "docs/motion_navigation/acceptance/d132-committed-route-admission.md": "18403bde4b5b480fb338fbe91aae0de340a21632720a1d2e00329a9033c74090",
+    "docs/motion_navigation/acceptance/defect-ledger.md": "1a23f7ba59e9b5756823ce35097b4d80a8b90824500ffb051292cee3072d39cb",
+    "docs/motion_navigation/architecture/committed-motion-route-admission-v1.md": "ca39925a0fb3db8cd93fb6cb0a3255d2386fbe804e0104afdc43cc8d998e3002",
+    "docs/motion_navigation/decisions/0132-admit-committed-motion-through-route-boundary.md": "fa411a814adf687d54e7d7fc8b24d19da1fa389377c1b6592db752e021cd6de5",
+    "docs/motion_navigation/stages/d132-committed-route-admission-plan.md": "7a66fc3a8cca7f6c865f6c91c3fb7917ff74a52533cba2373e847b460d246c84",
+    "packaging/motion-navigation-standalone/README.md": "801b22eb29b38afe707492f02238f2fc1d583385259ae2115107e0c7a9755e2b",
+    "scripts/d121_handoff_execution_probe.py": "f72da7b7cac69bbc69276cb2ba7e5d70c8022497dd5373d23d9e81e2170ac128",
+    "scripts/d122_fabric_timing.py": "9a22f328e707946b60b11e66192190d905e13a74fe4ebe6162f32bab54524cff",
+    "scripts/d130_scheduled_trial.py": "235ce4e123823446810539d6d4b43db900c7947e55d23f014068f992889859f0",
+    "tests/motion_nav/test_d121_handoff_execution.py": "041b759231baf27ca6244a15736526274fda3e700cd76045292d14e0dd2893a9",
+    "tests/motion_nav/test_d122_fabric_timing.py": "dff455752b7e383a664cff34c8f683c7e7bc569cb9b9128716b1398b0ac61980",
+    "tests/motion_nav/test_d132_committed_route_admission.py": "1670fafaa40af6319d46ed9ed084d940911ce61b5fafc769ac44768255b5905f",
+    "tests/motion_nav/test_standalone_export.py": "5c33503681e6283c7e1a52cb72594ef97195b7fe4fd23aad119c2e693298b9d4"
+  },
+  "normalization": "CRLF_TO_LF",
+  "schema": "mc2p.d132-harness-semantic-hashes.v1"
+}

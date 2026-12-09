@@ -1,7 +1,7 @@
 """Backend-neutral B02 projection from formal V3 observations."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 
 from mc2p.contracts.common import ContractViolation, FieldStatusV0
@@ -10,24 +10,16 @@ from mc2p.contracts.observation_request_v3 import (
 )
 from mc2p.contracts.observation_v3 import AirQueryResultV3, ObservationSnapshotV3
 from mc2p.contracts.observation_v2 import StatusEffectV2
+from mc2p.motion_nav.body_state import OBSERVATION_POSES, POSE_HEIGHTS
 from mc2p.motion_nav.observed_block_adapter import apply_observed_blocks
 from mc2p.motion_nav.world_model import (
-    Aabb, BlockGeometry, BlockPos, CellKnowledge, ObservationStamp, WorldKnowledge,
-    WorldSessionId, WorldView,
+    Aabb, BlockGeometry, BlockPos, CellKnowledge, ObservationStamp, VisualAirEvidence,
+    WorldKnowledge, WorldSessionId, WorldView,
 )
 
 
 _PLAYER_WIDTH = 0.6
 TEST_ORACLE = object()
-_POSE_HEIGHTS = {
-    "standing": 1.8,
-    "crouching": 1.5,
-    "swimming": 0.6,
-    "fall_flying": 0.6,
-    "spin_attack": 0.6,
-    "sleeping": 0.2,
-    "dying": 0.2,
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +52,7 @@ class BodyState:
     is_using_item: bool = False
     movement_tick_id: int | None = None
     health_points: float | None = None
+    active_hand: str | None = field(default=None, metadata={"omit_trace_default": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +78,7 @@ def _body(snapshot: ObservationSnapshotV3, session: WorldSessionId,
     if snapshot.self_state.status is not FieldStatusV0.VALID or snapshot.self_state.value is None:
         raise ContractViolation("navigation body state is unavailable")
     own = snapshot.self_state.value
-    height = _POSE_HEIGHTS.get(own.pose)
+    height = POSE_HEIGHTS.get(own.pose) if own.pose in OBSERVATION_POSES else None
     if height is None:
         raise ContractViolation(f"unsupported player pose: {own.pose}")
     x, y, z = own.position.x, own.position.y, own.position.z
@@ -117,6 +110,7 @@ def _body(snapshot: ObservationSnapshotV3, session: WorldSessionId,
         is_flying=own.is_flying,
         allow_flying=own.allow_flying,
         is_using_item=own.is_using_item,
+        active_hand=own.active_hand if own.is_using_item else None,
         movement_tick_id=own.movement_tick_id,
         health_points=(float(snapshot.health_points.value)
                        if snapshot.health_points.status is FieldStatusV0.VALID
@@ -156,6 +150,27 @@ class NavigationObservationAdapter:
         """Return the current immutable projection without ingesting again."""
         return self._latest_frame
 
+    def confirm_mined_air(self, frame: NavigationFrame, position: BlockPos) -> bool:
+        """Publish the current frame's transaction-confirmed mining result."""
+        if frame is not self._latest_frame or self._world is None:
+            raise ContractViolation("mined air confirmation requires the latest navigation frame")
+        stamp = frame.body.stamp
+        evidence = {
+            position: VisualAirEvidence(
+                stamp, result.observer_distance_blocks, result.lower_region_visible,
+            )
+            for result in frame.air_query_results
+            if result.position == position and result.status == "visible_air"
+        }
+        update = self._world.confirm_air(stamp, (position,), evidence)
+        if not update.applied_count:
+            return False
+        self._latest_frame = replace(
+            frame, world=self._world.view(),
+            changed_cells=tuple(sorted({*frame.changed_cells, position, *update.evicted_positions})),
+        )
+        return True
+
     @property
     def snapshot_world_port(self) -> WorldKnowledge | None:
         """The existing world owner, captured per preparation for eventual release.
@@ -164,6 +179,22 @@ class NavigationObservationAdapter:
         so its old leases can still be released through their original owner.
         """
         return self._world
+
+    def forget_bounds(self, bounds: tuple[int, int, int, int, int, int]) -> None:
+        """Forget observations and query cooldowns within an inclusive prism."""
+        if (type(bounds) is not tuple or len(bounds) != 6
+                or any(type(value) is not int for value in bounds)
+                or any(bounds[axis] > bounds[axis + 1] for axis in (0, 2, 4))):
+            raise ContractViolation("forget bounds must be an inclusive integer prism")
+        if self._world is not None and self._latest_frame is not None:
+            cells = tuple(position for position, _ in self._world.view().known_cells(bounds))
+            self._world.invalidate(self._latest_frame.body.stamp, cells)
+        min_x, max_x, min_y, max_y, min_z, max_z = bounds
+        for attempts in (self._air_last_attempt, self._known_last_attempt):
+            for position in tuple(attempts):
+                x, y, z = position
+                if min_x <= x <= max_x and min_y <= y <= max_y and min_z <= z <= max_z:
+                    del attempts[position]
 
     def seed_test_oracle_memory(
         self, authority: object, blocks: dict[BlockPos, BlockGeometry],
@@ -260,6 +291,7 @@ class NavigationObservationAdapter:
             changed_cells = apply_observed_blocks(
                 self._world, stamp, blocks, self._shared_geometries,
                 air_query_results,
+                snapshot.perception.value.visible_air_cells,
             )
             for block in blocks:
                 self._air_last_attempt.pop(block.position, None)

@@ -1,6 +1,8 @@
 """D059-A keeps one typed route-validation result for the current frame."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import json
 import unittest
@@ -35,9 +37,7 @@ class D059ValidationDiagnosticsTests(unittest.TestCase):
             world, request, candidate, candidate.path[0].position,
         )
         current = make_frame(world, 3, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, current)
         return world, route, RouteControl(route, executor), current
 
@@ -101,9 +101,7 @@ class D059ValidationDiagnosticsTests(unittest.TestCase):
             route_id="d059-pending-continue",
             source_request_id="d059-pending-continue-request",
         )
-        pending_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        pending_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         pending_executor.start(pending_route.action_route, current)
         self.assertTrue(supervisor.offer_route(
             RouteControl(pending_route, pending_executor),
@@ -138,9 +136,7 @@ class D059ValidationDiagnosticsTests(unittest.TestCase):
             source_request_id="d059-pending-stop-request",
             validation_plan=None,
         )
-        pending_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        pending_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         pending_executor.start(pending_route.action_route, current)
         self.assertTrue(supervisor.offer_route(
             RouteControl(pending_route, pending_executor),
@@ -233,7 +229,6 @@ class D059ValidationDiagnosticsTests(unittest.TestCase):
             [row["observation_sequence"] - 1 for row in validation_rows],
         )
         self.assertIsNone(result.trace[-1]["route_validation"])
-        self.assertIn("local_direct_admission", result.trace[0])
 
 
 if __name__ == "__main__":

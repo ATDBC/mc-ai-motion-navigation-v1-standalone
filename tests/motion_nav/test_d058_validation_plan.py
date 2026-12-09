@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """D058-A freezes route validation proof metadata without changing execution."""
 from dataclasses import replace
 import unittest
@@ -48,10 +50,7 @@ from tests.motion_nav.test_b07_surface_planning import (
 
 
 def _candidate(world, start, goal, *, request_id="d058-route", goal_state=None):
-    graph = build_surface_graph(
-        world.view(), KnownMapBounds(0, 4, 0, 2, 0, 4, True),
-        ordinary_profile(), step_profile(),
-    )
+    graph = build_surface_graph(world.view(), KnownMapBounds(0, 4, 0, 2, 0, 4, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
     nodes = {
         (node.node_id.column_x, node.node_id.column_z): node
         for node in graph.nodes
@@ -139,13 +138,11 @@ class D058ValidationPlanTests(unittest.TestCase):
         self.assertEqual(initial_recipe.standable_connection.connection_from, position)
         self.assertEqual(
             initial_recipe.standable_connection.position,
-            candidate.path[1].position,
+            candidate.path[-1].position,
         )
-        action_plan = plan.action_plans[0]
-        self.assertEqual(len(action_plan.legs), 1)
-        self.assertEqual(action_plan.legs[0].start_point_index, 1)
+        self.assertEqual(plan.action_plans, ())
         self.assertAlmostEqual(
-            action_plan.legs[0].start_progress_blocks,
+            plan.initial_connection.retire_after_progress_blocks,
             route.connection_length_blocks,
         )
         old_start = candidate.path[0].surface
@@ -482,11 +479,13 @@ class D058ValidationPlanTests(unittest.TestCase):
         plan = route.validation_plan
 
         with self.subTest(case="duplicate-leg"):
-            action = plan.action_plans[0]
+            unjoined = _admit(world, request, candidate, start)
+            unjoined_plan = unjoined.validation_plan
+            action = unjoined_plan.action_plans[0]
             with self.assertRaises(ContractViolation):
                 duplicate = replace(action, legs=(action.legs[0], *action.legs))
-                bad = replace(plan, action_plans=(duplicate,))
-                replace(route, validation_plan=bad)
+                bad = replace(unjoined_plan, action_plans=(duplicate,))
+                replace(unjoined, validation_plan=bad)
 
         initial_owner = plan.owner(plan.initial_connection.owner_ref)
         with self.subTest(case="duplicate-initial-owner"):

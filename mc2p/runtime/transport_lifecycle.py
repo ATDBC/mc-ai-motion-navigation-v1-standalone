@@ -5,7 +5,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from mc2p.contracts.action_receipt import (
-    ClientBehaviorReceiptV4, ClientTimingStatusV1,
+    ClientBehaviorReceiptV4, ClientBehaviorReceiptV5,
+    ClientTimingStatusV1,
 )
 from mc2p.contracts.action_v1 import ActionSnapshotV1
 from mc2p.contracts.common import (
@@ -102,14 +103,15 @@ def _identity(action: ActionSnapshotV1) -> tuple[int, int]:
 
 def prove_remote_rejected_before_sampling(
     action: ActionSnapshotV1,
-    receipt: ClientBehaviorReceiptV4,
+    receipt: ClientBehaviorReceiptV4 | ClientBehaviorReceiptV5,
     *,
     expected_generation_id: int | None = None,
+    previous_dropped_input_samples: int | None = None,
 ) -> TransportLifecycleFactV1:
     """Prove a windowed full request had no sampled input or accepted effects."""
     earliest, latest = _identity(action)
-    if type(receipt) is not ClientBehaviorReceiptV4:
-        raise ContractViolation("remote not-applied proof requires a V4 receipt")
+    if type(receipt) not in {ClientBehaviorReceiptV4, ClientBehaviorReceiptV5}:
+        raise ContractViolation("remote not-applied proof requires a timed receipt")
     if receipt.status == "operation_rejected":
         raise ContractViolation(
             "operation_rejected can retain movement/look and is not full-request proof"
@@ -127,8 +129,10 @@ def prove_remote_rejected_before_sampling(
         or receipt.generation_id != expected_generation
     ):
         raise ContractViolation("remote rejection identity is detached from the request")
-    if receipt.dropped_input_samples != 0:
-        raise ContractViolation("dropped samples prevent a zero-application proof")
+    previous_dropped = 0 if previous_dropped_input_samples is None else previous_dropped_input_samples
+    require_nonnegative_int(previous_dropped, "previous dropped input samples")
+    if receipt.dropped_input_samples != previous_dropped:
+        raise ContractViolation("changed dropped sample count prevents a zero-application proof")
     applications = tuple(
         item for item in receipt.input_applications
         if item.episode_id == action.episode_id
@@ -146,7 +150,9 @@ def prove_remote_rejected_before_sampling(
         event for event in receipt.timing_events
         if event.episode_id == action.episode_id
         and event.request_sequence_id == action.request_sequence_id
-        and event.status is ClientTimingStatusV1.WINDOW_APPLIED
+        and event.status in {
+            ClientTimingStatusV1.WINDOW_APPLIED,
+        }
     )
     if len(rejected) != 1 or applied:
         raise ContractViolation("remote rejection lacks one pre-sampling causal tick")
@@ -168,6 +174,67 @@ def prove_remote_rejected_before_sampling(
     )
 
 
+def prove_unwindowed_remote_rejected_before_sampling(
+    action: ActionSnapshotV1,
+    receipt: ClientBehaviorReceiptV4 | ClientBehaviorReceiptV5,
+    *,
+    expected_generation_id: int | None = None,
+    previous_dropped_input_samples: int | None = None,
+) -> TransportLifecycleFactV1:
+    """Prove a movement/look-only request was rejected without sampled effects."""
+    if type(action) is not ActionSnapshotV1 or action.first_effect_window is not None:
+        raise ContractViolation("ordinary not-applied proof requires an unwindowed action")
+    if action.operation is not None or action.cancel_request_sequence_id is not None:
+        raise ContractViolation("ordinary not-applied proof requires movement/look only")
+    if type(receipt) not in {ClientBehaviorReceiptV4, ClientBehaviorReceiptV5}:
+        raise ContractViolation("remote not-applied proof requires a timed receipt")
+    if receipt.status != "rejected":
+        raise ContractViolation("remote not-applied proof requires full-request rejected")
+    expected_generation = (
+        action.observation_sequence_id + 1
+        if expected_generation_id is None else expected_generation_id
+    )
+    require_nonnegative_int(expected_generation, "expected receipt generation")
+    if (
+        receipt.episode_id != action.episode_id
+        or receipt.request_sequence_id != action.request_sequence_id
+        or receipt.generation_id != expected_generation
+    ):
+        raise ContractViolation("remote rejection identity is detached from the request")
+    previous_dropped = 0 if previous_dropped_input_samples is None else previous_dropped_input_samples
+    require_nonnegative_int(previous_dropped, "previous dropped input samples")
+    if receipt.dropped_input_samples != previous_dropped:
+        raise ContractViolation("changed dropped sample count prevents a zero-application proof")
+    if any(
+        item.episode_id == action.episode_id
+        and item.request_sequence_id == action.request_sequence_id
+        for item in receipt.input_applications
+    ):
+        raise ContractViolation("rejected request has a physical input application")
+    if any(
+        event.episode_id == action.episode_id
+        and event.request_sequence_id == action.request_sequence_id
+        and event.status in {
+            ClientTimingStatusV1.WINDOW_APPLIED,
+            ClientTimingStatusV1.FALLBACK_ARMED,
+            ClientTimingStatusV1.DEFAULT_ACTIVE,
+            ClientTimingStatusV1.DEFAULT_EXHAUSTED,
+        }
+        for event in receipt.timing_events
+    ):
+        raise ContractViolation("rejected request has applied timing evidence")
+    # Ordinary requests have no declared effect window or NOT_APPLIED tick.
+    # Use the receipt's completed sampling boundary, also used by ledger.reject;
+    # the driver must observe at least this tick before continuing navigation.
+    causal_tick = receipt.input_samples
+    return TransportLifecycleFactV1(
+        TransportLifecycleKind.REMOTE_REJECTED_BEFORE_SAMPLING,
+        action.episode_id, action.request_sequence_id, receipt.generation_id,
+        causal_tick, causal_tick, causal_tick, 0, True, receipt.reason,
+        TransportDispatchStage.REMOTE_REJECTED,
+    )
+
+
 def unresolved_transport_fact(
     kind: TransportLifecycleKind,
     action: ActionSnapshotV1,
@@ -182,7 +249,10 @@ def unresolved_transport_fact(
         TransportLifecycleKind.CHANNEL_LOST,
     }:
         raise ContractViolation("only uncertain transport facts are unresolved")
-    earliest, latest = _identity(action)
+    earliest, latest = (
+        (causal_movement_tick, causal_movement_tick)
+        if action.first_effect_window is None else _identity(action)
+    )
     if dispatch_stage is None:
         dispatch_stage = (
             TransportDispatchStage.SENT_NO_RECEIPT
@@ -203,7 +273,10 @@ def local_not_dispatched_fact(
     causal_movement_tick: int,
     reason: str,
 ) -> TransportLifecycleFactV1:
-    earliest, latest = _identity(action)
+    earliest, latest = (
+        (causal_movement_tick, causal_movement_tick)
+        if action.first_effect_window is None else _identity(action)
+    )
     return TransportLifecycleFactV1(
         TransportLifecycleKind.LOCAL_NOT_DISPATCHED,
         action.episode_id, action.request_sequence_id, generation_id,

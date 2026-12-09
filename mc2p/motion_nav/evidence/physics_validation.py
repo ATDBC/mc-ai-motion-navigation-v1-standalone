@@ -2,25 +2,42 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 import json
 import math
 from pathlib import Path
 from typing import Iterable, Mapping
 
+from mc2p.motion_nav.block_motion_traits import BLOCK_MOTION_FACTS_FILENAME
+from mc2p.motion_nav.body_state import EVIDENCE_POSES, POSE_HEIGHTS
 from mc2p.motion_nav.physics_1_21 import step
 from mc2p.motion_nav.physics_adapter import PhysicsWorldView
 from mc2p.motion_nav.physics_types import (
     CalculationStatus, PhysicsRuleset, PhysicsState, TickInput,
 )
 from mc2p.motion_nav.world_model import (
-    BlockGeometry, ObservationStamp, WorldKnowledge, WorldSessionId,
+    Aabb, BlockGeometry, BlockPos, ObservationStamp, WorldKnowledge, WorldSessionId,
 )
 
 
-_POSE_HEIGHTS = {"standing": 1.8, "crouching": 1.5, "swimming": .6}
 _CONTACT_EVENTS = frozenset({
     "left_ground", "landed", "horizontal_collision", "vertical_collision",
 })
+_SAMPLE_FIELDS = (
+    ("pre_supporting_block_pos", "pre_state", "supporting_block_pos"),
+    ("pre_velocity_affecting_pos", "pre_state", "velocity_affecting_pos"),
+    ("post_supporting_block_pos", "post_state", "supporting_block_pos"),
+    ("post_velocity_affecting_pos", "post_state", "velocity_affecting_pos"),
+    ("landing_pos", "post_state", "landing_pos"),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SampleDifference:
+    field: str
+    predicted: BlockPos | None
+    recorded: BlockPos | None
+    matches: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +48,7 @@ class TickDifference:
     contacts_match: bool
     sprint_match: bool
     pose_match: bool
+    sample_differences: tuple[SampleDifference, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +87,32 @@ def _vector(value: Mapping, name: str) -> tuple[float, float, float]:
     return float(item["x"]), float(item["y"]), float(item["z"])
 
 
+def _block_pos(value: Mapping) -> BlockPos:
+    x, y, z = value["x"], value["y"], value["z"]
+    if any(type(axis) is not int for axis in (x, y, z)):
+        raise ValueError("material sample coordinates must be integers")
+    return x, y, z
+
+
+def _recorded_sample_positions(row: Mapping) -> dict[str, BlockPos | None]:
+    positions = {}
+    for name, phase, field in _SAMPLE_FIELDS:
+        value = row[phase][field]
+        if value is None and field == "supporting_block_pos":
+            positions[name] = None
+            continue
+        positions[name] = _block_pos(value)
+    return positions
+
+
 def state_from_tick_evidence(row: Mapping, world: PhysicsWorldView,
                              ruleset: PhysicsRuleset) -> PhysicsState:
     pre = row["pre_state"]
     pose = str(pre["pose"])
-    height = _POSE_HEIGHTS[pose]
+    if pose not in EVIDENCE_POSES:
+        raise KeyError(pose)
+    height = POSE_HEIGHTS[pose]
+    support = pre.get("supporting_block_pos")
     return PhysicsState(
         ruleset_id=ruleset.ruleset_id, state_schema=ruleset.state_schema,
         session=world.session, movement_tick_id=int(row["movement_tick_id"]) - 1,
@@ -92,6 +131,7 @@ def state_from_tick_evidence(row: Mapping, world: PhysicsWorldView,
         game_mode="survival", status_effects=(), swimming=False,
         submerged_in_water=False, climbing=False, fall_flying=False,
         flying=False, allow_flying=False, is_using_item=False,
+        supporting_block_pos=None if support is None else _block_pos(support),
     )
 
 
@@ -163,10 +203,60 @@ def declared_fixture_validation_world(
         if material == "minecraft:air":
             knowledge.confirm_air(stamp, positions)
         else:
+            geometry = _declared_block_geometry(material)
             knowledge.observe_blocks(stamp, {
-                position: BlockGeometry.full_cube(material) for position in positions
+                position: geometry for position in positions
             })
     return PhysicsWorldView(knowledge.view(), ruleset)
+
+
+@cache
+def _fixture_block_facts() -> dict:
+    path = (Path(__file__).resolve().parents[3] / "config" / "motion-navigation"
+            / BLOCK_MOTION_FACTS_FILENAME)
+    return json.loads(path.read_text(encoding="utf-8"))["blocks"]
+
+
+@cache
+def _declared_block_geometry(state: str) -> BlockGeometry:
+    material, bracket, encoded_properties = state.partition("[")
+    properties = {}
+    if bracket:
+        if not encoded_properties.endswith("]"):
+            raise ValueError(f"invalid declared block state {state!r}")
+        for assignment in encoded_properties[:-1].split(","):
+            name, equals, value = assignment.partition("=")
+            if not equals or name in properties:
+                raise ValueError(f"invalid declared block state {state!r}")
+            properties[name] = value
+    fact = _fixture_block_facts().get(material)
+    if fact is None or not fact["registered_block"]:
+        raise ValueError(f"unregistered declared block {material!r}")
+    if any(value not in fact["properties"].get(name, ())
+           for name, value in properties.items()):
+        raise ValueError(f"invalid properties for declared block {state!r}")
+    if fact["waterloggable"]:
+        properties.setdefault("waterlogged", "false")
+    collision = fact["collision"]
+    candidates = {
+        (tuple(tuple(box) for box in shape["boxes"]), recommendation["fluid"])
+        for shape in collision["shapes"] for recommendation in shape["recommendations"]
+        if any(all(name not in constraint or value in constraint[name]
+                   for name, value in properties.items())
+               for constraint in recommendation["states"])
+    }
+    if not candidates:
+        raise ValueError(f"no catalog collision for declared block {state!r}")
+    if len(candidates) != 1:
+        raise ValueError(f"declared block {state!r} needs explicit collision properties")
+    boxes, fluid = candidates.pop()
+    if collision["dynamic"]:
+        return BlockGeometry.unsupported(material, fluid=fluid)
+    if not boxes:
+        return BlockGeometry.empty(material, fluid=fluid)
+    if boxes == ((0, 0, 0, 1, 1, 1),):
+        return BlockGeometry.full_cube(material, fluid=fluid)
+    return BlockGeometry(material, "boxes", tuple(Aabb(*box) for box in boxes), fluid)
 
 
 def _percentiles(values: list[float]) -> tuple[tuple[str, float], ...]:
@@ -180,7 +270,8 @@ def _percentiles(values: list[float]) -> tuple[tuple[str, float], ...]:
 
 
 def compare_tick_rows(rows: Iterable[Mapping], world: PhysicsWorldView,
-                      ruleset: PhysicsRuleset) -> ValidationReport:
+                      ruleset: PhysicsRuleset, *,
+                      compare_sample_positions: bool = False) -> ValidationReport:
     """Compare independent one-tick evidence rows without feeding back predictions."""
     rows = tuple(rows)
     differences = []
@@ -197,10 +288,15 @@ def compare_tick_rows(rows: Iterable[Mapping], world: PhysicsWorldView,
             state = state_from_tick_evidence(row, world, ruleset)
             tick_input = input_from_tick_evidence(row)
             expected = row["post_state"]
+            recorded = _recorded_sample_positions(row) if compare_sample_positions else {}
         except (KeyError, TypeError, ValueError) as error:
             issues.append(f"row_{index}:invalid_fields:{type(error).__name__}")
             continue
-        calculated = step(state, tick_input, world, ruleset)
+        predicted = {}
+        if compare_sample_positions:
+            calculated = step(state, tick_input, world, ruleset, sample_positions=predicted)
+        else:
+            calculated = step(state, tick_input, world, ruleset)
         if calculated.status is not CalculationStatus.OK or calculated.next_state is None:
             detail = (calculated.invalid_reasons or calculated.unsupported_reasons
                       or tuple(str(cell) for cell in calculated.missing_cells))
@@ -228,6 +324,9 @@ def compare_tick_rows(rows: Iterable[Mapping], world: PhysicsWorldView,
         differences.append(TickDifference(
             tick_id, position_error, velocity_error,
             contacts_match, sprint_match, pose_match,
+            tuple(SampleDifference(name, predicted.get(name), position,
+                                   name in predicted and predicted[name] == position)
+                  for name, position in recorded.items()),
         ))
     return ValidationReport(
         total_rows=len(rows), complete_rows=len(differences),
@@ -238,7 +337,7 @@ def compare_tick_rows(rows: Iterable[Mapping], world: PhysicsWorldView,
         position_error_percentiles=_percentiles(position_errors),
         velocity_error_percentiles=_percentiles(velocity_errors),
         assumptions=(
-            "ordinary_full_block_slipperiness_0.6",
+            "declared_world_collision_and_materials",
             "base_movement_speed_attribute_0.1",
             "jumping_cooldown_0",
             "food_20_and_no_status_effects",

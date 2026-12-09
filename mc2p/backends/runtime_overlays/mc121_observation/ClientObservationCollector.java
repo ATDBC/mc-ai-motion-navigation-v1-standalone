@@ -21,10 +21,13 @@ import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.mob.CreeperEntity;
+import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.inventory.CraftingInventory;
 import net.minecraft.inventory.CraftingResultInventory;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
 import net.minecraft.registry.Registries;
 import net.minecraft.screen.AbstractFurnaceScreenHandler;
 import net.minecraft.screen.AnvilScreenHandler;
@@ -72,6 +75,8 @@ public final class ClientObservationCollector {
     private static final ClientEntityIndex ENTITY_INDEX = new ClientEntityIndex();
     private static final ClientDamageEventBuffer DAMAGE_EVENTS =
             new ClientDamageEventBuffer();
+    private static final ClientSelfBlockEventBuffer SELF_BLOCK_EVENTS =
+            new ClientSelfBlockEventBuffer();
     private static final ClientGuiSession GUI_SESSION = new ClientGuiSession();
     private static Object guiWorld;
     private static final ClientSampleClock SAMPLE_CLOCK = new ClientSampleClock();
@@ -84,7 +89,7 @@ public final class ClientObservationCollector {
 
     /** Resolve only an identity already assigned by the latest formal entity frame. */
     public static String currentTrackId(Entity entity) {
-        return entity == null ? null : ENTITY_INDEX.trackId(entity);
+        return entity == null ? null : ENTITY_INDEX.visuallyObservedTrackId(entity);
     }
 
     /** Capture one main-thread packet fact without assigning new entity identities. */
@@ -100,6 +105,12 @@ public final class ClientObservationCollector {
                 packet.sourceCauseId(), packet.sourceDirectId());
     }
 
+    /** Called after vanilla handles the local player's shield-block status. */
+    public static void recordSelfBlock(ClientPlayerEntity player) {
+        var sample = player.input instanceof ClientBehaviorInput input ? input.lastSample() : null;
+        SELF_BLOCK_EVENTS.record(player, sample == null ? null : sample.movementTickId());
+    }
+
     public static byte[] collectV3(MinecraftClient client, long generationId, ClientObservationRequestV3 request) {
         return collectV3Diagnostic(client, generationId, request).payload();
     }
@@ -112,6 +123,13 @@ public final class ClientObservationCollector {
         long stateStarted = System.nanoTime();
         JsonObject state = SAMPLE_CLOCK.sample(
                 () -> collectState(client,generationId,request));
+        ClientServerAggroJson.append(state, ClientServerAggroNetworking.cache(), (id, expectedUuid) -> {
+            Entity entity = client.world == null ? null : client.world.getEntityById(id);
+            return entity == null ? null : new ClientServerAggroJson.LocalIdentity(
+                    entity.getUuidAsString(), entity.isRemoved(),
+                    !entity.isRemoved() && expectedUuid.equals(entity.getUuidAsString())
+                            ? ENTITY_INDEX.visuallyObservedTrackId(entity) : null);
+        });
         long stateFinished = System.nanoTime();
         byte[] payload = ClientObservationJson.encode(state);
         long jsonFinished = System.nanoTime();
@@ -134,8 +152,10 @@ public final class ClientObservationCollector {
         root.addProperty("generation_id", generationId);
         root.addProperty("sample_world_tick", worldTick);
         if (player == null || client.world == null) {
+            ClientServerAggroNetworking.reset();
             ENTITY_INDEX.clear();
             DAMAGE_EVENTS.clear();
+            SELF_BLOCK_EVENTS.bindPlayer(null);
             root.add("self_state", missingGroup(worldTick, "client_player", "player_or_world_missing"));
             root.add("inventory", missingGroup(worldTick, "client_inventory", "player_or_world_missing"));
             root.add("gui", missingGroup(worldTick, "client_screen_handler", "player_or_world_missing"));
@@ -146,6 +166,7 @@ public final class ClientObservationCollector {
                 request.entityTrackId()==null ? "not_requested" : "player_or_world_missing"));
             root.add("damage_events", ClientObservationJson.array());
             root.addProperty("damage_events_dropped", 0);
+            root.add("self_block_events", ClientObservationJson.array());
             return root;
         }
         root.add("self_state", validGroup(worldTick, "client_player", collectSelf(client, player)));
@@ -159,10 +180,18 @@ public final class ClientObservationCollector {
         ClientDamageEventBuffer.Snapshot damage = DAMAGE_EVENTS.snapshot(
                 client.world, generationId, player.getId(), entityId -> {
                     Entity entity = client.world.getEntityById(entityId);
-                    return entity == null ? null : ENTITY_INDEX.trackId(entity);
+                    return entity == null ? null : ENTITY_INDEX.visuallyObservedTrackId(entity);
                 });
         root.add("damage_events", damageEvents(damage));
         root.addProperty("damage_events_dropped", damage.droppedCount());
+        JsonArray selfBlocks = ClientObservationJson.array();
+        for (var event : SELF_BLOCK_EVENTS.snapshot(player, generationId)) {
+            JsonObject value = ClientObservationJson.object();
+            value.addProperty("event_sequence_id", event.eventSequenceId());
+            value.addProperty("movement_tick_id", event.movementTickId());
+            selfBlocks.add(value);
+        }
+        root.add("self_block_events", selfBlocks);
         return root;
     }
 
@@ -196,7 +225,7 @@ public final class ClientObservationCollector {
             ClientEntityIndex index, Vec3d observerPosition, Vec3d observerVelocity, float observerYaw) {
         String trackId = request.entityTrackId();
         if (trackId == null) return missingGroup(tick,"client_registered_entity","not_requested");
-        Entity entity = index.resolveLoaded(trackId);
+        Entity entity = index.resolveVisuallyObserved(trackId);
         if (entity == null) return missingGroup(tick,"client_registered_entity","entity_unavailable");
         if (!(entity instanceof LivingEntity living))
             return missingGroup(tick,"client_registered_entity","not_living_entity");
@@ -215,6 +244,7 @@ public final class ClientObservationCollector {
         value.addProperty("is_dead",living.isDead());
         value.addProperty("health_points",living.getHealth());
         value.addProperty("max_health_points",living.getMaxHealth());
+        appendEntityUseAndSwell(value, living);
         return validGroup(tick,"client_registered_entity",value);
     }
 
@@ -329,16 +359,26 @@ public final class ClientObservationCollector {
         JsonObject value = ClientObservationJson.object();
         JsonArray main = ClientObservationJson.array();
         for (int index = 0; index < PlayerInventory.MAIN_SIZE; index++) {
-            main.add(item(inventory.main.get(index)));
+            main.add(inventoryItem(inventory.main.get(index)));
         }
         value.add("main", main);
         value.addProperty("selected_hotbar_slot", inventory.selectedSlot);
-        value.add("head", item(player.getEquippedStack(EquipmentSlot.HEAD)));
-        value.add("chest", item(player.getEquippedStack(EquipmentSlot.CHEST)));
-        value.add("legs", item(player.getEquippedStack(EquipmentSlot.LEGS)));
-        value.add("feet", item(player.getEquippedStack(EquipmentSlot.FEET)));
-        value.add("offhand", item(player.getEquippedStack(EquipmentSlot.OFFHAND)));
-        value.add("main_hand", item(inventory.main.get(inventory.selectedSlot)));
+        value.add("head", inventoryItem(player.getEquippedStack(EquipmentSlot.HEAD)));
+        value.add("chest", inventoryItem(player.getEquippedStack(EquipmentSlot.CHEST)));
+        value.add("legs", inventoryItem(player.getEquippedStack(EquipmentSlot.LEGS)));
+        value.add("feet", inventoryItem(player.getEquippedStack(EquipmentSlot.FEET)));
+        value.add("offhand", inventoryItem(player.getEquippedStack(EquipmentSlot.OFFHAND)));
+        value.add("main_hand", inventoryItem(inventory.main.get(inventory.selectedSlot)));
+        return value;
+    }
+
+    private static JsonObject inventoryItem(ItemStack stack) {
+        JsonObject value = item(stack);
+        if (stack.isOf(Items.CROSSBOW)) {
+            var projectiles = stack.get(DataComponentTypes.CHARGED_PROJECTILES);
+            if (projectiles != null && !projectiles.isEmpty())
+                value.addProperty("charged_projectile_count", projectiles.getProjectiles().size());
+        }
         return value;
     }
 
@@ -509,6 +549,14 @@ public final class ClientObservationCollector {
         return Math.abs(yawOffset) <= HORIZONTAL_FOV / 2.0 && Math.abs(pitchOffset) <= VERTICAL_FOV / 2.0;
     }
 
+    private static boolean withinEntityFov(PlayerEntity player, Vec3d aim) {
+        double horizontal = Math.sqrt(aim.x * aim.x + aim.z * aim.z);
+        double bearingYaw = Math.toDegrees(Math.atan2(-aim.x, aim.z));
+        double bearingPitch = -Math.toDegrees(Math.atan2(aim.y, horizontal));
+        return withinEntityFov(MathHelper.wrapDegrees(bearingYaw - player.getYaw()),
+                bearingPitch - player.getPitch());
+    }
+
     static boolean intersectsCollisionShape(
             Box body,
             BlockPos position,
@@ -551,13 +599,7 @@ public final class ClientObservationCollector {
                 near.add(new EntityVisibilityCandidate(entity,relative,type,box));
                 continue;
             }
-            Vec3d aim = box.getCenter().subtract(camera);
-            double horizontal = Math.sqrt(aim.x * aim.x + aim.z * aim.z);
-            double bearingYaw = Math.toDegrees(Math.atan2(-aim.x, aim.z));
-            double bearingPitch = -Math.toDegrees(Math.atan2(aim.y, horizontal));
-            double yawOffset = MathHelper.wrapDegrees(bearingYaw - player.getYaw());
-            double pitchOffset = bearingPitch - player.getPitch();
-            if (!withinEntityFov(yawOffset, pitchOffset)) continue;
+            if (!withinEntityFov(player, box.getCenter().subtract(camera))) continue;
             if (!isEntityVisibleApprox(client, player, camera, box)) continue;
             index.offer(entity, relative, type);
         }
@@ -580,6 +622,39 @@ public final class ClientObservationCollector {
             values.add(visibleEntity(player, candidate, candidate.trackId(), name));
         }
         return new VisibleEntityResult(values, index.truncatedCount());
+    }
+
+    private record PlayerNameplate(String trackId, String displayName, Vec3d relativePosition) {}
+
+    static JsonArray collectVisiblePlayerNameplates(MinecraftClient client, PlayerEntity player,
+            Vec3d camera, ClientEntityIndex index) {
+        Entity cameraEntity = client.getCameraEntity();
+        Vec3d origin = player.getPos();
+        var plates = new ArrayList<PlayerNameplate>();
+        for (Entity entity : client.world.getEntities()) {
+            if (!(entity instanceof PlayerEntity target) || target == player || target.isRemoved()
+                    || target.isInvisibleTo(player) || target.isSneaky()
+                    || camera.squaredDistanceTo(target.getPos()) >= 4096.0
+                    || !withinEntityFov(player, target.getBoundingBox().getCenter().subtract(camera))) continue;
+            String displayName = ClientEntityName.visibleName(
+                    target, camera, cameraEntity, null, player.getScoreboardTeam(), !client.options.hudHidden, true);
+            if (displayName == null) continue;
+            plates.add(new PlayerNameplate(index.trackOrRegister(target), displayName,
+                    target.getPos().subtract(origin)));
+        }
+        plates.sort(Comparator.comparingDouble((PlayerNameplate plate) -> plate.relativePosition().lengthSquared())
+                .thenComparing(PlayerNameplate::trackId));
+        JsonArray values = ClientObservationJson.array();
+        for (int i = 0; i < Math.min(plates.size(), ClientEntityIndex.MAX_VISIBLE_ENTITIES); i++) {
+            PlayerNameplate plate = plates.get(i);
+            JsonObject value = ClientObservationJson.object();
+            value.addProperty("track_id", plate.trackId());
+            value.addProperty("entity_type", "minecraft:player");
+            value.addProperty("display_name", plate.displayName());
+            value.add("relative_position", vector(plate.relativePosition()));
+            values.add(value);
+        }
+        return values;
     }
 
     private static double squaredDistanceToBox(Vec3d point, Box box) {
@@ -665,7 +740,25 @@ public final class ClientObservationCollector {
         value.add("equipment", visibleEquipment(entity));
         value.addProperty("hurt_animation_ticks",
                 entity instanceof LivingEntity living ? living.hurtTime : 0);
+        appendEntityUseAndSwell(value, entity);
         return value;
+    }
+
+    private static void appendEntityUseAndSwell(JsonObject value, Entity entity) {
+        Hand activeHand = entity instanceof LivingEntity living && living.isUsingItem()
+                ? living.getActiveHand() : null;
+        value.addProperty("using_item", activeHand != null);
+        nullableString(value, "active_hand", activeHand == null ? null
+                : activeHand == Hand.MAIN_HAND ? "main_hand" : "off_hand");
+        if (entity instanceof CreeperEntity creeper) {
+            value.addProperty("creeper_swell_direction", creeper.getFuseSpeed());
+            value.addProperty("creeper_swell_progress", creeper.getClientFuseTime(1.0f));
+            value.addProperty("creeper_charged", creeper.shouldRenderOverlay());
+        } else {
+            value.add("creeper_swell_direction", JsonNull.INSTANCE);
+            value.add("creeper_swell_progress", JsonNull.INSTANCE);
+            value.add("creeper_charged", JsonNull.INSTANCE);
+        }
     }
 
     private static JsonArray visibleEquipment(Entity entity) {

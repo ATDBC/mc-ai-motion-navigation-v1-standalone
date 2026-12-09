@@ -195,7 +195,7 @@ def test_visual_air_never_overrides_a_hidden_full_block_at_range_boundary():
         visible,air,_,_=cache.frame_pose_air([.5,1.5,0,0,0],[target])
         assert visible.tolist()==[0] and air.tolist()==[3]
         visible,air,_,_=cache.frame_pose_air([.5,1.5,.1,0,0],[target])
-        assert visible.tolist()==[1] and air[0] in (1,4)
+        assert visible.tolist()==[1] and air.tolist()==[0]
 
 def test_visual_air_confirms_a_partly_exposed_downward_cell_without_preobservation():
     api=load();blocks=[]

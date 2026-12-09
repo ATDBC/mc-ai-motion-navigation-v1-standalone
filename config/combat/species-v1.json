@@ -1,0 +1,98 @@
+{
+  "schema_version": "mc2p.species.v1",
+  "species": {
+    "minecraft:zombie": {
+      "engagement": "melee",
+      "adult_min_height_blocks": 1.8,
+      "movement_speed_blocks_per_tick": 0.115,
+      "movement_speed_status": "待 Fabric 校准；原版 movement_speed 属性 0.230000004 不是块每 tick",
+      "melee_box_expansion_blocks": 0.8282856485126004,
+      "melee_range_definition": "自身包围盒在水平两轴各扩展此距离，与目标包围盒求交；0.6 宽双方轴向中心距离约 1.4283",
+      "attack_interval_ticks": 20,
+      "attack_damage_points": 3.0,
+      "max_health_points": 20.0,
+      "natural_armor_points": 2.0,
+      "ranged": false,
+      "explodes": false,
+      "aggro_range_blocks": 35.0,
+      "aggro_range_definition": "原版 follow_range 属性，仅描述追踪能力，不能据此推断服务端当前仇恨",
+      "sources": [
+        "Minecraft 1.21 mapped jar: ZombieEntity.createZombieAttributes (movement_speed=0.230000004, follow_range=35, armor=2, max_health=20, attack_damage=3)",
+        "Minecraft 1.21 mapped jar: MobEntity.getAttackBox and ATTACK_RANGE=sqrt(2.0399999618530273)-0.6000000238418579",
+        "Minecraft 1.21 mapped jar: MeleeAttackGoal.resetCooldown (20 ticks)",
+        "https://maven.fabricmc.net/docs/yarn-1.21%2Bbuild.7/net/minecraft/entity/ai/goal/MeleeAttackGoal.html"
+      ]
+    },
+    "minecraft:creeper": {
+      "engagement": "hit_and_retreat",
+      "max_health_points": 20.0,
+      "movement_speed_attribute": 0.25,
+      "movement_speed_blocks_per_tick": 0.125,
+      "movement_speed_status": "Provisional: movement attribute divided by two, as for the zombie estimate. To be calibrated on Fabric.",
+      "explodes": true,
+      "attack_damage_points": 43.0,
+      "aggro_range_blocks": 16.0,
+      "explosion": {
+        "ignition_distance": 3.0,
+        "defuse_distance": 7.0,
+        "fuse_ticks": 30,
+        "power": 3,
+        "charged_power": 6
+      },
+      "sources": [
+        "Minecraft 1.21 mapped jar: CreeperEntity.createCreeperAttributes, tick, getClientFuseTime and explode",
+        "Minecraft 1.21 mapped jar: CreeperIgniteGoal.canStart, start and tick",
+        "Minecraft 1.21 mapped jar: Explosion.collectBlocksAndDamageEntities (43 maximum raw damage at radius 6, full exposure)",
+        "Minecraft 1.21 mapped jar: MobEntity.createMobAttributes (default follow_range=16)"
+      ]
+    },
+    "minecraft:skeleton": {
+      "engagement": "ranged",
+      "max_health_points": 20.0,
+      "movement_speed_attribute": 0.25,
+      "movement_speed_blocks_per_tick": 0.125,
+      "movement_speed_status": "Provisional: movement attribute divided by two, as for the zombie estimate. To be calibrated on Fabric.",
+      "ranged": true,
+      "attack_damage_points": 4.0,
+      "aggro_range_blocks": 16.0,
+      "ranged_attack": {
+        "draw_ticks": 20,
+        "cooldown_ticks": 40,
+        "projectile_speed": 1.6,
+        "spread": 6.0,
+        "shot_sound": "entity.skeleton.shoot",
+        "back_away_distance": 7.5,
+        "stop_backing_distance": 13.0,
+        "strafe_distance": 15.0,
+        "cancel_after_lost_ticks": 60,
+        "response_window_ticks": 8,
+        "reaction_margin_ticks": 1,
+        "projectile_horizon_ticks": 16
+      },
+      "variants": {
+        "minecraft:stray": {},
+        "minecraft:bogged": {"max_health_points": 16.0, "cooldown_ticks": 70}
+      },
+      "sources": [
+        "Minecraft 1.21 mapped jar: AbstractSkeletonEntity.createAbstractSkeletonAttributes, updateAttackType and shootAt",
+        "Minecraft 1.21 mapped jar: BowAttackGoal.tick",
+        "Minecraft 1.21 mapped jar: ProjectileEntity.setVelocity and PersistentProjectileEntity.tick, onEntityHit and applyDamageModifier (normal difficulty, nominal full-draw hit ceil(1.6 * (2 + 0.11 * 2)) = 4)",
+        "Minecraft 1.21 mapped jar: BoggedEntity.createBoggedAttributes and getRegularAttackInterval"
+      ]
+    },
+    "minecraft:cow": {
+      "engagement": "flee_when_hurt",
+      "max_health_points": 10.0,
+      "movement_speed_attribute": 0.2,
+      "panic_window_ticks": 40,
+      "panic_destination_radius_blocks": 5,
+      "panic_speed_multiplier": 2.0,
+      "panic_speed_status": "待 Fabric 校准",
+      "sources": [
+        "Minecraft 1.21 mapped jar: CowEntity.initGoals (EscapeDangerGoal(mob, 2.0)) and CowEntity.createCowAttributes (max_health=10, movement_speed=0.2)",
+        "Minecraft 1.21 mapped jar: EscapeDangerGoal (NoPenaltyTargeting.find(mob, 5, 4), speed_multiplier=2.0)",
+        "Minecraft 1.21 mapped jar: LivingEntity.getRecentDamageSource (40-tick recent-damage window)"
+      ]
+    }
+  }
+}

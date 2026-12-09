@@ -1,0 +1,7 @@
+test_shared_environment_acquires_a_movement_tick_before_setup ... FAIL
+
+RuntimeError: Fabric trial environment has no movement tick
+AssertionError: "setup has no movement tick" does not match "Fabric trial environment has no movement tick"
+
+Ran 1 test in 104.085s
+FAILED (failures=1)

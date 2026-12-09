@@ -1,16 +1,17 @@
 """B10-C bounded local preparation of a planned JumpGap action."""
 from __future__ import annotations
 
-from mc2p.motion_nav.actions.registry import action_spec
+from mc2p.motion_nav.actions.registry import ACTION_REGISTRY, action_spec
+from mc2p.motion_nav.actions.contracts import EntryObservationContext, SolveTiming
 
+from collections import deque
 from dataclasses import dataclass, replace
 from enum import StrEnum
 import math
 import time
-from uuid import uuid4
 
 from mc2p.contracts.action_v1 import LookV1, MovementV1
-from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
+from mc2p.contracts.common import ContractViolation, require_nonnegative_int
 from mc2p.motion_nav.async_work import (
     AsyncComputationScope,
     AsyncAdmissionDisposition,
@@ -28,65 +29,70 @@ from mc2p.motion_nav.action_route_executor import (
     ActionRouteDecision, ActionRouteExecutor, ActionRouteState,
 )
 from mc2p.motion_nav.body_control import BodyControlPhase
-from mc2p.motion_nav.motion_candidate import (
-    AdmittedMotionCandidate, MotionCandidateContext, MotionCandidateStatus,
-    verified_start_state_matches,
-)
+from mc2p.motion_nav.motion_candidate import AdmittedMotionCandidate, MotionCandidateStatus
 from mc2p.motion_nav.motion_solver import (
-    DEFAULT_AIR_TRANSITION_POLICIES, DEFAULT_GAP_SOLVER_POLICY,
+    _registered_solve_kind,
+    DEFAULT_AIR_TRANSITION_POLICIES,
     AirTransitionSolveRequest, AirTransitionSolverPolicy,
-    GapSolveRequest, GapSolverPolicy, LandingRegion, MotionSolveKind,
+    LandingRegion,
     MotionCommandTick, VerifiedMotionResult, SolveResult, SolveStatus, check_motion_entry,
-    gap_entry_heading_delta_radians, gap_entry_heading_is_aligned,
-    validate_fixed_successor_parent,
+    solve_air_transition,
+    entry_state_can_settle, gap_entry_heading_delta_radians, gap_entry_heading_is_aligned,
+    maximum_start_ticks, minimum_prewarm_prefix_ticks,
 )
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
+from mc2p.motion_nav.recovery import recovery_route_supports, recovery_tick_input
 from mc2p.motion_nav.retry_ledger import (
     LocalAttemptChain, LocalAttemptRegistration, LocalAttemptVerdict,
     RetryLedger, WaitPolicy, WaitVerdict,
 )
 from mc2p.motion_nav.motion_worker import (
     GapMotionSolveJob, GapMotionSolveResult, MotionResultInbox,
-    MotionJobOperation, MotionWorkerPort,
+    MotionInboxRegistration, MotionJobOperation, MotionWorkerPort,
 )
 from mc2p.motion_nav.online_motion import (
     CandidateExecutionWindow, InputApplicationLedger, ProjectionStatus,
-    StateAnchor, project_movement_command,
+    StateAnchor, project_movement_command, input_responsibility_status,
+    InputResponsibilityStatus,
 )
 from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds, PhysicsWorldView
 from mc2p.motion_nav.physics_1_21 import step
-from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET, TickInput
+from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET, food_allows_sprint
+from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
 from mc2p.motion_nav.route_admission import ActiveRoute, RouteAdmitter
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.safe_ground_control import (
-    verified_ground_recovery_movement, verified_ground_rollout,
+from mc2p.motion_nav.safety import (
+    verified_ground_recovery_movement, ground_entry_rest_tail,
+    neutral_ground_next_tick, sneak_ground_settling, prewarm_ground_tick,
     verified_ground_target_movement,
 )
-from mc2p.motion_nav.world_model import BlockPos
-from mc2p.motion_nav.segment_entry import MotionContinuationRequirement, SegmentEntryWindow
-from mc2p.motion_nav.movement_transition import MovementMode
-from mc2p.motion_nav.fixed_route import GroundHandoffDisposition
-from mc2p.motion_nav.prepared_motion import (
-    PreparedActionPreparation, PreparedAdmissionStatus, PreparedComputeStatus, PreparedScanBudget,
-    PreparedQueryStatus, PreparedSubmitResult, PreparedSubmitStatus, StreamGeneration,
+from mc2p.motion_nav.world_model import Aabb, BlockPos, WorldView
+from mc2p.motion_nav.segment_entry import (
+    MotionContinuationRequirement, SegmentEntryWindow, physics_fits_segment_entry,
+    MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK, moving_ground_continuation_progress,
 )
+from mc2p.motion_nav.ground_modes import observed_ground_mode
+from mc2p.motion_nav.movement_transition import MovementMode
+from mc2p.motion_nav.fixed_route import GroundHandoffDisposition, SyncTakeoffApproachState
 
 
 _RESOURCE_ASSUMPTIONS = ("server_hunger_clock_not_in_physics_state",)
-_MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK = 36.0
 _GROUNDED_ENTRY_RECOVERY_POLICY = WaitPolicy(40, 2_000_000_000)
+_ENTRY_STATE_WAIT_POLICY = WaitPolicy(20, 1_000_000_000)
 _MOTION_SOLVE_LIMIT_NS = 1_000_000_000
 _MOTION_SOLVE_LIMIT_TICKS = 20
-_PREPARED_ACTION_SCAN_BUDGET = PreparedScanBudget(65_536, 65_536, 1)
+_MOTION_INBOX_WAIT_POLICY = WaitPolicy(_MOTION_SOLVE_LIMIT_TICKS, _MOTION_SOLVE_LIMIT_NS)
+# T112: limit per-tick synchronous checks to the final three-block approach.
+_SYNC_TAKEOFF_CHECK_RANGE_BLOCKS = 3.0
+SYNC_TAKEOFF_CHECK_HISTORY_CAPACITY = 256
 
 
 def _gap_physics_bounds(
         world: PhysicsWorldView, anchor: StateAnchor,
-        request: GapSolveRequest | AirTransitionSolveRequest) -> PhysicsWorldBounds:
+        request: AirTransitionSolveRequest) -> PhysicsWorldBounds:
     """Copy only the collision volume one bounded gap solve can reach."""
     if (type(world) is not PhysicsWorldView or type(anchor) is not StateAnchor
-            or type(request) not in {
-                GapSolveRequest, AirTransitionSolveRequest}):
+            or type(request) is not AirTransitionSolveRequest):
         raise ContractViolation("motion physics snapshot requires typed inputs")
     state = anchor.physics_state
     x, y, z = state.position
@@ -133,6 +139,21 @@ class GapPreparationStatus(StrEnum):
     REVALIDATION_REQUIRED = "revalidation_required"
 
 
+class MotionTerminalFailureKind(StrEnum):
+    NEEDS_WORLD = "needs_world"
+    NO_SOLUTION = "no_solution_within_search"
+    NEEDS_STATE = "needs_state"
+    BASIS_CHANGED = "basis_changed"
+
+
+@dataclass(frozen=True, slots=True)
+class MotionTerminalFailure:
+    kind: MotionTerminalFailureKind | None
+    action_index: int
+    missing_cells: tuple[BlockPos, ...] = ()
+    read_cells: tuple[BlockPos, ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class GapPreparationResult:
     status: GapPreparationStatus
@@ -149,7 +170,16 @@ class GapPreparationResult:
             raise ContractViolation("ready gap preparation requires admitted motion")
 
 
-def _air_action_kind(action) -> MotionSolveKind | None:
+@dataclass(frozen=True, slots=True)
+class SyncTakeoffCheck:
+    action_index: int
+    movement_tick: int
+    request: AirTransitionSolveRequest | None
+    solve_result: SolveResult | None
+    preparation: GapPreparationResult
+
+
+def _air_action_kind(action) -> str | None:
     return action_spec(action).solve_kind
 
 
@@ -184,17 +214,11 @@ def _following_motion_direction(
     following_air_direction = _air_action_direction(following)
     if following_air_direction is not None:
         return following_air_direction
-    if type(following) is not WalkSegment:
+    fixed_route = action_spec(following).following_fixed_route(following)
+    if fixed_route is None:
         return None
-    if type(action) is JumpUpSegment:
-        start_x, _, start_z = (
-            action.edge.end[0] + .5,
-            float(action.edge.end[1]),
-            action.edge.end[2] + .5,
-        )
-    else:
-        start_x, _, start_z = action.end_surface.position
-    for point in following.fixed_route.points:
+    start_x, _, start_z = ACTION_REGISTRY.for_type(type(action)).following_motion_base_position(action)
+    for point in fixed_route.points:
         dx, dz = point.x - start_x, point.z - start_z
         if math.hypot(dx, dz) <= 1.0e-7:
             continue
@@ -205,45 +229,11 @@ def _following_motion_direction(
     return None
 
 
-def _planned_gap_request(
-        route: ActiveRoute, action_index: int, anchor: StateAnchor,
-        execution_window: CandidateExecutionWindow,
-        policy: GapSolverPolicy = DEFAULT_GAP_SOLVER_POLICY,
-) -> tuple[GapSolveRequest | None, str]:
-    if not 0 <= action_index < len(route.action_route.actions):
-        return None, "action_index_outside_route"
-    action = route.action_route.actions[action_index]
-    if type(action) is not JumpGapSegment:
-        return None, "route_action_is_not_jump_gap"
-    direction = _air_action_direction(action)
-    if direction is None:
-        return None, "jump_gap_is_outside_b10b_trial"
-    region = action.end_surface.region
-    half_width = anchor.physics_state.body_width / 2.0
-    min_x, max_x = region.min_x + half_width, region.max_x - half_width
-    min_z, max_z = region.min_z + half_width, region.max_z - half_width
-    if max_x <= min_x or max_z <= min_z:
-        return None, "landing_region_narrower_than_body"
-    landing = LandingRegion(
-        min_x, max_x, min_z, max_z, action.end_surface.position[1],
-    )
-    exit_direction = _following_motion_direction(route, action_index, action)
-    return GapSolveRequest(
-        direction, landing, execution_window,
-        max_candidates=12, max_ticks=20,
-        recovery_horizon_ticks=20,
-        exit_direction=exit_direction,
-        exit_motion_ticks=1 if exit_direction is not None else 0,
-        policy=policy,
-        continuation=_planned_continuation(route, action_index, anchor),
-    ), "ready"
-
-
 def _planned_air_transition_request(
         route: ActiveRoute, action_index: int, anchor: StateAnchor,
         execution_window: CandidateExecutionWindow,
         damage_budget: TaskDamageBudget,
-        policies: dict[MotionSolveKind, AirTransitionSolverPolicy],
+        policies: dict[str, AirTransitionSolverPolicy],
 ) -> tuple[AirTransitionSolveRequest | None, str]:
     if not 0 <= action_index < len(route.action_route.actions):
         return None, "action_index_outside_route"
@@ -251,9 +241,10 @@ def _planned_air_transition_request(
     kind = _air_action_kind(action)
     if kind is None:
         return None, "route_action_is_not_air_transition"
+    spec = action_spec(action)
     direction = _air_action_direction(action)
     if direction is None:
-        return None, "air_transition_relation_is_unsupported"
+        return None, spec.unsupported_solve_relation_reason
     landing = _air_action_landing(action, anchor)
     if landing is None:
         return None, "landing_region_narrower_than_body"
@@ -261,15 +252,26 @@ def _planned_air_transition_request(
     if policy is None:
         return None, "air_transition_policy_missing"
     exit_direction = _following_motion_direction(route, action_index, action)
+    continuation = _planned_continuation(route, action_index, anchor)
+    actions = route.action_route.actions
+    following = actions[action_index + 1] if action_index + 1 < len(actions) else None
+    allow_stable_exit_fallback = (
+        spec.allows_stable_landing_fallback
+        and continuation is None
+        and exit_direction is not None
+        and following is not None
+        and action_spec(following).following_fixed_route(following) is not None
+    )
     return AirTransitionSolveRequest(
-        kind, direction, landing, execution_window, damage_budget,
-        max_candidates=min(64, len(policy.templates)),
+        kind, direction, landing, execution_window, spec.solve_damage_budget(damage_budget),
+        max_candidates=min(spec.maximum_solve_candidates, len(policy.templates)),
         max_ticks=action_spec(action).solve_geometry(action, anchor).maximum_ticks,
         recovery_horizon_ticks=action_spec(action).solve_geometry(action, anchor).maximum_ticks,
         exit_direction=exit_direction,
         exit_motion_ticks=1 if exit_direction is not None else 0,
-        policy=policy,
-        continuation=_planned_continuation(route, action_index, anchor),
+        policy=spec.solve_policy(policy, continuation),
+        continuation=continuation,
+        allow_stable_exit_fallback=allow_stable_exit_fallback,
     ), "ready"
 
 
@@ -284,39 +286,31 @@ def _planned_continuation(route, action_index, anchor):
     if following_index >= len(route.action_route.actions):
         return None
     following = route.action_route.actions[following_index]
-    if type(following) is not WalkSegment or following.traversal_plan is not None:
+    if not action_spec(following).accepts_moving_handoff(following):
         return None
     transition = following.transition
     mode = transition.mode if transition is not None else MovementMode.WALK
-    if mode is not MovementMode.WALK:
-        return None
     points = following.fixed_route.points
     if len(points) < 2:
         return None
-    first, second = points[:2]
-    dx, dz = second.x - first.x, second.z - first.z
-    distance = math.hypot(dx, dz)
-    direction = _air_action_direction(route.action_route.actions[action_index])
-    if (distance <= .6 or abs(second.y - first.y) > 1.0e-7
-            or direction is None
-            or abs(dx / distance - direction[0]) > 1.0e-7
-            or abs(dz / distance - direction[1]) > 1.0e-7):
-        return None
-    # Search nodes on one straight leg are reference samples, not turns. The
-    # permission stops before the first real corner, height or segment boundary.
-    for point in points[2:]:
-        offset_x, offset_z = point.x - first.x, point.z - first.z
-        progress = offset_x * direction[0] + offset_z * direction[1]
-        lateral = -offset_x * direction[1] + offset_z * direction[0]
-        if (abs(lateral) > 1.0e-7 or abs(point.y - first.y) > 1.0e-7
-                or progress <= distance + 1.0e-7):
-            break
-        distance = progress
+    first = points[0]
+    action = route.action_route.actions[action_index]
+    direction = _air_action_direction(action)
     maximum_speed = (transition.entry.maximum_speed_blocks_per_second
                      if transition is not None else 4.4)
+    if action_spec(action).kind_name == "long_jump":
+        from mc2p.motion_nav.segment_entry import turn_exit_window
+        turn = turn_exit_window(direction, tuple((p.x, p.y, p.z) for p in points[:2]),
+                                maximum_speed, route_id=following.fixed_route.route_id)
+        if turn is not None:
+            return turn
+    progress = moving_ground_continuation_progress(
+        tuple((point.x, point.y, point.z) for point in points), direction)
+    if progress is None:
+        return None
     window = SegmentEntryWindow(
         (first.x, first.y, first.z), (float(direction[0]), float(direction[1])),
-        -.2, min(4.0, distance - .4), .2,
+        -.2, progress, .2,
         first.y - 1.0e-7, first.y + 1.0e-7,
         0.0, maximum_speed, math.radians(5),
         frozenset({"standing"}), frozenset({mode}), None, None,
@@ -336,85 +330,6 @@ def _planned_continuation(route, action_index, anchor):
                                          recovery_window)
 
 
-def prepare_planned_gap_motion(
-        route: ActiveRoute, action_index: int, anchor: StateAnchor,
-        world: PhysicsWorldView, *, candidate_revision: int,
-        intended_start_tick: int,
-        changed_cells: tuple[BlockPos, ...] = (),
-        damage_budget: TaskDamageBudget = TaskDamageBudget(),
-        admitter: RouteAdmitter | None = None,
-        precomputed: SolveResult | None = None,
-        policy: GapSolverPolicy = DEFAULT_GAP_SOLVER_POLICY,
-        input_ledger: InputApplicationLedger | None = None,
-) -> GapPreparationResult:
-    """Resolve one planned edge without recomputing the global route."""
-    if (type(route) is not ActiveRoute or type(anchor) is not StateAnchor
-            or type(world) is not PhysicsWorldView
-            or type(changed_cells) is not tuple
-            or (precomputed is not None and type(precomputed) is not SolveResult)):
-        raise ContractViolation("gap preparation requires route, anchor and world")
-    require_nonnegative_int(action_index, "action index")
-    require_nonnegative_int(candidate_revision, "candidate revision")
-    require_nonnegative_int(intended_start_tick, "intended start tick")
-    request, request_reason = _planned_gap_request(
-        route, action_index, anchor,
-        CandidateExecutionWindow(intended_start_tick, intended_start_tick + 1),
-        policy,
-    )
-    if request is None:
-        return GapPreparationResult(
-            GapPreparationStatus.UNSUPPORTED_ROUTE_ACTION,
-            reason=request_reason,
-        )
-    if precomputed is None:
-        return GapPreparationResult(
-            GapPreparationStatus.PRECOMPUTED_REQUIRED,
-            reason="precomputed_required",
-        )
-    solved = precomputed
-    if solved.status is not SolveStatus.SOLVED or solved.proof is None:
-        return GapPreparationResult(
-            GapPreparationStatus.SOLVE_FAILED,
-            solve_result=solved, reason=solved.status.value,
-        )
-    if (solved.proof.direction != request.direction
-            or not _same_landing_region(
-                solved.proof.landing, request.landing,
-            )
-            or solved.proof.exit_direction != request.exit_direction
-            or solved.proof.exit_motion_ticks != request.exit_motion_ticks
-            or solved.proof.continuation != request.continuation):
-        return GapPreparationResult(
-            GapPreparationStatus.SOLVE_FAILED,
-            solve_result=solved, reason="precomputed_connection_mismatch",
-        )
-    route_admitter = admitter or RouteAdmitter()
-    reusable = route_admitter.bind_verified_motion(
-        route, solved.proof, action_index=action_index,
-        candidate_revision=candidate_revision,
-        damage_budget=damage_budget,
-        accepted_resource_incomplete_reasons=_RESOURCE_ASSUMPTIONS,
-    )
-    admitted = route_admitter.admit_verified_motion(
-        reusable, route, anchor, candidate_revision=candidate_revision,
-        intended_start_tick=intended_start_tick,
-        changed_cells=changed_cells, damage_budget=damage_budget,
-        world=world,
-        input_ledger=input_ledger,
-    )
-    if admitted.status is not MotionCandidateStatus.ACCEPTED:
-        return GapPreparationResult(
-            (GapPreparationStatus.REVALIDATION_REQUIRED
-             if admitted.status is MotionCandidateStatus.NEEDS_REVALIDATION else
-             GapPreparationStatus.ADMISSION_REJECTED),
-            solve_result=solved, reason=admitted.reason,
-            retryable=admitted.retryable,
-        )
-    return GapPreparationResult(
-        GapPreparationStatus.READY, admitted.candidate, solved, "ready",
-    )
-
-
 def prepare_planned_air_transition(
         route: ActiveRoute, action_index: int, anchor: StateAnchor,
         world: PhysicsWorldView, *, candidate_revision: int,
@@ -423,7 +338,7 @@ def prepare_planned_air_transition(
         damage_budget: TaskDamageBudget = TaskDamageBudget(),
         admitter: RouteAdmitter | None = None,
         precomputed: SolveResult | None = None,
-        policies: dict[MotionSolveKind, AirTransitionSolverPolicy]
+        policies: dict[str, AirTransitionSolverPolicy]
         = DEFAULT_AIR_TRANSITION_POLICIES,
         input_ledger: InputApplicationLedger | None = None,
 ) -> GapPreparationResult:
@@ -459,13 +374,16 @@ def prepare_planned_air_transition(
             solve_result=solved, reason=solved.status.value,
         )
     proof = solved.proof
-    if (proof.kind is not request.kind
+    checks_kind_and_budget = action_spec(route.action_route.actions[action_index]).checks_precomputed_kind_and_budget
+    proof_exit = proof.exit_direction, proof.exit_motion_ticks
+    exit_matches = (proof_exit == (request.exit_direction, request.exit_motion_ticks)
+                    or (request.allow_stable_exit_fallback and proof_exit == (None, 0)))
+    if ((checks_kind_and_budget and proof.kind != request.kind)
             or proof.direction != request.direction
             or not _same_landing_region(proof.landing, request.landing)
-            or proof.exit_direction != request.exit_direction
-            or proof.exit_motion_ticks != request.exit_motion_ticks
+            or not exit_matches
             or proof.continuation != request.continuation
-            or proof.damage_budget != damage_budget):
+            or (checks_kind_and_budget and proof.damage_budget != request.damage_budget)):
         return GapPreparationResult(
             GapPreparationStatus.SOLVE_FAILED,
             solve_result=solved, reason="precomputed_connection_mismatch",
@@ -497,23 +415,24 @@ def prepare_planned_air_transition(
 
 
 class MotionRouteCoordinator:
-    """Connect one active route to bounded background motion solving."""
+    """Connect one active route to its declared motion solving timing."""
 
     def __init__(self, route: ActiveRoute, executor: ActionRouteExecutor,
-                 worker: MotionWorkerPort, *,
+                 worker: MotionWorkerPort | None, *,
                  damage_budget: TaskDamageBudget = TaskDamageBudget(),
+                 require_landing_sight: bool = False,
                  retry_ledger: RetryLedger,
                  computation_scope: AsyncComputationScope,
                  result_inbox: MotionResultInbox | None = None,
                  owner_instance_id: str | None = None,
+                 route_admitter: RouteAdmitter | None = None,
                  clock_ns=time.monotonic_ns,
-                 gap_solver_policy: GapSolverPolicy = DEFAULT_GAP_SOLVER_POLICY,
                  air_transition_policies: dict[
-                     MotionSolveKind, AirTransitionSolverPolicy
+                     str, AirTransitionSolverPolicy
                  ] = DEFAULT_AIR_TRANSITION_POLICIES) -> None:
         if (type(route) is not ActiveRoute
                 or type(executor) is not ActionRouteExecutor
-                or not isinstance(worker, MotionWorkerPort)
+                or (worker is not None and not isinstance(worker, MotionWorkerPort))
                 or type(damage_budget) is not TaskDamageBudget
                 or type(retry_ledger) is not RetryLedger
                 or type(computation_scope) is not AsyncComputationScope
@@ -522,24 +441,30 @@ class MotionRouteCoordinator:
                 or (result_inbox is not None
                     and type(result_inbox) is not MotionResultInbox)
                 or not callable(clock_ns)
-                or type(gap_solver_policy) is not GapSolverPolicy
                 or type(air_transition_policies) is not dict
-                or any(type(kind) is not MotionSolveKind
+                or any(not _registered_solve_kind(kind)
                        or type(policy) is not AirTransitionSolverPolicy
-                       or policy.kind is not kind
+                       or policy.kind != kind
                        for kind, policy in air_transition_policies.items())):
             raise ContractViolation("motion route coordination requires typed owners")
+        if worker is None and any(action_spec(action).needs_background_solving
+                                  for action in route.action_route.actions):
+            raise ContractViolation("background route actions require a motion worker")
+        self.sync_takeoff_checks: deque[dict] = deque(maxlen=SYNC_TAKEOFF_CHECK_HISTORY_CAPACITY)
+        self.sync_takeoff_check_count = 0
+        self.sync_takeoff_checks_dropped = 0
+        self._sync_takeoff_last_check: SyncTakeoffCheck | None = None
         self.route = route
+        self._route_admitter = route_admitter or RouteAdmitter()
         self.executor = executor
         self.worker = worker
-        self.gap_solver_policy = gap_solver_policy
         self.air_transition_policies = dict(air_transition_policies)
         self.damage_budget = damage_budget
+        self._require_landing_sight = require_landing_sight
         self.retry_ledger = retry_ledger
         self.computation_scope = computation_scope
         self._owns_result_inbox = result_inbox is None
         self.result_inbox = result_inbox or MotionResultInbox()
-        self.executor.bind_prepared_result_inbox(self.result_inbox, owner_id=f"route/{route.route_id}")
         self._clock = clock_ns
         from mc2p.motion_nav.async_work import AsyncOwnerScope
         self._owner_instance_id = owner_instance_id or AsyncOwnerScope().allocate()
@@ -559,355 +484,183 @@ class MotionRouteCoordinator:
         self.unidentified_results = 0
         self.last_failure_attempt_id: str | None = None
         self.last_failure_reason = ""
+        self._terminal_failure: MotionTerminalFailure | None = None
         self._grounded_recovery_wait_id: str | None = None
         self._local_attempts = LocalAttemptChain(maximum_failures=3)
         self._local_attempt_action_index = executor.action_index
+        self._entry_state_request: AirTransitionSolveRequest | None = None
+        self._entry_state_action_index: int | None = None
         self._reanchor_after_landing_action: int | None = None
-        self._prepared_streams: dict[int, StreamGeneration] = {}
-        self._prepared_signature: tuple | None = None
-        self._prepared_fields: PreparedActionPreparation | None = None
-        self._prepared_submission: PreparedSubmitResult | None = None
-        self._selected_preparation: tuple[int, VerifiedMotionResult] | None = None
-        self._selection_request = None
-        self._selection_anchor: StateAnchor | None = None
-        self._selection_ledger_id: str | None = None
-        self.executor.bind_prepared_handoff_context(route_revision=route.route_revision,
-                                                    generation_for=self.generation_for)
+    def preserves_sync_program_window(self, decision: ActionRouteDecision) -> bool:
+        index = self.executor.action_index
+        return (decision.verified_command_index is not None
+                and 0 <= index < len(self.route.action_route.actions)
+                and action_spec(self.route.action_route.actions[index]).solve_timing
+                    is SolveTiming.SYNC_TAKEOFF)
 
-    def generation_for(self, action_index: int) -> StreamGeneration | None:
-        require_nonnegative_int(action_index, "prepared stream action index")
-        return self._prepared_streams.get(action_index)
-
-    def prepare_fixed_successor(self, result: GapMotionSolveResult, request,
-                                context: MotionCandidateContext, anchor: StateAnchor,
-                                world: PhysicsWorldView, *, ledger_identity: str,
-                                expected_work_identity: AsyncWorkIdentity) -> PreparedSubmitResult:
-        """Register explicitly selected fixed inputs without running the parent.
-
-        The caller keeps the independent current request/context/identity.
-        This preparation boundary never admits the parent's committed suffix.
-        """
-        from mc2p.motion_nav.world_snapshot import DependencyStatus
-        require_identifier(ledger_identity, "fixed successor ledger")
-        proof = None if type(result) is not GapMotionSolveResult else result.solve_result.proof
-        if (proof is None or type(context) is not MotionCandidateContext
-                or type(anchor) is not StateAnchor or type(world) is not PhysicsWorldView
-                or type(expected_work_identity) is not AsyncWorkIdentity
-                or result.work_identity != expected_work_identity
-                or expected_work_identity.scope != self.computation_scope
-                or expected_work_identity.owner_instance_id != self._owner_instance_id
-                or expected_work_identity.work_kind is not AsyncWorkKind.MOTION_SOLVE
-                or result.connection_id != expected_work_identity.subject_id
-                or result.candidate_revision != expected_work_identity.revision
-                or context.candidate_revision != result.candidate_revision
-                or context.candidate_revision <= self._candidate_revision
-                or context.planning_request_id != self.route.source_request_id
-                or context.planning_generation != self.route.planning_generation
-                or context.goal_id != self.route.goal_id or context.goal_revision != self.route.goal_revision
-                or context.route_id != self.route.route_id or context.route_revision != self.route.route_revision
-                or context.action_index != self.executor.action_index
-                or context.damage_budget != self.damage_budget
-                or proof.damage_budget != self.damage_budget
-                or anchor.physics_state != proof.entry_state
-                or anchor.session != world.session
-                or anchor.input_projection_version != proof.input_projection_version
-                or self._work_identity is not None):
-            raise ContractViolation("fixed successor selection differs from the current candidate context")
-        spec = request.fixed_successor_spec
-        validate_fixed_successor_parent(proof, request, spec)
-        binding = proof.successor_binding
-        source = world._world._owner
-        index = context.action_index + 1
-        if (source is None or index >= len(self.route.action_route.actions)
-                or action_spec(self.route.action_route.actions[index]).solve_kind is not spec.kind
-                or source.dependency_changes(binding.parent_dependency_versions).status is not DependencyStatus.UNCHANGED
-                or source.dependency_changes(binding.dependency_versions).status is not DependencyStatus.UNCHANGED
-                or binding.damage_remaining_points != max(0., self.damage_budget.maximum_expected_damage_points
-                    - self.executor.completed_movement_damage_points - proof.maximum_expected_damage_points)):
-            raise ContractViolation("fixed successor source, dependencies or remaining damage changed")
-        self.result_inbox.bind_world(source)
-        stream = StreamGeneration.from_selected_fields(generation_id="stream-" + uuid4().hex,
-            owner_id=f"route/{self.route.route_id}", request_id="motion-" + uuid4().hex,
-            route_id=self.route.route_id, action_index=index, expected_inputs=binding.expected_inputs,
-            entry_identity=(binding.entry_state,), requested_window=binding.requested_window,
-            suffix_identity=binding.suffix_identity,
-            late_start_hold_input=TickInput(0., 0., False, False, False, binding.entry_state.yaw_radians))
-        self._candidate_revision = context.candidate_revision + 1
-        identity = AsyncWorkIdentity(self.computation_scope, self._owner_instance_id,
-            AsyncWorkKind.MOTION_SOLVE, stream.request_id, self._candidate_revision)
-        fields = PreparedActionPreparation("job-" + uuid4().hex, identity, stream,
-            self.route.route_revision, self._candidate_revision, self.route.goal_revision,
-            spec.commands, binding.exit_state, ledger_identity, anchor.physics_state,
-            binding.dependency_versions, binding.ruleset, self.damage_budget,
-            binding.damage_remaining_points, spec.scan_budget, fallback_candidates=spec.fallback_candidates)
-        self._prepared_streams[index] = stream
-        return self._register_action_preparation(fields, binding.preparation_bounds,
-                                                 submitted_tick=anchor.movement_tick_id)
-
-    def apply_fixed_successor_preparation(self, *, movement_tick: int,
-                                          current_scope: AsyncComputationScope) -> bool:
-        """Install a registered candidate through the existing async apply."""
-        fields = self._prepared_fields
-        if fields is None or not self._is_fixed_preparation(fields):
-            return False
-        if (current_scope != self.computation_scope or not self.worker.is_alive()
-                or movement_tick >= fields.stream.requested_window.earliest_start_tick):
-            self._abandon_prepared_successor(fields, "fixed_successor_no_longer_eligible")
-            return False
-        query = self.result_inbox.query_prepared(fields.async_identity, movement_tick=movement_tick)
-        if query.handle is None:
-            return False
-        return self._apply_admitted_work(fields.async_identity, current_scope=current_scope,
-            install=lambda: self.executor.install_prepared_motion(query.handle),
-            retirement_cause="fixed_successor_preparation_installed")
-
-    @staticmethod
-    def _is_fixed_preparation(fields: PreparedActionPreparation) -> bool:
-        from mc2p.motion_nav.motion_chain import SuccessorPreparationReference
-        return (len(fields.stream.suffix_identity) == 1
-                and type(fields.stream.suffix_identity[0]) is SuccessorPreparationReference)
-
-    def fixed_successor_eligibility(self, anchor: StateAnchor, world: PhysicsWorldView, *,
-                                    current_scope: AsyncComputationScope,
-                                    ledger_identity: str, owner_id: str) -> PreparedQueryStatus:
-        """Compare already prepared values at L; this grants no permission."""
-        from mc2p.motion_nav.world_snapshot import DependencyStatus
-        fields = self._prepared_fields
-        if fields is None or not self._is_fixed_preparation(fields):
-            return PreparedQueryStatus.NOT_READY
-        binding = fields.stream.suffix_identity[0]
-        source = world._world._owner
-        if anchor.movement_tick_id != binding.entry_state.movement_tick_id:
-            if anchor.movement_tick_id > binding.entry_state.movement_tick_id:
-                self._abandon_prepared_successor(fields, "fixed_successor_missed_exact_tick")
-            return PreparedQueryStatus.TIMING_MISMATCH
-        valid = (current_scope == self.computation_scope and ledger_identity == fields.ledger_id
-            and owner_id == fields.stream.owner_id
-            and verified_start_state_matches(anchor.physics_state, binding.entry_state)
-            and anchor.session == binding.entry_state.session and world.session == binding.entry_state.session
-            and anchor.ruleset_id == binding.ruleset.ruleset_id
-            and anchor.state_schema == binding.ruleset.state_schema
-            and anchor.input_projection_version == binding.input_projection_version
-            and world.ruleset == binding.ruleset
-            and source is not None
-            and source.dependency_changes(binding.parent_dependency_versions).status is DependencyStatus.UNCHANGED
-            and source.dependency_changes(binding.dependency_versions).status is DependencyStatus.UNCHANGED)
-        if not valid:
-            self._abandon_prepared_successor(fields, "fixed_successor_basis_changed")
-            return PreparedQueryStatus.ENTRY_MISMATCH
-        query = self.result_inbox.query_prepared(fields.async_identity, movement_tick=anchor.movement_tick_id)
-        if query.handle is None or self._work_identity is not None:
-            self._abandon_prepared_successor(fields, "fixed_successor_not_ready_at_landing")
-            return PreparedQueryStatus.NOT_READY
-        if source.dependency_changes(query.handle.hot_view.dependency_versions).status is not DependencyStatus.UNCHANGED:
-            self._abandon_prepared_successor(fields, "fixed_successor_full_proof_dependency_changed")
-            return PreparedQueryStatus.DEPENDENCY_CHANGED
-        return query.status
-
-    def prepare_upcoming_action(self, anchor: StateAnchor, world: PhysicsWorldView, *, ledger_identity: str):
-        """Select a strict successor from the branch confirmed by a real receipt."""
-        require_identifier(ledger_identity, "prepared ledger identity")
-        exit_state = self.executor.active_verified_exit_state()
-        index = self.executor.action_index + 1
-        if (type(anchor) is not StateAnchor or type(world) is not PhysicsWorldView or exit_state is None
-                or index >= len(self.route.action_route.actions) or _air_action_kind(self.route.action_route.actions[index]) is None):
-            raise ContractViolation("upcoming preparation requires a confirmed incumbent branch and strict successor")
-        if self._work_identity is not None:
-            return self._prepared_submission
-        predicted = replace(anchor, movement_tick_id=exit_state.movement_tick_id, physics_state=exit_state)
-        window = CandidateExecutionWindow(exit_state.movement_tick_id + 1, exit_state.movement_tick_id + 2)
-        action = self.route.action_route.actions[index]
-        request, _ = (_planned_gap_request(self.route, index, predicted, window, self.gap_solver_policy)
-            if type(action) is JumpGapSegment else _planned_air_transition_request(
-                self.route, index, predicted, window, self.damage_budget, self.air_transition_policies))
-        if request is None:
-            raise ContractViolation("the admitted successor has no supported motion selection contract")
-        source = self.executor._last_prepared_frame.world._owner
-        if source is None:
-            raise ContractViolation("next action selection needs the formal world snapshot owner")
-        self.result_inbox.bind_world(source)
-        self._candidate_revision += 1
-        connection = self._connection_id(index)
-        identity = AsyncWorkIdentity(self.computation_scope, self._owner_instance_id,
-                                     AsyncWorkKind.MOTION_SOLVE, connection, self._candidate_revision)
-        result = self.result_inbox.register_action_selection(identity, predicted, request,
-                                                             _gap_physics_bounds(world, predicted, request))
-        if result.status is PreparedSubmitStatus.ACCEPTED:
-            now = self._clock()
-            work_window = AsyncWorkWindow(anchor.movement_tick_id, now, now + _MOTION_SOLVE_LIMIT_NS)
-            self._work.begin(identity, work_window)
-            self._remember_work_window(identity, work_window)
-            self._pending_connection, self._pending_action_index = connection, index
-            self._pending_submitted_tick = anchor.movement_tick_id
-            self._selection_request, self._selection_anchor, self._selection_ledger_id = request, predicted, ledger_identity
-        return result
-
-    def _accept_upcoming_selection(self, result: GapMotionSolveResult, *, current_scope: AsyncComputationScope):
-        request, predicted, ledger_id = self._selection_request, self._selection_anchor, self._selection_ledger_id
-        index = self._pending_action_index
-        proof = result.solve_result.proof
-        valid = (request is not None and predicted is not None and index is not None
-            and result.work_identity == self._work_identity and result.connection_id == self._pending_connection
-            and result.candidate_revision == self._candidate_revision and current_scope == self.computation_scope
-            and result.solve_result.status is SolveStatus.SOLVED and proof is not None
-            and proof.entry_state == predicted.physics_state and proof.execution_window == request.execution_window
-            and proof.direction == request.direction and _same_landing_region(proof.landing, request.landing)
-            and proof.exit_direction == request.exit_direction and proof.exit_motion_ticks == request.exit_motion_ticks
-            and proof.continuation == request.continuation
-            and proof.ruleset_id == JAVA_1_21_RULESET.ruleset_id)
-        self._retire_work("upcoming_motion_selected" if valid else "upcoming_motion_selection_rejected")
-        if valid:
-            self._selected_preparation = (index, proof)
-            return self.prepare_action(index, proof.commands, predicted, ledger_identity=ledger_id)
+    def _sync_takeoff_index(self) -> int | None:
+        index = self.executor.action_index
+        actions = self.route.action_route.actions
+        if not 0 <= index < len(actions):
+            return None
+        if type(actions[index]) is WalkSegment and index + 1 < len(actions):
+            index += 1
+        if (action_spec(actions[index]).solve_timing is SolveTiming.SYNC_TAKEOFF
+                and not self.executor.has_verified_motion(index)):
+            return index
         return None
 
-    def prepare_action(self, action_index: int, selected_commands: tuple[MotionCommandTick, ...],
-                       anchor: StateAnchor, *, ledger_identity: str) -> PreparedSubmitResult:
-        """Freeze a parent input choice; the sole receiver completes its request."""
-        require_nonnegative_int(action_index, "prepared action index")
-        require_identifier(ledger_identity, "prepared ledger identity")
-        if (type(anchor) is not StateAnchor or type(selected_commands) is not tuple
-                or not 1 <= len(selected_commands) <= 40
-                or any(type(command) is not MotionCommandTick for command in selected_commands)
-                or not self.executor.action_index <= action_index < min(
-                    len(self.route.action_route.actions), self.executor.action_index + 2)):
-            raise ContractViolation("action preparation requires the current or immediately following selected action")
-        selected = (self._selected_preparation[1] if self._selected_preparation is not None
-                    and self._selected_preparation[0] == action_index else self.executor.selected_motion(action_index))
-        if (selected is None or selected.commands != selected_commands
-                or selected.entry_state != anchor.physics_state
-                or selected.kind is not action_spec(self.route.action_route.actions[action_index]).solve_kind):
-            raise ContractViolation("fixed preparation must retain its independent SOLVE choice and exact entry")
-        real_anchor, ledger = self.executor.preparation_anchor, self.executor.preparation_ledger
-        if real_anchor is None or ledger is None:
-            raise ContractViolation("preparation needs the incumbent's actual input and body facts")
-        source = self.executor._last_prepared_frame.world._owner
-        if source is None:
-            raise ContractViolation("formal action preparation needs the existing world snapshot owner")
-        self.result_inbox.bind_world(source)
-        inputs = tuple(project_movement_command(anchor.physics_state, command.movement,
-            movement_yaw_radians=command.required_movement_yaw_radians).tick_input for command in selected_commands)
-        if any(item is None for item in inputs):
-            raise ContractViolation("selected inputs do not have a supported formal projection")
-        versions = source.dependency_versions(selected.world_dependencies)
-        suffix = ("known-stop-or-proved-landing", selected.recovery_horizon_ticks,
-                  selected.landing, selected.continuation)
-        action = self.route.action_route.actions[action_index]
-        remaining = max(0., self.damage_budget.maximum_expected_damage_points
-                        - self.executor.completed_movement_damage_points)
-        hold = None
-        if (action_index == self.executor.action_index + 1
-                and self.executor.active_verified_exit_state() == anchor.physics_state):
-            # A real first receipt selected this incumbent branch. Its last
-            # consumed input is the owner's confirmed wait at the future exit.
-            hold = self.executor.active_verified_exit_hold_input()
-        else:
-            sample = ledger.sample(real_anchor.movement_tick_id)
-            record = (None if sample is None or sample.request_sequence_id is None
-                      else ledger.record(sample.request_sequence_id))
-            if (sample is not None and ledger.latest_movement_tick_id == real_anchor.movement_tick_id
-                    and (sample.request_sequence_id is None
-                         or record is not None and record.session == real_anchor.session)):
-                # Samples already include the client's sneak slowdown. Never
-                # reconstruct the wait from a requested, expired or rejected action.
-                hold = TickInput(float(sample.forward), float(sample.strafe), sample.jump,
-                                 sample.sneak, sample.sprint, real_anchor.physics_state.yaw_radians)
-        if hold is None:
-            return PreparedSubmitResult(PreparedSubmitStatus.INPUT_UNCONFIRMED)
-        signature = (action_index, inputs, anchor.physics_state, selected.execution_window,
-                     action.entry_window, suffix, versions, JAVA_1_21_RULESET, self.damage_budget, remaining,
-                     ledger_identity, self.route.route_revision, hold)
-        stream = self.generation_for(action_index)
-        same_stream = stream is not None and signature == self._prepared_signature
-        if (same_stream and self._prepared_fields is not None
-                and self._prepared_fields.async_identity.scope == self.computation_scope
-                and self._prepared_submission is not None):
-            return self._prepared_submission
-        if self._work_identity is not None:
-            self._retire_work("prepared_action_replaced")
-        if not same_stream:
-            stream = StreamGeneration.from_selected_fields(generation_id="stream-" + uuid4().hex,
-                owner_id=f"route/{self.route.route_id}", request_id="motion-" + uuid4().hex,
-                route_id=self.route.route_id, action_index=action_index, expected_inputs=inputs,
-                entry_identity=(anchor.physics_state,), requested_window=selected.execution_window,
-                suffix_identity=suffix, late_start_hold_input=hold)
-            self.executor.discard_prepared_candidates(action_index=action_index)
-            self._prepared_streams = {index: value for index, value in self._prepared_streams.items()
-                                      if self.executor.action_index <= index <= self.executor.action_index + 1}
-            self._prepared_streams[action_index] = stream
-            self._prepared_signature = signature
-        self._candidate_revision += 1
-        identity = AsyncWorkIdentity(self.computation_scope, self._owner_instance_id,
-                                     AsyncWorkKind.MOTION_SOLVE, stream.request_id, self._candidate_revision)
-        fields = PreparedActionPreparation("job-" + uuid4().hex, identity, stream,
-            self.route.route_revision, self._candidate_revision, self.route.goal_revision, selected_commands,
-            selected.exit_state, ledger_identity, real_anchor.physics_state, versions,
-            JAVA_1_21_RULESET, self.damage_budget, remaining, _PREPARED_ACTION_SCAN_BUDGET)
-        states = selected.trajectory
-        positions = selected.world_dependencies
-        bounds = PhysicsWorldBounds(
-            min(math.floor(state.position[0] - state.body_width / 2) for state in states) - 2,
-            max(math.floor(state.position[0] + state.body_width / 2) for state in states) + 2,
-            min(math.floor(state.position[1]) for state in states) - 2,
-            max(math.floor(state.position[1] + state.body_height) for state in states) + 2,
-            min(math.floor(state.position[2] - state.body_width / 2) for state in states) - 2,
-            max(math.floor(state.position[2] + state.body_width / 2) for state in states) + 2)
-        if positions:
-            bounds = PhysicsWorldBounds(min(bounds.min_x, min(pos[0] for pos in positions)),
-                max(bounds.max_x, max(pos[0] for pos in positions)),
-                min(bounds.min_y, min(pos[1] for pos in positions)),
-                max(bounds.max_y, max(pos[1] for pos in positions)),
-                min(bounds.min_z, min(pos[2] for pos in positions)),
-                max(bounds.max_z, max(pos[2] for pos in positions)))
-        return self._register_action_preparation(fields, bounds,
-                                                 submitted_tick=real_anchor.movement_tick_id)
+    def _check_sync_takeoff(self, frame, anchor, world, changed_cells, ledger):
+        index = self._sync_takeoff_index()
+        if index is None or self.executor.hold_strict_start:
+            return False
+        action = self.route.action_route.actions[index]
+        geometry = action_spec(action).solve_geometry(action, anchor)
+        x, _, z = anchor.physics_state.position
+        sx, _, sz = geometry.start
+        outside_check_range = math.hypot(x - sx, z - sz) > _SYNC_TAKEOFF_CHECK_RANGE_BLOCKS
+        if outside_check_range and not self._sync_takeoff_has_no_approach(index):
+            return False
+        direction = geometry.direction
+        if index != self.executor.action_index and direction is not None:
+            walk = self.route.action_route.actions[self.executor.action_index]
+            for first, second in reversed(tuple(zip(walk.fixed_route.points, walk.fixed_route.points[1:]))):
+                dx, dz = second.x - first.x, second.z - first.z
+                if math.hypot(dx, dz) <= 1.0e-9:
+                    continue
+                if gap_entry_heading_is_aligned(math.atan2(-dx, dz), direction):
+                    # Arm early; FixedRouteController waits for its projection
+                    # to enter this final leg before changing Walk semantics.
+                    self.executor.prepare_sync_takeoff_approach(
+                        (sx + direction[0], sz + direction[1]), direction)
+                break
+        identity = (index, anchor.movement_tick_id)
+        previous = self._sync_takeoff_last_check
+        if (previous is not None
+                and (previous.action_index, previous.movement_tick) == identity):
+            self._handle_sync_takeoff_failure(previous, frame, anchor, world, ledger)
+            return False
+        started = time.perf_counter_ns()
+        kind = _air_action_kind(action)
+        policies = dict(self.air_transition_policies)
+        template_subset = action_spec(action).sync_takeoff_templates
+        if template_subset is not None and kind in policies:
+            templates = tuple(next(t for t in policies[kind].templates if t == declared)
+                              for declared in template_subset)
+            policies[kind] = replace(policies[kind], templates=templates)
+        tick = anchor.movement_tick_id + 1
+        request, reason = _planned_air_transition_request(
+            self.route, index, anchor, CandidateExecutionWindow(tick, tick),
+            self.damage_budget, policies)
+        record = {"movement_tick": anchor.movement_tick_id, "action_index": index,
+                  "kind": kind, "reason": reason, "solve_status": None,
+                  "admission_status": None}
+        accepted = False
+        solved = None
+        prepared = GapPreparationResult(
+            GapPreparationStatus.UNSUPPORTED_ROUTE_ACTION, reason=reason)
+        if outside_check_range and request is not None:
+            # The probe's distance gate is not a movement-reachability rule.
+            # Check the existing entry corridor with only speed/yaw settled;
+            # a displaced body needs a new approach, not an entry wait.
+            window, _ = action_spec(action).route_entry_window(action)
+            settled = replace(anchor.physics_state,
+                velocity_blocks_per_tick=(0., anchor.physics_state.velocity_blocks_per_tick[1], 0.),
+                yaw_radians=math.atan2(-request.direction[0], request.direction[1]))
+            entry_fits = (None if window is None else physics_fits_segment_entry(
+                window, settled, observed_ground_mode(frame.body)))
+            record["entry_fits_when_settled"] = entry_fits
+            prepared = GapPreparationResult(
+                GapPreparationStatus.ADMISSION_REJECTED,
+                reason=("sync_takeoff_entry_requires_new_approach" if entry_fits is False
+                        else "sync_takeoff_check_not_applicable_to_current_entry"))
+            record["reason"] = prepared.reason
+        elif request is not None:
+            solved = solve_air_transition(anchor, world, request)
+            record.update(solve_status=solved.status.value, reasons=solved.reasons,
+                          candidates_evaluated=solved.candidates_evaluated)
+            if solved.status is SolveStatus.SOLVED:
+                self._candidate_revision += 1
+                prepared = prepare_planned_air_transition(
+                    self.route, index, anchor, world,
+                    candidate_revision=self._candidate_revision, intended_start_tick=tick,
+                    changed_cells=changed_cells, damage_budget=self.damage_budget,
+                    precomputed=solved, policies=policies, input_ledger=ledger,
+                    admitter=self._route_admitter)
+                record.update(admission_status=prepared.status.value, reason=prepared.reason)
+                if prepared.status is GapPreparationStatus.READY:
+                    self.executor.install_verified_motion(prepared.candidate)
+                    self._end_entry_state_wait()
+                    self.last_failure_attempt_id = None
+                    self.last_failure_reason = ""
+                    accepted = True
+            else:
+                # The route decision needs one code. Candidate details remain in reasons.
+                record["reason"] = solved.reasons[0] if solved.reasons else solved.status.value
+                prepared = GapPreparationResult(
+                    GapPreparationStatus.SOLVE_FAILED, solve_result=solved,
+                    reason=record["reason"])
+        check = SyncTakeoffCheck(index, anchor.movement_tick_id, request, solved, prepared)
+        self._sync_takeoff_last_check = check
+        if not accepted:
+            self._handle_sync_takeoff_failure(check, frame, anchor, world, ledger)
+        record["elapsed_ns"] = time.perf_counter_ns() - started
+        self.sync_takeoff_check_count += 1
+        if len(self.sync_takeoff_checks) == self.sync_takeoff_checks.maxlen:
+            self.sync_takeoff_checks_dropped += 1
+        self.sync_takeoff_checks.append(record)
+        return accepted
 
-    def _register_action_preparation(self, fields: PreparedActionPreparation,
-                                     bounds: PhysicsWorldBounds, *, submitted_tick: int) -> PreparedSubmitResult:
-        """Shared receiver registration and async lifecycle for both choices."""
-        identity, stream, action_index = fields.async_identity, fields.stream, fields.stream.action_index
-        submitted = self.result_inbox.register_action_preparation(fields, bounds)
-        self._prepared_fields, self._prepared_submission = fields, submitted
-        if submitted.status is PreparedSubmitStatus.ACCEPTED:
-            self.executor.require_prepared_action(
-                action_index,
-                ledger_identity=fields.ledger_id,
-            )
-            now = self._clock()
-            window = AsyncWorkWindow(submitted_tick, now, now + _MOTION_SOLVE_LIMIT_NS)
-            self._work.begin(identity, window)
-            self._remember_work_window(identity, window)
-            self._pending_connection, self._pending_action_index = stream.request_id, action_index
-            self._pending_submitted_tick = submitted_tick
-        elif action_index == self.executor.action_index + 1:
-            self._abandon_prepared_successor(
-                fields,
-                f"prepared_submission_{submitted.status.value}",
-            )
-        return submitted
+    def _sync_takeoff_has_no_approach(self, action_index: int) -> bool:
+        return (
+            (action_index == self.executor.action_index
+             and self.executor.awaiting_verified_motion())
+            or self.executor.sync_takeoff_approach_state() in {
+                SyncTakeoffApproachState.STOPPED, SyncTakeoffApproachState.BLOCKED}
+            or self.executor.state is ActionRouteState.BLOCKED
+        )
+
+    def _handle_sync_takeoff_failure(self, check, frame, anchor, world, ledger):
+        if (check.preparation.status is GapPreparationStatus.READY
+                or check.movement_tick != anchor.movement_tick_id
+                or not self._sync_takeoff_has_no_approach(check.action_index)):
+            return
+        # The probe cannot revoke submitted commands or a body's safe tail.
+        if (input_responsibility_status(ledger, anchor)
+                is InputResponsibilityStatus.IN_FLIGHT):
+            return
+        uncontrolled_airborne = (
+            not anchor.physics_state.on_ground
+            and check.action_index == self.executor.action_index
+            and self.executor.awaiting_verified_motion())
+        if ((not anchor.physics_state.on_ground
+             or self.executor.requires_safe_handoff(frame))
+                and not uncontrolled_airborne):
+            return
+        self._handle_motion_failure(
+            check.preparation, check.solve_result, check.action_index,
+            anchor, world, request=check.request,
+            connection=self._connection_id(check.action_index),
+            candidate_revision=self._candidate_revision, synchronous=True,
+            ground_mode=observed_ground_mode(frame.body))
 
     def start(self, frame: NavigationFrame) -> None:
         if type(frame) is not NavigationFrame:
             raise ContractViolation("motion route coordinator requires a frame")
         self._retire_work("motion_restarted")
-        self._prepared_streams.clear()
-        self._prepared_signature = self._prepared_fields = self._prepared_submission = None
-        self._selected_preparation = None
+        self._sync_takeoff_last_check = None
         self.last_admission = None
         self.last_failure_attempt_id = None
         self.last_failure_reason = ""
+        self._terminal_failure = None
         self._reanchor_after_landing_action = None
         self._end_grounded_recovery_wait()
+        self._end_entry_state_wait()
+        self.retry_ledger.end_owner_waits(self._inbox_wait_owner())
         self._local_attempts.reset()
         self.executor.start(
             self.route.action_route, frame,
             damage_budget=self.damage_budget,
-            require_verified_gap_motion=True,
-            require_verified_motion_actions=frozenset(
-                index for index, action in enumerate(
-                    self.route.action_route.actions
-                ) if _air_action_kind(action) is not None
-            ),
         )
         self._local_attempt_action_index = self.executor.action_index
 
@@ -939,6 +692,8 @@ class MotionRouteCoordinator:
             raise ContractViolation("motion work cancellation requires a cause")
         self._retire_work(cause)
         self._end_grounded_recovery_wait()
+        self._end_entry_state_wait()
+        self.retry_ledger.end_owner_waits(self._inbox_wait_owner())
 
     def _connection_id(self, action_index: int) -> str:
         return f"{self.route.route_id}/action-{action_index}"
@@ -955,11 +710,84 @@ class MotionRouteCoordinator:
             )
             self._grounded_recovery_wait_id = None
 
+    def _grounded_entry_connection_status(
+            self, world: WorldView, body_box: Aabb,
+            dx: float, dz: float) -> QueryStatus:
+        clearance = sweep(body_box, (dx, 0., dz), world)
+        if clearance.status is not QueryStatus.FEASIBLE:
+            return clearance.status
+        count = math.ceil(math.hypot(dx, dz) / .10)
+        for index in range(1, count + 1):
+            support = query_support(
+                body_box.moved(dx * index / count, 0., dz * index / count),
+                world, vertical_tolerance=.10)
+            if support.status is not QueryStatus.FEASIBLE:
+                return support.status
+        return QueryStatus.FEASIBLE
+
     def _sync_local_attempt_chain(self) -> None:
         action_index = self.executor.action_index
         if action_index != self._local_attempt_action_index:
+            if self._entry_state_action_index != action_index:
+                self._end_entry_state_wait()
+            self._end_inbox_wait(self._local_attempt_action_index)
             self._local_attempts.reset()
             self._local_attempt_action_index = action_index
+
+    def _inbox_wait_owner(self) -> str:
+        return f"motion-inbox/{self.route.route_id}"
+
+    def _inbox_wait_id(self, action_index: int) -> str:
+        return f"motion-inbox:{self._connection_id(action_index)}"
+
+    def _end_inbox_wait(self, action_index: int) -> None:
+        self.retry_ledger.end_wait_owned(
+            self._inbox_wait_id(action_index), self._inbox_wait_owner(),
+        )
+
+    def _inbox_wait_exhausted(self, action_index: int, anchor: StateAnchor) -> bool:
+        wait_id = self._inbox_wait_id(action_index)
+        if not any(token.wait_id == wait_id for token in
+                   self.retry_ledger.active_waits(self._inbox_wait_owner())):
+            return False
+        if self.retry_ledger.check_wait(
+                wait_id, anchor.movement_tick_id, self._clock(),
+        ) is WaitVerdict.WAITING:
+            return False
+        self._retire_work("motion_inbox_wait_exhausted")
+        self.last_failure_reason = "motion_inbox_wait_exhausted"
+        self.executor.cancel()
+        return True
+
+    def _entry_state_wait_id(self) -> str:
+        index = (self._local_attempt_action_index if self._entry_state_action_index is None
+                 else self._entry_state_action_index)
+        return f"motion-entry-state:{self._connection_id(index)}"
+
+    def _end_entry_state_wait(self) -> None:
+        if self._entry_state_request is not None:
+            self.retry_ledger.end_wait_owned(
+                self._entry_state_wait_id(), f"motion-route/{self.route.route_id}",
+            )
+            self._entry_state_request = None
+        self._entry_state_action_index = None
+
+    @staticmethod
+    def _can_settle_entry(anchor: StateAnchor, world: PhysicsWorldView,
+                          request: AirTransitionSolveRequest) -> bool:
+        state = anchor.physics_state
+        kind = request.kind
+        if (not entry_state_can_settle(kind)
+                or not state.on_ground or not food_allows_sprint(state.food_points)
+                or state.jumping_cooldown_ticks != 0):
+            return False
+        # Check the real pose, support height and movement mode using the
+        # solver's unchanged rules. Only speed and yaw may settle here.
+        settled = replace(anchor, physics_state=replace(
+            state, velocity_blocks_per_tick=(0., state.velocity_blocks_per_tick[1], 0.),
+            yaw_radians=math.atan2(-request.direction[0], request.direction[1]),
+        ))
+        return check_motion_entry(settled, world, request) is None
 
     def _record_local_failure(self, attempt_id: str) -> LocalAttemptRegistration:
         self._sync_local_attempt_chain()
@@ -971,6 +799,8 @@ class MotionRouteCoordinator:
             current_scope: AsyncComputationScope) -> None:
         job = self._solve_basis_job
         if (job is None
+                or (job.operation is MotionJobOperation.SOLVE
+                    and result.solve_result.status is not SolveStatus.SOLVED)
                 or result.work_identity is None
                 or self._work.check(result.work_identity, self._clock(),
                                     current_scope=current_scope) is not WorkCheck.READY
@@ -978,10 +808,10 @@ class MotionRouteCoordinator:
                 or result.candidate_revision != self._candidate_revision
                 or self._delivery_identity == result.work_identity):
             return
-        # Delivery time is independent of solve success.  The first full solve
-        # for a new action subject establishes its estimate. Retries and
-        # revalidation for that subject may only make it more conservative.
-        # Sample before any entry wait.
+        # Only a successful full solve represents the cost of finding a usable
+        # action. Fast rejected entry checks must not rebuild that estimate.
+        # Revalidation (including failures) may only raise it. Sample before
+        # any entry wait.
         observed_ticks = min(5, max(
             1, anchor.movement_tick_id - job.anchor.movement_tick_id))
         if (job.operation is MotionJobOperation.SOLVE
@@ -996,23 +826,25 @@ class MotionRouteCoordinator:
             self, result: GapMotionSolveResult, anchor: StateAnchor,
             world: PhysicsWorldView, changed_cells: tuple[BlockPos, ...],
             ledger: InputApplicationLedger | None = None, *,
-            current_scope: AsyncComputationScope) -> bool:
+            current_scope: AsyncComputationScope, ground_mode: MovementMode | None = None) -> bool:
         if result.work_identity is None:
             self.unidentified_results += 1
             return False
         check = self._work.check(result.work_identity, self._clock(), current_scope=current_scope)
         if check is not WorkCheck.READY:
             if check is WorkCheck.EXPIRED:
-                self._expire_delivered_result(result)
+                self._expire_delivered_result(result, movement_tick=anchor.movement_tick_id)
             else:
                 self._record_admission(AsyncAdmissionDisposition.DISCARDED_LATE,
                     identity_matched=False, facts_valid=None,
-                    result_identity=result.work_identity)
+                    result_identity=result.work_identity, reason=check.value,
+                    movement_tick=anchor.movement_tick_id)
             return False
         if (result.connection_id != self._pending_connection
                 or result.candidate_revision != self._candidate_revision):
             self._record_admission(AsyncAdmissionDisposition.DISCARDED_LATE,
-                identity_matched=True, facts_valid=False, result_identity=result.work_identity)
+                identity_matched=True, facts_valid=False, result_identity=result.work_identity,
+                reason="motion_connection_or_revision_mismatch", movement_tick=anchor.movement_tick_id)
             return False
         connection = result.connection_id
         self._sample_solve_delivery(result, anchor, current_scope=current_scope)
@@ -1057,17 +889,6 @@ class MotionRouteCoordinator:
                 solve_result=result.solve_result,
                 reason="motion_negative_basis_changed", retryable=True,
             )
-        elif type(action) is JumpGapSegment:
-            prepared = prepare_planned_gap_motion(
-                self.route, action_index, preparation_anchor, world,
-                candidate_revision=result.candidate_revision,
-                intended_start_tick=preparation_anchor.movement_tick_id + 1,
-                changed_cells=changed_cells,
-                damage_budget=self.damage_budget,
-                precomputed=result.solve_result,
-                policy=self.gap_solver_policy,
-                input_ledger=ledger,
-            )
         else:
             prepared = prepare_planned_air_transition(
                 self.route, action_index, preparation_anchor, world,
@@ -1076,6 +897,7 @@ class MotionRouteCoordinator:
                 changed_cells=changed_cells,
                 damage_budget=self.damage_budget,
                 precomputed=result.solve_result,
+                admitter=self._route_admitter,
                 policies=self.air_transition_policies,
                 input_ledger=ledger,
             )
@@ -1102,44 +924,147 @@ class MotionRouteCoordinator:
                 reason="new_motion_grant_has_no_start_slack", retryable=True,
             )
         if self._work.check(result.work_identity, self._clock(), current_scope=current_scope) is not WorkCheck.READY:
-            self._expire_delivered_result(result)
+            self._expire_delivered_result(result, movement_tick=anchor.movement_tick_id)
             return False
-        if (prepared.status is GapPreparationStatus.SOLVE_FAILED
-                and result.solve_result.status is SolveStatus.NEEDS_STATE
-                and not anchor.physics_state.on_ground):
+        if not self._handle_motion_failure(
+                prepared, result.solve_result, action_index, anchor, world,
+                request=(None if self._solve_basis_job is None else self._solve_basis_job.request),
+                connection=connection, candidate_revision=result.candidate_revision,
+                negative_stale=negative_stale, ground_mode=ground_mode):
+            return False
+        if not self._apply_admitted_work(
+                result.work_identity,
+                current_scope=current_scope,
+                install=lambda: self.executor.install_verified_motion(
+                    prepared.candidate,
+                ),
+                retirement_cause="motion_proof_installed",
+                reason=prepared.reason, movement_tick=anchor.movement_tick_id):
+            self._expire_delivered_result(result, movement_tick=anchor.movement_tick_id)
+            return False
+        # Candidate installation precedes computation retirement. D102 use
+        # records live in result_inbox, independently of this job lifecycle.
+        self.last_failure_attempt_id = None
+        self.last_failure_reason = ""
+        return True
+
+    def _no_solution_failure_kind(self, action_index, state, ground_mode):
+        action = self.route.action_route.actions[action_index]
+        window, _ = action_spec(action).route_entry_window(action)
+        if window is None:
+            return MotionTerminalFailureKind.NEEDS_STATE
+        if (state.on_ground and ground_mode is not None
+                and physics_fits_segment_entry(window, state, ground_mode)):
+            return MotionTerminalFailureKind.NO_SOLUTION
+        # Use a permitted entry state at the same position to test whether
+        # settling the body can suffice or a new approach is needed.
+        dx, dz = window.horizontal_approach_direction
+        speed = window.minimum_speed_blocks_per_second / 20.
+        settled = replace(state,
+            velocity_blocks_per_tick=(speed * dx, state.velocity_blocks_per_tick[1], speed * dz),
+            yaw_radians=math.atan2(-dx, dz) if window.required_yaw_radians is None
+                        else window.required_yaw_radians,
+            pose=min(window.allowed_poses))
+        if physics_fits_segment_entry(window, settled, min(window.allowed_modes)):
+            return MotionTerminalFailureKind.NEEDS_STATE
+        return MotionTerminalFailureKind.BASIS_CHANGED
+
+    def _handle_motion_failure(
+            self, prepared: GapPreparationResult, solved: SolveResult | None,
+            action_index: int, anchor: StateAnchor, world: PhysicsWorldView, *,
+            request: AirTransitionSolveRequest | None, connection: str,
+            candidate_revision: int, negative_stale: bool = False,
+            synchronous: bool = False, ground_mode: MovementMode | None = None) -> bool:
+        """Classify physical preparation failures after delivery checks finish."""
+        solve_status = None if solved is None else solved.status
+        if (not anchor.physics_state.on_ground and (
+                (prepared.status is GapPreparationStatus.SOLVE_FAILED
+                 and solve_status is SolveStatus.NEEDS_STATE)
+                or (synchronous and action_index == self.executor.action_index
+                    and self.executor.awaiting_verified_motion()))):
             # A grounded retry can leave its support while the calculation is
             # in flight. Its missing entry state is not a no-solution proof.
-            self._record_admission(AsyncAdmissionDisposition.RECOMPUTE,
-                                   identity_matched=True, facts_valid=False)
-            self._retire_work("airborne_entry_needs_state")
+            if not synchronous:
+                self._record_admission(AsyncAdmissionDisposition.RECOMPUTE,
+                                       identity_matched=True, facts_valid=False,
+                                       reason=prepared.reason, movement_tick=anchor.movement_tick_id)
+                self._retire_work("airborne_entry_needs_state")
+            self._end_entry_state_wait()
             if (action_index == self.executor.action_index
                     and not self.executor.current_verified_action_started()):
                 self._reanchor_after_landing_action = action_index
             self.last_failure_reason = ""
             return False
+        if (prepared.status is GapPreparationStatus.SOLVE_FAILED
+                and solve_status is SolveStatus.NEEDS_STATE
+                and (action_index == self.executor.action_index or synchronous)
+                and request is not None
+                and self._can_settle_entry(anchor, world, request)):
+            # Keep one fixed wait across every retry of this action. The
+            # existing local attempt chain below also bounds failed solves.
+            if synchronous:
+                self._entry_state_action_index = action_index
+            self.retry_ledger.begin_wait(
+                self._entry_state_wait_id(), f"motion-route/{self.route.route_id}",
+                _ENTRY_STATE_WAIT_POLICY, anchor.movement_tick_id, self._clock(),
+            )
+            self._entry_state_request = request
+            prepared = replace(prepared, retryable=True)
+            if synchronous:
+                self.last_failure_reason = ""
+                return False
         if prepared.status is not GapPreparationStatus.READY:
+            failure_kind = (
+                MotionTerminalFailureKind.BASIS_CHANGED if negative_stale else {
+                    SolveStatus.NEEDS_WORLD: MotionTerminalFailureKind.NEEDS_WORLD,
+                    SolveStatus.NO_SOLUTION_WITHIN_SEARCH: MotionTerminalFailureKind.NO_SOLUTION,
+                    SolveStatus.NEEDS_STATE: MotionTerminalFailureKind.NEEDS_STATE,
+                }.get(solve_status)
+            )
+            if failure_kind is MotionTerminalFailureKind.NO_SOLUTION:
+                failure_kind = self._no_solution_failure_kind(
+                    action_index, anchor.physics_state, ground_mode)
+            missing = (solved.missing_cells if solved is not None
+                       and failure_kind is MotionTerminalFailureKind.NEEDS_WORLD else ())
+            read_cells = () if solved is None or negative_stale else solved.read_cells
+            if synchronous:
+                # A tick probe is not a new attempt. The fixed entry wait
+                # above is the only retry for a settleable entry; other
+                # current failures use the existing route terminal exit.
+                if (failure_kind is None and prepared.status in {
+                        GapPreparationStatus.ADMISSION_REJECTED,
+                        GapPreparationStatus.REVALIDATION_REQUIRED}):
+                    failure_kind = MotionTerminalFailureKind.BASIS_CHANGED
+                self.last_failure_reason = prepared.reason
+                self._end_entry_state_wait()
+                self._record_terminal_failure(failure_kind, action_index, missing, read_cells)
+                self.executor.cancel()
+                return False
             self._record_admission(
                 (AsyncAdmissionDisposition.RECOMPUTE
                  if prepared.retryable else AsyncAdmissionDisposition.TERMINATED),
                 identity_matched=True,
                 facts_valid=False,
+                reason=prepared.reason,
+                movement_tick=anchor.movement_tick_id,
             )
             preparation_ticks = self._delivery_ticks
             self._retire_work("motion_result_rejected")
             self.last_failure_reason = prepared.reason
             if prepared.status is GapPreparationStatus.REVALIDATION_REQUIRED:
-                attempt_id = f"{connection}/revalidate-{result.candidate_revision}"
+                attempt_id = f"{connection}/revalidate-{candidate_revision}"
                 registration = self._record_local_failure(attempt_id)
                 if registration.verdict is LocalAttemptVerdict.RETRY:
                     self._submit_action(
                         action_index, anchor, world,
-                        revalidate_proof=result.solve_result.proof,
+                        revalidate_proof=(None if solved is None else solved.proof),
                         entry_prefix=tuple(MotionCommandTick(
                             MovementV1(), anchor.physics_state.yaw_radians,
                         ) for _ in range(preparation_ticks)),
                     )
                 else:
                     self.last_failure_reason = f"motion_retry_exhausted:{prepared.reason}"
+                    self._record_terminal_failure(failure_kind, action_index, missing, read_cells)
                     self.executor.cancel()
                 return False
             if action_index > self.executor.action_index:
@@ -1153,40 +1078,54 @@ class MotionRouteCoordinator:
                     self.last_failure_reason = ""
                 elif prepared.retryable:
                     registration = self._record_local_failure(
-                        f"{connection}/prepare-{result.candidate_revision}"
+                        f"{connection}/prepare-{candidate_revision}"
                     )
                     if registration.verdict is not LocalAttemptVerdict.RETRY:
                         self.last_failure_reason = (
                             f"motion_retry_exhausted:{prepared.reason}"
                         )
+                        self._record_terminal_failure(failure_kind, action_index, missing, read_cells)
                         self.executor.cancel()
                 return False
             if prepared.retryable:
                 attempt_id = (f"{connection}/candidate-"
-                              f"{result.candidate_revision}/{prepared.reason}")
+                              f"{candidate_revision}/{prepared.reason}")
                 registration = self._record_local_failure(attempt_id)
                 if registration.verdict is not LocalAttemptVerdict.RETRY:
                     self.last_failure_reason = (
                         f"motion_retry_exhausted:{prepared.reason}"
                     )
+                    self._record_terminal_failure(failure_kind, action_index, missing, read_cells)
                     self.executor.cancel()
             else:
+                self._record_terminal_failure(failure_kind, action_index, missing, read_cells)
                 self.executor.cancel()
             return False
-        if not self._apply_admitted_work(
-                result.work_identity,
-                current_scope=current_scope,
-                install=lambda: self.executor.install_verified_motion(
-                    prepared.candidate,
-                ),
-                retirement_cause="motion_proof_installed"):
-            self._expire_delivered_result(result)
-            return False
-        # Candidate installation precedes computation retirement. D102 use
-        # records live in result_inbox, independently of this job lifecycle.
-        self.last_failure_attempt_id = None
-        self.last_failure_reason = ""
         return True
+
+    @property
+    def terminal_failure(self) -> MotionTerminalFailure | None:
+        return self._terminal_failure
+
+    def _record_terminal_failure(self, kind, action_index: int,
+                                 missing_cells: tuple[BlockPos, ...] = (),
+                                 read_cells: tuple[BlockPos, ...] = ()) -> None:
+        # This describes only the failure that ends this route.  It carries no
+        # history about disturbances or recovery and grants no local retries.
+        self._terminal_failure = (
+            None if kind is None and not read_cells else MotionTerminalFailure(
+                kind, action_index, tuple(sorted(set(missing_cells))), read_cells)
+        )
+
+    def _stopped_failure_decision(self, decision: ActionRouteDecision) -> ActionRouteDecision:
+        failure = self._terminal_failure
+        return replace(
+            decision,
+            state=(ActionRouteState.UNSUPPORTED if failure is None or failure.kind is None
+                   else ActionRouteState.NEEDS_REPLAN),
+            reason_code=f"motion_unsolvable:{self.last_failure_reason}",
+            missing_cells=() if failure is None else failure.missing_cells,
+        )
 
     def _negative_basis_changed(self, anchor, world) -> bool:
         job = self._solve_basis_job
@@ -1212,10 +1151,11 @@ class MotionRouteCoordinator:
                         return True
         return False
 
-    def _expire_delivered_result(self, result) -> None:
+    def _expire_delivered_result(self, result, *, movement_tick: int | None = None) -> None:
         self._record_admission(
             AsyncAdmissionDisposition.RECOMPUTE,
             identity_matched=True, facts_valid=None,
+            reason="motion_solver_request_expired", movement_tick=movement_tick,
         )
         attempt_id = f"{result.connection_id}/candidate-{result.candidate_revision}/solver-request-expired"
         self._retire_work("motion_solver_request_expired")
@@ -1231,6 +1171,15 @@ class MotionRouteCoordinator:
             revalidate_proof: VerifiedMotionResult | None = None,
             entry_prefix: tuple[MotionCommandTick, ...] | None = None,
             registration_failure_reason: str = "motion_inbox_capacity_exhausted") -> None:
+        if not action_spec(self.route.action_route.actions[index]).needs_background_solving:
+            # Recovery uses this common entry too; synchronous actions never
+            # acquire a background job, prefix, revalidation or delivery wait.
+            return
+        if self.executor.state in {
+                ActionRouteState.CANCELLING, ActionRouteState.CANCELLED}:
+            # Safe shutdown still owns the body. Do not start more work or
+            # erase the failure that initiated it.
+            return
         if entry_prefix is None:
             # The existing one-tick waiting input is part of the prediction,
             # rather than silently consuming the first action's delay variant.
@@ -1245,20 +1194,15 @@ class MotionRouteCoordinator:
             return
         if self._work_identity is not None:
             self._retire_work("motion_work_superseded")
+        action = self.route.action_route.actions[index]
         window = CandidateExecutionWindow(
             anchor.movement_tick_id + len(entry_prefix) + 1,
-            anchor.movement_tick_id + len(entry_prefix) + 2,
+            anchor.movement_tick_id + len(entry_prefix) + maximum_start_ticks(action_spec(action).solve_kind),
         )
-        action = self.route.action_route.actions[index]
-        if type(action) is JumpGapSegment:
-            request, reason = _planned_gap_request(
-                self.route, index, anchor, window, self.gap_solver_policy,
-            )
-        else:
-            request, reason = _planned_air_transition_request(
-                self.route, index, anchor, window, self.damage_budget,
-                self.air_transition_policies,
-            )
+        request, reason = _planned_air_transition_request(
+            self.route, index, anchor, window, self.damage_budget,
+            self.air_transition_policies,
+        )
         if request is None:
             self.last_failure_reason = reason
             self.executor.cancel()
@@ -1279,10 +1223,30 @@ class MotionRouteCoordinator:
         )
         self._work.begin(identity, window)
         self._remember_work_window(self._work_identity, self._work_window)
-        if not self.result_inbox.register(self._work_identity):
+        if self._inbox_wait_exhausted(index, anchor):
+            return
+        inbox_registration = self.result_inbox.register(self._work_identity)
+        if inbox_registration is MotionInboxRegistration.UNFINISHED_FULL:
+            # One action owns a fixed deadline, even if its proposed prefix
+            # changes or another registration briefly succeeds in between.
+            self.retry_ledger.begin_wait(
+                self._inbox_wait_id(index), self._inbox_wait_owner(),
+                _MOTION_INBOX_WAIT_POLICY, anchor.movement_tick_id, now,
+            )
+            self.last_failure_reason = "motion_inbox_wait"
+            self._retire_work(self.last_failure_reason)
+            return
+        if not inbox_registration:
             self.last_failure_reason = registration_failure_reason
             self._retire_work(self.last_failure_reason)
-            self.executor.cancel()
+            registration = self._record_local_failure(
+                f"{connection}/candidate-{self._candidate_revision}/inbox-capacity"
+            )
+            # Retired requests keep their slots until real completion. Let the
+            # executor continue safely and retry next tick within its existing
+            # local failure budget; no new recovery allowance is created.
+            if registration.verdict is not LocalAttemptVerdict.RETRY:
+                self.executor.cancel()
             return
         solve_world = _gap_physics_snapshot(world, anchor, request)
         self._pending_job = GapMotionSolveJob(
@@ -1342,82 +1306,12 @@ class MotionRouteCoordinator:
             or anchor.movement_tick_id
                 > window.started_movement_tick + _MOTION_SOLVE_LIMIT_TICKS
         )
-        if (self._prepared_fields is not None
-                and self._work_identity
-                    == self._prepared_fields.async_identity):
-            expired = (
-                expired
-                or self._prepared_requirement_expired(
-                    self._prepared_fields,
-                    anchor,
-                )
-            )
         return expired
 
-    def _prepared_requirement_expired(
-            self, fields: PreparedActionPreparation,
-            anchor: StateAnchor) -> bool:
-        """Bound an installed candidate after its worker lifecycle retires."""
-        if (type(fields) is not PreparedActionPreparation
-                or type(anchor) is not StateAnchor):
-            raise ContractViolation(
-                "prepared requirement expiry needs exact typed state"
-            )
-        window = self._known_work_windows.get(fields.async_identity)
-        if (self._is_fixed_preparation(fields)
-                and self._work_identity != fields.async_identity):
-            # apply/finish ended the worker wait. The installed local proof
-            # retains only its exact first-input window and live dependencies.
-            return (anchor.movement_tick_id
-                    > fields.stream.requested_window.earliest_start_tick)
-        return (
-            anchor.movement_tick_id
-                > fields.stream.requested_window.earliest_start_tick
-            or window is not None
-                and (
-                    window.expired(self._clock())
-                    or anchor.movement_tick_id
-                        > window.started_movement_tick
-                            + _MOTION_SOLVE_LIMIT_TICKS
-                )
-        )
-
-    def _abandon_prepared_successor(
-            self, fields: PreparedActionPreparation, cause: str) -> bool:
-        """Retire one exact unactivated successor and return to normal SOLVE."""
-        if (type(fields) is not PreparedActionPreparation
-                or not isinstance(cause, str) or not cause
-                or self._prepared_fields is not fields):
-            return False
-        active_identity = self._work_identity
-        if (active_identity is not None
-                and active_identity != fields.async_identity):
-            return False
-        action_index = fields.stream.action_index
-        stream = self._prepared_streams.get(action_index)
-        if (stream is not fields.stream
-                or not self.executor.revoke_unactivated_prepared_successor(
-                    action_index,
-                    expected_generation_id=fields.stream.generation_id,
-                )):
-            return False
-        self._retire_work(cause)
-        self.executor.discard_prepared_candidates(
-            action_index=action_index,
-        )
-        if self._prepared_streams.get(action_index) is fields.stream:
-            del self._prepared_streams[action_index]
-        if (self._selected_preparation is not None
-                and self._selected_preparation[0] == action_index):
-            self._selected_preparation = None
-        self._prepared_signature = None
-        self._prepared_fields = None
-        self._prepared_submission = None
-        self.last_failure_attempt_id = None
-        self.last_failure_reason = ""
-        return True
 
     def _retire_work(self, _cause: str) -> None:
+        if self._solve_basis_job is not None:
+            self.result_inbox.record_solve_request_context(self._solve_basis_job)
         self.executor.prepare_ground_handoff(None)
         identity = self._work_identity
         if identity is not None:
@@ -1430,7 +1324,6 @@ class MotionRouteCoordinator:
         self._pending_action_index = None
         self._pending_submitted_tick = None
         self._solve_basis_job = None
-        self._selection_request = self._selection_anchor = self._selection_ledger_id = None
 
     def _record_admission(
         self,
@@ -1440,6 +1333,8 @@ class MotionRouteCoordinator:
         facts_valid: bool | None,
         result_identity: AsyncWorkIdentity | None = None,
         accepted_ns: int | None = None,
+        reason: str = "",
+        movement_tick: int | None = None,
     ) -> None:
         identity = result_identity or self._work_identity
         if identity is None:
@@ -1459,11 +1354,19 @@ class MotionRouteCoordinator:
         if len(self._admission_records) >= 64:
             del self._admission_records[0]
         self._admission_records.append(record)
+        job = self._solve_basis_job
+        if job is not None and job.work_identity != identity:
+            job = None
+        self.result_inbox.record_solve_admission(identity,
+            movement_tick=movement_tick, disposition=disposition.value, reason=reason,
+            request=None if job is None else job.request,
+            entry_prefix_length=None if job is None else len(job.entry_prefix))
 
     def _apply_admitted_work(
             self, identity: AsyncWorkIdentity, *,
             current_scope: AsyncComputationScope, install,
-            retirement_cause: str) -> bool:
+            retirement_cause: str, reason: str = "",
+            movement_tick: int | None = None) -> bool:
         """Apply one current result through the lifecycle before installation."""
         accepted_ns = self._clock()
         if not self._work.try_apply(
@@ -1475,6 +1378,7 @@ class MotionRouteCoordinator:
             identity_matched=True,
             facts_valid=True,
             accepted_ns=accepted_ns,
+            reason=reason, movement_tick=movement_tick,
         )
         self._retire_work(retirement_cause)
         return True
@@ -1490,8 +1394,8 @@ class MotionRouteCoordinator:
 
     def _align_current_gap_entry(
             self, decision: ActionRouteDecision,
-            anchor: StateAnchor) -> ActionRouteDecision | None:
-        index = self.executor.action_index
+            anchor: StateAnchor, *, action_index: int | None = None) -> ActionRouteDecision | None:
+        index = self.executor.action_index if action_index is None else action_index
         actions = self.route.action_route.actions
         if not 0 <= index < len(actions):
             return None
@@ -1506,8 +1410,8 @@ class MotionRouteCoordinator:
             anchor.physics_state.yaw_radians, direction,
         ))
         bounded_delta = max(
-            -_MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK,
-            min(_MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK, delta_degrees),
+            -MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK,
+            min(MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK, delta_degrees),
         )
         return replace(
             decision,
@@ -1525,23 +1429,25 @@ class MotionRouteCoordinator:
         index = self.executor.action_index
         actions = self.route.action_route.actions
         if (not 0 <= index < len(actions)
-                or type(actions[index]) is not WalkSegment
+                or not action_spec(actions[index]).allows_successor_prewarm
                 or index + 1 >= len(actions)
-                or _air_action_kind(actions[index + 1]) is None
-                or self.executor.has_verified_motion(index + 1)):
+                or not action_spec(actions[index + 1]).needs_background_solving
+                or self.executor.has_verified_motion(index + 1)
+                or self.executor.hold_strict_start):
             return None
         return index + 1
 
     def _prepare_upcoming_from_applied_state(
             self, decision: ActionRouteDecision, anchor: StateAnchor,
-            world: PhysicsWorldView) -> None:
+            world: PhysicsWorldView, *, require_landing_sight: bool = False) -> None:
         action_index = self._upcoming_gap_index()
         if action_index is None:
             # A future airborne exit is not a real observation or a start grant.
             # Strict successors are prepared from their actual observed entry.
             return
         upcoming = self.route.action_route.actions[action_index]
-        entry = action_spec(upcoming).entry_observation(upcoming, None)
+        entry = action_spec(upcoming).entry_observation(
+            upcoming, EntryObservationContext(None, require_landing_sight))
         if entry is not None and entry.needs_acquisition_before_solve:
             # A multi-block drop needs fresh lower-volume evidence at its
             # actual entry.  Solving it while the preceding segment is still
@@ -1555,16 +1461,16 @@ class MotionRouteCoordinator:
         sx, sy, sz = action_spec(action).solve_geometry(action, anchor).start
         state = anchor.physics_state
         speed = math.hypot(state.velocity_blocks_per_tick[0], state.velocity_blocks_per_tick[2])
-        # This moving prewarm prefix has at most four ticks / 200 ms.
-        # Each real tick still passes arbitration, and the ledger must match it.
-        if math.hypot(state.position[0] - sx, state.position[2] - sz) > max(.20, speed * 4 + .20):
+        # This moving prewarm prefix has at most five ticks / 250 ms (the job
+        # limit). Each real tick still passes arbitration, and the ledger must match it.
+        if math.hypot(state.position[0] - sx, state.position[2] - sz) > max(.20, speed * 5 + .20):
             return
         prefix = []
         selected = None
         kind = _air_action_kind(upcoming)
-        policy = (self.gap_solver_policy if kind is MotionSolveKind.JUMP_GAP
-                  else self.air_transition_policies[kind])
-        for _ in range(4):
+        policy = self.air_transition_policies[kind]
+        minimum_prefix = max(self._delivery_ticks, minimum_prewarm_prefix_ticks(kind))
+        for _ in range(5):
             command = MotionCommandTick(decision.movement, anchor.physics_state.yaw_radians)
             projected = project_movement_command(
                 state, command.movement, movement_yaw_radians=command.required_movement_yaw_radians,
@@ -1584,6 +1490,10 @@ class MotionRouteCoordinator:
                                    state.velocity_blocks_per_tick[2]) * 20
                         <= policy.maximum_entry_speed_blocks_per_second):
                 selected = (tuple(prefix), state.position)
+                # Leave enough prefix ticks for the background solve result to arrive.
+                # If none has that margin, keep the last eligible state as before.
+                if len(prefix) >= minimum_prefix:
+                    break
         if selected is not None:
             commands, position = selected
             self._submit_action(action_index, anchor, world, entry_prefix=commands)
@@ -1603,6 +1513,25 @@ class MotionRouteCoordinator:
                           else MovementMode.WALK),
                 ))
 
+    def _recovery_tick(self, frame: NavigationFrame, anchor: StateAnchor,
+                       remaining_damage_points: float):
+        """Choose this tick's input without changing recovery or release state."""
+        if frame.body.health_points is None:
+            return MovementV1(), None
+        movement, yaw, _ = recovery_tick_input(
+            anchor.physics_state, frame.world,
+            remaining_damage_points=remaining_damage_points,
+            current_health_points=frame.body.health_points,
+            preferred_supports=recovery_route_supports(
+                self.route.action_route, self.executor.action_index, frame.world),
+        )
+        look = None
+        if yaw is not None:
+            delta = math.atan2(math.sin(yaw - frame.body.yaw_radians),
+                               math.cos(yaw - frame.body.yaw_radians))
+            look = LookV1(math.degrees(delta), 0.)
+        return movement, look
+
     def decide(
             self, frame: NavigationFrame, anchor: StateAnchor,
             ledger: InputApplicationLedger, world: PhysicsWorldView, *,
@@ -1611,7 +1540,8 @@ class MotionRouteCoordinator:
             input_confirmed: bool = True,
             movement_yaw_radians: float | None = None,
             allow_grounded_reprepare: bool = True,
-            result_poll_sequence: int | None = None) -> ActionRouteDecision:
+            result_poll_sequence: int | None = None,
+            remaining_damage_points: float | None = None) -> ActionRouteDecision:
         if (type(frame) is not NavigationFrame
                 or type(current_scope) is not AsyncComputationScope
                 or type(anchor) is not StateAnchor
@@ -1623,98 +1553,50 @@ class MotionRouteCoordinator:
                     and (type(result_poll_sequence) is not int
                          or result_poll_sequence < 0))):
             raise ContractViolation("motion route decision requires current typed state")
+        if remaining_damage_points is None:
+            remaining_damage_points = max(
+                0., self.damage_budget.maximum_expected_damage_points
+                - self.executor.completed_movement_damage_points)
         installed = False
         worker_available = True
-        future_work = (self.executor.prepared_successor_required or self._pending_action_index is not None
+        future_work = (self._pending_action_index is not None
                        and self._pending_action_index > self.executor.action_index)
         self._sync_local_attempt_chain()
+        if self.executor.current_verified_action_started():
+            self._end_entry_state_wait()
+            self._end_inbox_wait(self.executor.action_index)
+        if (self._entry_state_request is not None
+                and self.retry_ledger.check_wait(
+                    self._entry_state_wait_id(), anchor.movement_tick_id, self._clock(),
+                ) is not WaitVerdict.WAITING):
+            waiting_action_index = (
+                self.executor.action_index if self._entry_state_action_index is None
+                else self._entry_state_action_index)
+            self._end_entry_state_wait()
+            self._retire_work("motion_entry_state_wait_exhausted")
+            self.last_failure_reason = "needs_state"
+            self._record_terminal_failure(
+                MotionTerminalFailureKind.NEEDS_STATE, waiting_action_index)
+            self.executor.cancel()
         starting_action_index = self.executor.action_index
         if current_scope != self.computation_scope:
             # Invalidation removes calculation eligibility only. cancel()
             # keeps the executor responsible for in-flight inputs and landing.
-            fields = self._prepared_fields
-            abandoned = (
-                fields is not None
-                and self._abandon_prepared_successor(
-                    fields,
-                    "motion_scope_invalidated",
-                )
-            )
-            if not abandoned:
-                self._retire_work("motion_scope_invalidated")
+            self._retire_work("motion_scope_invalidated")
             self.last_failure_reason = "motion_scope_invalidated"
             if (not future_work
                     and not self.executor.current_verified_action_started()):
                 self.executor.cancel()
             worker_available = False
-        elif not self.worker.is_alive():
+        elif (any(action_spec(action).needs_background_solving
+                  for action in self.route.action_route.actions)
+              and not self.worker.is_alive()):
             worker_available = False
-            fields = self._prepared_fields
-            abandoned = (
-                fields is not None
-                and self._abandon_prepared_successor(
-                    fields,
-                    "motion_solver_worker_died",
-                )
-            )
-            if not abandoned:
-                self._retire_work("motion_solver_worker_died")
+            self._retire_work("motion_solver_worker_died")
             self.last_failure_reason = "motion_solver_worker_died"
             if (not future_work
                     and not self.executor.current_verified_action_started()):
                 self.executor.cancel()
-        elif self._prepared_fields is not None and self._work_identity == self._prepared_fields.async_identity:
-            fields = self._prepared_fields
-            query = self.result_inbox.query_prepared(fields.async_identity, movement_tick=anchor.movement_tick_id)
-            if query.handle is not None:
-                installed = self._apply_admitted_work(
-                    fields.async_identity,
-                    current_scope=current_scope,
-                    install=lambda: self.executor.install_prepared_motion(
-                        query.handle,
-                    ),
-                    retirement_cause="prepared_motion_installed",
-                )
-                if not installed:
-                    self._abandon_prepared_successor(
-                        fields,
-                        "prepared_motion_apply_rejected",
-                    )
-            else:
-                admission = self.result_inbox.prepared_admission(
-                    fields.async_identity,
-                )
-                computation = self.result_inbox.prepared_compute_result(
-                    fields.async_identity,
-                )
-                unavailable = (
-                    self._work_expired(anchor)
-                    or admission is not None
-                        and admission.status in {
-                            PreparedAdmissionStatus.REJECTED,
-                            PreparedAdmissionStatus.STALE,
-                            PreparedAdmissionStatus.CANCELLED,
-                        }
-                    or computation is not None
-                        and computation.status
-                            is not PreparedComputeStatus.PREPARED
-                )
-                if unavailable:
-                    self._abandon_prepared_successor(
-                        fields,
-                        "prepared_motion_unavailable",
-                    )
-        elif (self._prepared_fields is not None
-                and self._work_identity is None
-                and self.executor.prepared_successor_required
-                and self._prepared_requirement_expired(
-                    self._prepared_fields,
-                    anchor,
-                )):
-            self._abandon_prepared_successor(
-                self._prepared_fields,
-                "installed_prepared_motion_expired",
-            )
         elif self._work_expired(anchor):
             expired_connection = self._pending_connection
             expired_action_index = (
@@ -1744,7 +1626,7 @@ class MotionRouteCoordinator:
         elif self._pending_job is not None:
             self._flush_pending_job()
         available_results = ()
-        discarded = self.result_inbox.drain_once(
+        discarded = () if self.worker is None else self.result_inbox.drain_once(
             self.worker,
             (frame.body.sequence_id if result_poll_sequence is None
              else result_poll_sequence),
@@ -1755,22 +1637,32 @@ class MotionRouteCoordinator:
                     AsyncAdmissionDisposition.DISCARDED_LATE,
                     identity_matched=False, facts_valid=None,
                     result_identity=result.work_identity,
+                    reason="retired_motion_result", movement_tick=anchor.movement_tick_id,
                 )
         if self._work_identity is not None:
             result = self.result_inbox.peek(self._work_identity)
             if result is not None:
                 self._sample_solve_delivery(result, anchor, current_scope=current_scope)
             proof = None if result is None else result.solve_result.proof
-            if self._selection_request is not None or proof is None or anchor.movement_tick_id + 1 >= proof.execution_window.earliest_start_tick:
+            if proof is None or anchor.movement_tick_id + 1 >= proof.execution_window.earliest_start_tick:
                 available_results = self.result_inbox.take(self._work_identity)
         for result in available_results:
-            if self._selection_request is not None:
-                self._accept_upcoming_selection(result, current_scope=current_scope)
-                continue
             installed = self._accept_result(
                 result, anchor, world, changed_cells, ledger,
-                current_scope=current_scope,
+                current_scope=current_scope, ground_mode=observed_ground_mode(frame.body),
             ) or installed
+        if (not frame.body.is_on_ground
+                and self.executor.state is ActionRouteState.INPUT_LOST
+                and self.executor.active_verified_entry_state() is not None
+                and self.executor.retain_landing_after_verified_input_loss(anchor)):
+            # Ground recovery can lose its support before a fresh solve.
+            # Keep the same landing owner and reanchor after the real landing.
+            self._reanchor_after_landing_action = self.executor.action_index
+        if (input_confirmed
+                and current_scope == self.computation_scope
+                and self.executor.state in {ActionRouteState.RUNNING, ActionRouteState.BLOCKED}):
+            installed = self._check_sync_takeoff(
+                frame, anchor, world, changed_cells, ledger) or installed
         if self._reanchor_after_landing_action == self.executor.action_index:
             if frame.body.is_on_ground:
                 # Cancel only the obsolete route, after real landing. The
@@ -1778,13 +1670,17 @@ class MotionRouteCoordinator:
                 # from this observation instead of the old departure surface.
                 self._reanchor_after_landing_action = None
                 self.executor.cancel()
-                decision = self.executor.decide(frame, state_anchor=anchor,
-                                                input_ledger=ledger)
+                decision = self.executor.decide(
+                    frame, state_anchor=anchor, input_ledger=ledger,
+                    remaining_damage_points=remaining_damage_points)
                 return replace(decision, state=ActionRouteState.NEEDS_REPLAN,
                                reason_code="landed_entry_requires_reanchor")
-            decision = self.executor.decide(frame, state_anchor=anchor,
-                                            input_ledger=ledger)
-            return replace(decision, movement=MovementV1(), look=None,
+            decision = self.executor.decide(
+                frame, state_anchor=anchor, input_ledger=ledger,
+                remaining_damage_points=remaining_damage_points)
+            recovery_movement, recovery_look = self._recovery_tick(
+                frame, anchor, remaining_damage_points)
+            return replace(decision, movement=recovery_movement, look=recovery_look,
                            submit_input=True, input_lease_ticks=1,
                            requires_verified_motion=False,
                            body_phase=BodyControlPhase.ENTRY_RECOVERY,
@@ -1798,6 +1694,8 @@ class MotionRouteCoordinator:
             registration = self._record_local_failure(attempt_id)
             self.last_failure_reason = "verified_entry_changed_before_submission"
             if registration.verdict is not LocalAttemptVerdict.RETRY:
+                self._record_terminal_failure(
+                    MotionTerminalFailureKind.NEEDS_STATE, self.executor.action_index)
                 self.executor.cancel()
             else:
                 self.executor.discard_unstarted_verified_motion()
@@ -1806,16 +1704,60 @@ class MotionRouteCoordinator:
             frame, input_confirmed=input_confirmed,
             state_anchor=anchor, input_ledger=ledger,
             movement_yaw_radians=movement_yaw_radians,
+            remaining_damage_points=remaining_damage_points,
         )
-        controller = self.executor._controller
-        if (getattr(controller, "committed_exit_choice", False)
-                and self.executor.prepared_successor_required):
-            status = self.fixed_successor_eligibility(anchor, world,
-                current_scope=current_scope, ledger_identity=ledger.ledger_identity,
-                owner_id=f"route/{self.route.route_id}")
-            if status is not PreparedQueryStatus.READY_MATCH:
-                decision = replace(decision, reason_code="committed_default_fallback")
+        if (input_confirmed
+                and current_scope == self.computation_scope
+                and self.executor.action_index != starting_action_index
+                and decision.requires_verified_motion
+                and self.executor.awaiting_verified_motion()
+                and action_spec(self.route.action_route.actions[self.executor.action_index]).solve_timing
+                    is SolveTiming.SYNC_TAKEOFF):
+            if self._check_sync_takeoff(frame, anchor, world, changed_cells, ledger):
+                installed = True
+                decision = self.executor.decide(
+                    frame, input_confirmed=input_confirmed,
+                    state_anchor=anchor, input_ledger=ledger,
+                    movement_yaw_radians=movement_yaw_radians,
+                    remaining_damage_points=remaining_damage_points,
+                )
+        if (input_confirmed
+                and current_scope == self.computation_scope
+                and self._sync_takeoff_last_check is not None):
+            self._handle_sync_takeoff_failure(
+                self._sync_takeoff_last_check, frame, anchor, world, ledger)
+            if self.executor.state in {ActionRouteState.CANCELLING, ActionRouteState.CANCELLED}:
+                # The Walk controller already consumed this observation.
+                # Keep its proved brake and let the next frame stop it.
+                decision = replace(decision, state=self.executor.state)
         self._sync_local_attempt_chain()
+        if decision.state is not ActionRouteState.RUNNING:
+            self._end_entry_state_wait()
+        if decision.state in {
+                ActionRouteState.CANCELLING, ActionRouteState.CANCELLED,
+                ActionRouteState.COMPLETE, ActionRouteState.FAILED,
+                ActionRouteState.BLOCKED, ActionRouteState.UNSUPPORTED}:
+            # Computation and its waits end with the action route; the
+            # executor retains any remaining physical shutdown responsibility.
+            self.cancel_work("motion_route_terminated")
+            worker_available = False
+        if (self._entry_state_request is not None
+                and decision.state is ActionRouteState.RUNNING
+                and (decision.requires_verified_motion or self._entry_state_action_index is not None)
+                and self._pending_connection is None):
+            rejection = check_motion_entry(anchor, world, self._entry_state_request)
+            if (rejection is not None and rejection.status is SolveStatus.NEEDS_STATE
+                    and self._can_settle_entry(anchor, world, self._entry_state_request)):
+                alignment = self._align_current_gap_entry(
+                    decision, anchor, action_index=self._entry_state_action_index)
+                return replace(
+                    alignment or decision, movement=MovementV1(),
+                    input_lease_ticks=1, submit_input=True,
+                    body_phase=BodyControlPhase.ENTRY_RECOVERY,
+                    reason_code="settling_verified_motion_entry",
+                    verified_command_index=None, expected_movement_tick=None,
+                    latest_movement_tick=None,
+                )
         if (decision.ground_handoff_disposition is GroundHandoffDisposition.REJECTED
                 and self._solve_basis_job is not None
                 and self._solve_basis_job.entry_prefix):
@@ -1826,11 +1768,37 @@ class MotionRouteCoordinator:
             allow_grounded_reprepare
             and decision.state is ActionRouteState.INPUT_LOST
             and frame.body.is_on_ground
-            and not self.executor.has_committed_execution
         )
         if not grounded_recovery:
             self._end_grounded_recovery_wait()
         if grounded_recovery:
+            entry_state = self.executor.active_verified_entry_state()
+            if (entry_state is not None
+                    and abs(anchor.physics_state.position[1] - entry_state.position[1]) >= 1.0e-7):
+                # A lost proof can land on another level. The old departure
+                # surface is no longer a grounded recovery target; use the
+                # same route handoff as airborne_entry_needs_state after landing.
+                self._end_grounded_recovery_wait()
+                self.executor.cancel()
+                decision = self.executor.decide(
+                    frame, state_anchor=anchor, input_ledger=ledger,
+                    remaining_damage_points=remaining_damage_points)
+                return replace(decision, state=ActionRouteState.NEEDS_REPLAN,
+                               reason_code="landed_entry_requires_reanchor")
+            if entry_state is not None:
+                connection_status = self._grounded_entry_connection_status(
+                    frame.world, frame.body.body_box,
+                    entry_state.position[0] - anchor.physics_state.position[0],
+                    entry_state.position[2] - anchor.physics_state.position[2])
+                if connection_status is not QueryStatus.FEASIBLE:
+                    self._end_grounded_recovery_wait()
+                    self.executor.cancel()
+                    decision = self.executor.decide(
+                        frame, state_anchor=anchor, input_ledger=ledger,
+                        remaining_damage_points=remaining_damage_points)
+                    return replace(decision, state=ActionRouteState.NEEDS_REPLAN,
+                        reason_code=("grounded_entry_unconnected_requires_reanchor:"
+                                     f"{connection_status.name.lower()}"))
             wait_id = (
                 f"grounded-entry-recovery:"
                 f"{self._connection_id(self.executor.action_index)}"
@@ -1863,7 +1831,6 @@ class MotionRouteCoordinator:
             )
             self.last_failure_attempt_id = attempt_id
             self.last_failure_reason = decision.reason_code
-            entry_state = self.executor.active_verified_entry_state()
             horizontal_speed = math.hypot(
                 anchor.physics_state.velocity_blocks_per_tick[0],
                 anchor.physics_state.velocity_blocks_per_tick[2],
@@ -1872,11 +1839,7 @@ class MotionRouteCoordinator:
                 entry_state is not None
                 and abs(anchor.physics_state.position[1] - entry_state.position[1]) < 1.0e-7
                 and horizontal_speed <= .01
-                and verified_ground_rollout(
-                    frame, anchor.physics_state, MovementV1(),
-                    control_ticks=0, tail_ticks=8,
-                    minimum_support=.01,
-                ) is not None
+                and ground_entry_rest_tail(frame, anchor.physics_state).completed
             )
             recovery_movement = (
                 None if entry_state is None or stopped_on_entry_support else
@@ -1903,39 +1866,35 @@ class MotionRouteCoordinator:
                     latest_movement_tick=None,
                     requires_verified_motion=True,
                 )
-            neutral_ground = verified_ground_rollout(
-                frame, anchor.physics_state, MovementV1(),
-                control_ticks=1, tail_ticks=0,
-                minimum_support=1.0e-4,
-            )
-            if (horizontal_speed > .01 and neutral_ground is None
+            neutral_ground = neutral_ground_next_tick(frame, anchor.physics_state)
+            if (horizontal_speed > .01 and not neutral_ground.completed
                     and self.executor
                         .retain_landing_after_verified_input_loss(anchor)):
+                recovery_movement, recovery_look = self._recovery_tick(
+                    frame, anchor, remaining_damage_points)
                 return replace(
                     decision,
                     state=ActionRouteState.CANCELLING,
-                    movement=MovementV1(),
-                    look=None,
+                    movement=recovery_movement,
+                    look=recovery_look,
                     input_lease_ticks=1,
                     reason_code="retain_landing_after_grounded_input_loss",
+                    body_phase=BodyControlPhase.ENTRY_RECOVERY,
                     submit_input=True,
                     verified_command_index=None,
                     expected_movement_tick=None,
                     latest_movement_tick=None,
                     requires_verified_motion=True,
                 )
-            settle_movement = MovementV1(sneak=True)
             if (horizontal_speed > .01
-                    and verified_ground_rollout(
-                        frame, anchor.physics_state, settle_movement,
-                        control_ticks=1, tail_ticks=8,
-                        minimum_support=1.0e-4,
-                    ) is not None):
+                    and sneak_ground_settling(frame, anchor.physics_state).completed):
+                recovery_movement, recovery_look = self._recovery_tick(
+                    frame, anchor, remaining_damage_points)
                 return replace(
                     decision,
                     state=ActionRouteState.RUNNING,
-                    movement=settle_movement,
-                    look=None,
+                    movement=recovery_movement,
+                    look=recovery_look,
                     input_lease_ticks=1,
                     reason_code="settling_grounded_verified_entry",
                     body_phase=BodyControlPhase.ENTRY_RECOVERY,
@@ -1946,11 +1905,13 @@ class MotionRouteCoordinator:
                     requires_verified_motion=True,
                 )
             if frame.body.is_sneaking or frame.body.pose == "crouching":
+                recovery_movement, recovery_look = self._recovery_tick(
+                    frame, anchor, remaining_damage_points)
                 return replace(
                     decision,
                     state=ActionRouteState.RUNNING,
-                    movement=MovementV1(),
-                    look=None,
+                    movement=recovery_movement,
+                    look=recovery_look,
                     input_lease_ticks=1,
                     reason_code="releasing_grounded_verified_entry",
                     body_phase=BodyControlPhase.ENTRY_RECOVERY,
@@ -1961,7 +1922,25 @@ class MotionRouteCoordinator:
                     requires_verified_motion=True,
                 )
             if self.executor.reprepare_grounded_verified_motion(frame):
-                self._submit_current(anchor, world)
+                if (action_spec(self.route.action_route.actions[self.executor.action_index]).solve_timing
+                        is SolveTiming.SYNC_TAKEOFF):
+                    self._end_grounded_recovery_wait()
+                    self._sync_takeoff_last_check = None
+                    if self._check_sync_takeoff(frame, anchor, world, changed_cells, ledger):
+                        return self.executor.decide(
+                            frame, input_confirmed=input_confirmed,
+                            state_anchor=anchor, input_ledger=ledger,
+                            movement_yaw_radians=movement_yaw_radians,
+                            remaining_damage_points=remaining_damage_points)
+                    if self.executor.state in {ActionRouteState.CANCELLING, ActionRouteState.CANCELLED}:
+                        stopped = self.executor.decide(
+                            frame, state_anchor=anchor, input_ledger=ledger,
+                            remaining_damage_points=remaining_damage_points)
+                        if stopped.state is ActionRouteState.CANCELLED:
+                            return self._stopped_failure_decision(stopped)
+                        return stopped
+                else:
+                    self._submit_current(anchor, world)
                 return replace(
                     decision,
                     state=ActionRouteState.RUNNING,
@@ -1982,7 +1961,8 @@ class MotionRouteCoordinator:
             current = self.route.action_route.actions[
                 self.executor.action_index
             ]
-            entry = action_spec(current).entry_observation(current, None)
+            entry = action_spec(current).entry_observation(
+                current, EntryObservationContext(None, self._require_landing_sight))
             if (self.executor.action_index != starting_action_index
                     and entry is not None and entry.needs_acquisition_before_solve):
                 # The executor crossed the action boundary in this call.
@@ -1997,6 +1977,7 @@ class MotionRouteCoordinator:
               and worker_available):
             self._prepare_upcoming_from_applied_state(
                 decision, anchor, world,
+                require_landing_sight=self._require_landing_sight,
             )
         if (self.last_failure_reason
                 and decision.state is ActionRouteState.CANCELLED):
@@ -2004,11 +1985,7 @@ class MotionRouteCoordinator:
             # it is not the task result when the solver could not construct a
             # legal action.  Preserve the concrete failure for the session and
             # its parent instead of reporting a user cancellation.
-            return replace(
-                decision,
-                state=ActionRouteState.UNSUPPORTED,
-                reason_code=f"motion_unsolvable:{self.last_failure_reason}",
-            )
+            return self._stopped_failure_decision(decision)
         if (self._pending_action_index == self.executor.action_index
                 and self._solve_basis_job is not None
                 and self._solve_basis_job.entry_prefix
@@ -2023,10 +2000,7 @@ class MotionRouteCoordinator:
             if 0 <= offset < len(prefix):
                 movement = prefix[offset].movement
                 if (decision.look is None
-                        and verified_ground_rollout(
-                            frame, anchor.physics_state, movement,
-                            control_ticks=1, tail_ticks=0,
-                            minimum_support=1.0e-4) is not None):
+                        and prewarm_ground_tick(frame, anchor.physics_state, movement).completed):
                     return replace(
                         decision, movement=movement, input_lease_ticks=1,
                         submit_input=True,

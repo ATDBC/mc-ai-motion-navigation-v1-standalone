@@ -1,0 +1,20 @@
+{
+  "files": {
+    "README.md": "cfea41e0da7b355c90382e4b0f4f64354812525ac24e3d401ade4aef872256e1",
+    "byte-base-verify.txt": "401748753642f670bddb1c8ce4f724a1fa1bd2f278e2e1b923209854f89f3d38",
+    "expanded-adjacent.txt": "a3682590e36198b41ecc56f4116419f2058c82dd71fcc420fd0f8b113744a968",
+    "production-semantic-hashes.json": "b3f31fd28cc82935b17f37e222a9711691515f18fd6cd8ef9f81833c71523f96",
+    "red-api.txt": "e859da3677e8fe83bba62204a95066054b7bb96ff1c5fe562884575a43dac4cf",
+    "red-proof.txt": "6ce40e70a022c3c8d0c76ccf31232f084fe4ebd408a8b85423964b43ceed62f7",
+    "review-green-and-adjacent.txt": "f0dccd3852ffcfb964aec7ffc56d44b38cf574ffdfc6f0da27eb340181a658cc",
+    "review-red-history.txt": "fd0fba015f9ecc6d2f4572fcf0700c1382a2f4388cfd9b58ffab5a9504dd4381",
+    "standalone-config-tests-green.txt": "ab44f265327e92baee985a9aee4454afafe31ca59d8dca0c0f7fc8070f2cfe07",
+    "standalone-config-tests.txt": "a9daa221cf138a16d97a542d224de1249c973c9e840ecfe118a68d92f92cf280",
+    "standalone-d130-tests.txt": "4e423d8b111da5f31aeb9c288c042451f8e1fa8a4b95b7f94552396cc641e786",
+    "standalone-export.txt": "997e437417a87c6032866e713f37fd93b2c86b4ed22eafe6ba8fa783bd06086f",
+    "standalone-verify.txt": "a1500490582e2d030663e123355b69fd2db19578281aee97d1a988caf99485f4",
+    "summary.json": "ec102db6d1181ebe87d3766a8c65f9b8f2386b82ee4f0e84adc79c1388e27d7d",
+    "targeted-and-adjacent.txt": "f90b1b206829cd3bc2d429ae02549c22ceb3ac2f55f315981934bfac29e1a2a8"
+  },
+  "schema_version": "mc2p.d130-evidence-manifest.v1"
+}

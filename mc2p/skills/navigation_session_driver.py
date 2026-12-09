@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from inspect import getattr_static
-from typing import Callable, cast
+from traceback import walk_tb
+from typing import Callable, Literal, cast
 
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.action_v1 import MovementV1
@@ -27,14 +29,20 @@ from mc2p.contracts.task import (
 )
 from mc2p.motion_nav.movement_transition import GoalState
 from mc2p.motion_nav.goal_reach_policy import GoalReachPolicy
+from mc2p.motion_nav.goal_motion import GoalMotion, GoalMotionRefreshStatus
 from mc2p.motion_nav.goal_planning_policy import GoalPlanningPolicy
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.body_control import HandoffDisposition, BodyControlActivity
+from mc2p.motion_nav.exploration_route import StrictAdviceLeg
 from mc2p.motion_nav.navigation_session import (
     NavigationSessionPort, NavigationSessionProposal, NavigationSessionState,
     NavigationSessionResourceClosePort, NavigationSessionTransportOwnerPort,
+    NavigationGoalMotionPort,
+    NavigationRouteAdvicePort,
 )
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
-from mc2p.motion_nav.online_motion import input_application_has_finished
+from mc2p.motion_nav.online_motion import InputApplicationLedger, InputApplicationStatus
+from mc2p.motion_nav.world_model import BlockPos
 from mc2p.runtime.player_runtime_v1 import (
     PlayerRuntimeV1, RuntimeStateV1, RuntimeStepResultV1,
 )
@@ -44,6 +52,30 @@ from mc2p.runtime.transport_lifecycle import (
 
 
 _STEP_WINDOW_NS = 500_000_000
+
+
+def remote_rejection_can_continue(
+    runtime: PlayerRuntimeV1, result: RuntimeStepResultV1,
+) -> bool:
+    """A live Runtime has fresh state after a proven, unapplied rejection."""
+    fact = result.transport_fact
+    observation = result.observation
+    if (fact is None
+            or fact.kind is not TransportLifecycleKind.REMOTE_REJECTED_BEFORE_SAMPLING
+            or runtime.state is not RuntimeStateV1.READY
+            or result.report.phase == "BODY_RESPONSIBILITY_UNRESOLVED"
+            or type(observation) is not ObservationSnapshotV3
+            or observation is not runtime.observation):
+        return False
+    record = runtime.input_ledger.record(fact.request_sequence_id)
+    return (
+        record is not None
+        and record.status is InputApplicationStatus.REJECTED
+        and not record.applied_ticks
+        and record.action.episode_id == fact.episode_id == observation.episode_id
+        and observation.sequence_id > record.action.observation_sequence_id
+        and observation.self_state.value.movement_tick_id >= fact.causal_movement_tick
+    )
 
 
 class RuntimeNavigationDriverState(StrEnum):
@@ -89,7 +121,6 @@ class BodyResponsibilityUnresolvedV1:
     source_id: str
     source_episode_id: str
     route_identity: object | None
-    proof_responsibilities: tuple[object, ...]
 
 
 class RuntimeNavigationDriver:
@@ -140,9 +171,20 @@ class RuntimeNavigationDriver:
         self._prepared_proposal: NavigationSessionProposal | None = None
         self._last_frame_diagnostics: NavigationFrameDiagnostics | None = None
         self._last_runtime_failure: str | None = None
+        self._last_contract_violation: dict[str, str | tuple[str, ...]] | None = None
         self._unresolved_evidence: BodyResponsibilityUnresolvedV1 | None = None
         self._local_resources_closed = False
         self._local_not_dispatched: TransportLifecycleFactV1 | None = None
+        self._parent_air_positions: tuple[BlockPos, ...] | None = None
+        self._last_navigation_control_sequence = 0
+
+    def set_parent_air_positions(self, positions: tuple[BlockPos, ...]) -> None:
+        """Set parent queries in priority order; session queries keep their slots."""
+        self._parent_air_positions = positions
+
+    @property
+    def observation_request(self) -> ObservationRequestV3:
+        return self._observation_request
 
     @property
     def state(self) -> RuntimeNavigationDriverState:
@@ -163,6 +205,11 @@ class RuntimeNavigationDriver:
         return self._last_runtime_failure
 
     @property
+    def last_contract_violation(self) -> dict[str, str | tuple[str, ...]] | None:
+        """Latest proposal contract failure in this driver, retained through stop."""
+        return self._last_contract_violation
+
+    @property
     def has_prepared_frame(self) -> bool:
         return self._prepared_deadline_ns is not None
 
@@ -173,11 +220,6 @@ class RuntimeNavigationDriver:
     @property
     def local_resources_closed(self) -> bool:
         return self._local_resources_closed
-
-    @property
-    def prepared_streams(self):
-        proposal = self._prepared_proposal
-        return () if proposal is None else proposal.prepared_streams
 
     @property
     def prepared_proposal(self) -> NavigationSessionProposal | None:
@@ -192,6 +234,54 @@ class RuntimeNavigationDriver:
     def goal_revision(self) -> int | None:
         return self._goal_revision
 
+    @property
+    def goal(self) -> GoalState | None:
+        return self._goal
+
+    def goal_surface(
+        self, goal: GoalState,
+    ) -> tuple[float, float, float] | None:
+        lookup = getattr(self.session, "goal_surface", None)
+        return None if not callable(lookup) else lookup(goal)
+
+    def goal_surface_status(
+        self, goal: GoalState,
+    ) -> Literal["available", "needs_information", "unavailable"]:
+        return self.session.goal_surface_status(goal)
+
+    def idle_tick(
+        self, profile: BehaviorProfileV0, owner_deadline_ns: int,
+        *, look_proposal: ControlFrameProposalV1 | None = None,
+    ) -> RuntimeStepResultV1:
+        """Observe a frame with no navigation goal and an optional look."""
+        if (self.source is not None
+                or self.state is not RuntimeNavigationDriverState.READY):
+            raise ContractViolation("runtime navigation idle tick requires no goal owner")
+        if type(profile) is not BehaviorProfileV0:
+            raise ContractViolation("runtime navigation idle tick requires BehaviorProfileV0")
+        require_nonnegative_int(owner_deadline_ns, "runtime navigation owner deadline")
+        now = self._clock()
+        deadline = min(owner_deadline_ns, now + self._step_window_ns)
+        if deadline <= now:
+            raise ContractViolation("runtime navigation idle deadline expired")
+        if look_proposal is not None and any(
+            envelope.intent.movement is not None or envelope.intent.operation is not None
+            for envelope in look_proposal.intents
+        ):
+            raise ContractViolation("runtime navigation idle proposal may only claim look")
+        request = self._current_observation_request()
+        proposal = (
+            ControlFrameProposalV1(observation_request=request)
+            if look_proposal is None else replace(look_proposal, observation_request=request)
+        )
+        result = self.runtime.control_frame(
+            self._task(deadline), profile, deadline,
+            proposals=(proposal,),
+        )
+        if type(result.observation) is ObservationSnapshotV3:
+            self.session.ingest(result.observation)
+        return result
+
     def start(
         self,
         goal_id: str,
@@ -205,12 +295,16 @@ class RuntimeNavigationDriver:
         planning_policy: GoalPlanningPolicy = (
             GoalPlanningPolicy.BACKGROUND_PLANNER
         ),
+        urgency: NavigationUrgency | None = None,
+        motion: GoalMotion | None = None,
     ) -> None:
         require_nonnegative_int(now_ns, "runtime navigation start time")
         if self.source is not None or self.state not in {RuntimeNavigationDriverState.READY, RuntimeNavigationDriverState.STOPPED}:
             raise ContractViolation("runtime navigation driver already owns input")
         if type(goal) is not GoalState:
             raise ContractViolation("runtime navigation requires GoalState")
+        if urgency is not None and type(urgency) is not NavigationUrgency:
+            raise ContractViolation("runtime navigation urgency must be typed")
         frame = self.session.ingest(self.runtime.observation)
         self.source = self.runtime.register_ordered_source("navigation-session")
         self.session.bind_source(self.source)
@@ -223,8 +317,12 @@ class RuntimeNavigationDriver:
                     task_id=task_id,
                     reach_policy=reach_policy,
                     planning_policy=planning_policy,
+                    urgency=urgency,
+                    **({} if motion is None else {"motion": motion}),
                 )
             else:
+                if urgency is not None and urgency is not report.urgency:
+                    raise ContractViolation("navigation start cannot change task urgency")
                 if reach_policy is not report.reach_policy:
                     raise ContractViolation("navigation start cannot change task reach policy")
                 if planning_policy is not report.planning_policy:
@@ -235,6 +333,7 @@ class RuntimeNavigationDriver:
                     goal_id, goal_revision, goal,
                     damage_budget=damage_budget,
                     task_id=task_id,
+                    **({} if motion is None else {"motion": motion}),
                 )
         except BaseException:
             self._release_source()
@@ -252,6 +351,9 @@ class RuntimeNavigationDriver:
         now_ns: int,
         *,
         damage_budget: TaskDamageBudget | None = None,
+        scope_columns: tuple[int, int, int, int] | None = None,
+        planning_policy: GoalPlanningPolicy | None = None,
+        motion: GoalMotion | None = None,
     ) -> bool:
         require_nonnegative_int(now_ns, "runtime navigation goal update time")
         if self.session.report.terminal:
@@ -270,8 +372,12 @@ class RuntimeNavigationDriver:
         # waiting for a world interaction.  Re-anchor before querying support
         # for the revised goal so an expired immutable view is never reused.
         self.session.ingest(self.runtime.observation)
+        policy_args = {} if planning_policy is None else {"planning_policy": planning_policy}
+        if motion is not None:
+            policy_args['motion'] = motion
         accepted = self.session.update_goal(
             goal_id, goal_revision, goal, damage_budget=damage_budget,
+            scope_columns=scope_columns, **policy_args,
         )
         if not accepted:
             self._sync_report()
@@ -279,6 +385,48 @@ class RuntimeNavigationDriver:
         self._goal_revision, self._goal = goal_revision, goal
         self._sync_report()
         return True
+
+    def update_goal_motion(self, motion: GoalMotion) -> GoalMotionRefreshStatus:
+        return cast(NavigationGoalMotionPort, self.session).update_goal_motion(motion)
+
+    def update_route_advice(
+        self, goal_id: str, goal_revision: int, *, route_version: int,
+        points: tuple[tuple[float, float, float], ...], reaches_destination: bool,
+        scope_columns: tuple[int, int, int, int] | None = None,
+        strict_legs: tuple[StrictAdviceLeg, ...] = (),
+        traversal_groups: tuple[tuple[int, int], ...] = (),
+        endpoint_half_width: float | None = None,
+    ) -> bool:
+        if (self.source is None or goal_id != self._goal_id
+                or goal_revision != self._goal_revision or self.session.report.terminal):
+            return False
+        accepted = cast(NavigationRouteAdvicePort, self.session).update_route_advice(
+            goal_id, goal_revision, route_version=route_version, points=points,
+            reaches_destination=reaches_destination, scope_columns=scope_columns,
+            strict_legs=strict_legs, traversal_groups=traversal_groups,
+            **({} if endpoint_half_width is None else {'endpoint_half_width': endpoint_half_width}),
+        )
+        self._sync_report()
+        return accepted
+
+    def goal_motion_route_status(self) -> tuple[int | None, object | None, bool]:
+        return cast(NavigationGoalMotionPort, self.session).goal_motion_route_status()
+
+    def holds_landing_responsibility(self) -> bool:
+        query = getattr(self.session, "holds_landing_responsibility", None)
+        return bool(callable(query) and query())
+
+    def current_goal_uses_background_planning(self) -> bool:
+        query = getattr(self.session, "current_goal_uses_background_planning", None)
+        return bool(callable(query) and query())
+
+    def current_goal_is_cross_height(self) -> bool:
+        query = getattr(self.session, "current_goal_is_cross_height", None)
+        return True if not callable(query) else bool(query())
+
+    def background_replacement_in_flight(self) -> bool:
+        query = getattr(self.session, "background_replacement_in_flight", None)
+        return bool(callable(query) and query())
 
     def tick(
         self,
@@ -296,7 +444,8 @@ class RuntimeNavigationDriver:
         if self._local_not_dispatched is not None:
             fact = self._local_not_dispatched
             now = self._clock()
-            deadline = min(owner_deadline_ns, now + self._step_window_ns)
+            deadline = min(owner_deadline_ns, now + max(
+                self._step_window_ns, self.runtime.local_not_dispatched_response_hold_ns()))
             result = self.runtime.complete_local_not_dispatched(
                 self._task(deadline), profile, deadline, fact,
                 observation_request=self._current_observation_request(),
@@ -361,7 +510,6 @@ class RuntimeNavigationDriver:
         try:
             result = self.runtime.control_frame(
                 self._task(deadline), profile, deadline, proposals=proposals,
-                prepared_streams=self.prepared_streams,
             )
         except BaseException:
             self.discard_prepared()
@@ -374,6 +522,8 @@ class RuntimeNavigationDriver:
         owner_deadline_ns: int,
         *,
         conditioned_look: OrderedIntentV1 | None = None,
+        conditioned_look_priority: Literal["required", "preferred"] = "required",
+        on_stale_background_end: Callable[[bool], bool] | None = None,
     ) -> tuple[ControlFrameProposalV1, ...]:
         """Prepare navigation for a parent-owned shared Runtime control frame."""
         if self._prepared_deadline_ns is not None:
@@ -412,8 +562,19 @@ class RuntimeNavigationDriver:
                 frame, anchor, deadline, input_ledger=ledger,
                 conditioned_yaw_delta_degrees=conditioned_yaw_delta,
                 conditioned_look_intent_id=conditioned_look_intent_id,
+                conditioned_look_priority=conditioned_look_priority,
+                **({} if on_stale_background_end is None
+                   else {"on_stale_background_end": on_stale_background_end}),
             )
-        except ContractViolation:
+        except ContractViolation as error:
+            self._last_contract_violation = {
+                "type": type(error).__name__,
+                "message": str(error),
+                "traceback": tuple(deque((
+                    f"{frame.f_code.co_filename}:{line}:{frame.f_code.co_name}"
+                    for frame, line in walk_tb(error.__traceback__)
+                ), maxlen=8)),
+            }
             # Direct session and simulator calls still expose programmer
             # errors.  The formal driver keeps the current body owner and
             # converts the fault into a bounded safe stop.
@@ -423,7 +584,9 @@ class RuntimeNavigationDriver:
         control = proposal.control_frame
         if control is None:
             control = ControlFrameProposalV1(
-                observation_request=self._observation_request,
+                observation_request=(self._observation_request
+                    if self._parent_air_positions is None
+                    else self._current_observation_request()),
             )
         else:
             # The session binds its world query to the decision it just made.
@@ -433,11 +596,10 @@ class RuntimeNavigationDriver:
             # (for example entity tracking) to that already-bound request.
             control = ControlFrameProposalV1(
                 control.intents,
-                merge_observation_requests((
-                    control.observation_request,
-                    self._observation_request,
-                )),
+                self._merge_parent_air_request(control.observation_request),
                 control.task_events,
+                control.legacy_navigation_window_intent_ids,
+                control.preloaded_motion_intent_ids,
             )
         if (self.source is not None
                 and not any(
@@ -450,6 +612,12 @@ class RuntimeNavigationDriver:
             # or moving intent can be selected again with almost no deadline
             # left and fail the whole Runtime during the backend tick.
             self.runtime.cancel_source(self.source.source_id)
+        if control.preloaded_motion_intent_ids:
+            # The proved airborne tail keeps its approved body lease while a
+            # short parent frame (including cancellation) finishes the handoff.
+            deadline = max(
+                envelope.intent.expires_at_monotonic_ns for envelope in control.intents
+                if envelope.intent.intent_id in control.preloaded_motion_intent_ids)
         proposals = (control,)
         self._prepared_deadline_ns = deadline
         self._prepared_proposal = proposal
@@ -467,6 +635,12 @@ class RuntimeNavigationDriver:
         intents = (() if proposal is None or proposal.control_frame is None
                    else proposal.control_frame.intents)
         decision = result.decision
+        if decision is not None:
+            movement_intents = {item.intent.intent_id for item in intents
+                                if item.intent.movement is not None}
+            if any(group == "movement" and intent in movement_intents
+                   for group, intent in decision.selected_intents):
+                self._last_navigation_control_sequence = decision.action.request_sequence_id
         self._last_frame_diagnostics = NavigationFrameDiagnostics(
             tuple(item.intent.intent_id for item in intents),
             tuple(item.intent.intent_id for item in intents
@@ -497,7 +671,8 @@ class RuntimeNavigationDriver:
                 "local_not_dispatched_observation_pending",
             )
             return
-        if result.report.failure is not None:
+        if (result.report.failure is not None
+                and not remote_rejection_can_continue(self.runtime, result)):
             self._last_runtime_failure = (
                 f"{result.report.failure.code.value}:"
                 f"{result.report.failure.message}"
@@ -530,11 +705,7 @@ class RuntimeNavigationDriver:
                     in result.decision.selected_intents
                     if group == "movement"
                 }
-                if proposal.prepared_streams:
-                    # Runtime delivered and consumed the real first receipt
-                    # before returning. Driver adoption cannot register it again.
-                    pass
-                elif navigation_intents.intersection(selected_movement):
+                if navigation_intents.intersection(selected_movement):
                     self.session.register_verified_submission(
                         proposal,
                         control_sequence=(
@@ -583,23 +754,18 @@ class RuntimeNavigationDriver:
         if source is None:
             raise ContractViolation("unresolved body responsibility requires its input owner")
         try:
-            getattr_static(self.session, "active_proof_responsibilities")
             getattr_static(self.session, "body_route_snapshot")
         except AttributeError as exc:
             raise ContractViolation(
                 "unresolved navigation owner lacks transport owner evidence"
             ) from exc
         owner = cast(NavigationSessionTransportOwnerPort, self.session)
-        proof_responsibilities = tuple(
-            owner.active_proof_responsibilities
-        )
         self._unresolved_evidence = BodyResponsibilityUnresolvedV1(
             fact,
             tuple(self.runtime.input_ledger.snapshot()),
             source.source_id,
             source.episode_id,
             owner.body_route_snapshot,
-            proof_responsibilities,
         )
         self._prepared_deadline_ns = None
         self._prepared_proposal = None
@@ -628,7 +794,6 @@ class RuntimeNavigationDriver:
             and getattr(runtime_report, "cleanup_failures", 0) == 0
             and getattr(session_report, "live_workers", 1) == 0
             and getattr(session_report, "live_receivers", 1) == 0
-            and getattr(session_report, "live_lease_returners", 1) == 0
             and getattr(session_report, "live_queue_feeders", 1) == 0
             and getattr(session_report, "open_handles", 1) == 0
             and getattr(session_report, "unexpected_feeder_errors", 0) == 0
@@ -645,9 +810,6 @@ class RuntimeNavigationDriver:
             raise ContractViolation("runtime navigation stop requires profile and reason")
         if self.source is None:
             raise ContractViolation("runtime navigation driver has no input owner")
-        if (self.runtime.state is not RuntimeStateV1.READY
-                and self._prepared_body_release_pending()):
-            raise ContractViolation("BODY_RESPONSIBILITY_UNRESOLVED: navigation retains its input owner")
         report = self.session.report
         if report.state not in {
             NavigationSessionState.COMPLETE,
@@ -656,7 +818,8 @@ class RuntimeNavigationDriver:
             NavigationSessionState.CLOSED,
         }:
             self.session.ingest(self.runtime.observation)
-            self.session.cancel(reason)
+            if not self.session.report.terminal:
+                self.session.cancel(reason)
         self._sync_report()
         # A stopping session must advance its body owner before querying
         # release; the query itself can finalize a quiescent probe.
@@ -685,10 +848,28 @@ class RuntimeNavigationDriver:
         return result
 
     def _current_observation_request(self) -> ObservationRequestV3:
+        if self._parent_air_positions is not None:
+            return self._merge_parent_air_request(self.session.observation_request())
         return merge_observation_requests((
             self._observation_request,
             self.session.observation_request(),
         ))
+
+    def _merge_parent_air_request(
+        self, session_request: ObservationRequestV3 | None,
+    ) -> ObservationRequestV3:
+        if self._parent_air_positions is None:
+            return merge_observation_requests((session_request, self._observation_request))
+        seen = set(() if session_request is None else session_request.air_positions)
+        additions = []
+        for position in (*self._observation_request.air_positions, *self._parent_air_positions):
+            if len(seen) >= 128:
+                break
+            if position not in seen:
+                seen.add(position)
+                additions.append(position)
+        return merge_observation_requests((session_request,
+            replace(self._observation_request, air_positions=tuple(additions))))
 
     def release(self, reason: str) -> bool:
         """Release a terminal session, or begin cancellation without abandoning it."""
@@ -713,7 +894,8 @@ class RuntimeNavigationDriver:
             NavigationSessionState.CLOSED,
         }:
             self.session.ingest(self.runtime.observation)
-            self.session.cancel(reason)
+            if not self.session.report.terminal:
+                self.session.cancel(reason)
         self._sync_report()
         if self.state == RuntimeNavigationDriverState.STOPPING:
             return False
@@ -728,8 +910,6 @@ class RuntimeNavigationDriver:
         return True
 
     def _release_if_quiescent(self) -> _ReleaseResult:
-        if self._prepared_body_release_pending():
-            return _ReleaseResult.PENDING
         if self.runtime.state is not RuntimeStateV1.READY:
             return _ReleaseResult.CONTROL_UNAVAILABLE
         evidence = self.session.body_handoff(
@@ -741,14 +921,10 @@ class RuntimeNavigationDriver:
         return _ReleaseResult.RELEASED
 
     def _finish_control_unavailable(self) -> None:
-        if self._prepared_body_release_pending():
-            return
         if self.session.report.terminal:
             # An earlier business result stays immutable. Control loss does
             # not provide the missing physical release evidence for its tail.
             self._sync_report(unavailable_runtime=self.runtime.state)
-            if any(record.stream_command is not None for record in self.runtime.input_ledger.snapshot()):
-                self._release_source()
             return
         self.session.handle_control_unavailable()
         self._sync_report()
@@ -771,21 +947,46 @@ class RuntimeNavigationDriver:
             raise ContractViolation("navigation successor has no active body owner")
         if not isinstance(reason, str) or not reason.strip():
             raise ContractViolation("runtime navigation transfer requires reason")
-        if self.source is None:
+        if self.source is None and self.state is not RuntimeNavigationDriverState.INTERACTION_SUSPENDED:
             raise ContractViolation("runtime navigation driver has no input owner")
         if self._prepared_deadline_ns is not None:
             raise ContractViolation("prepared navigation must be adopted or discarded")
-        if not self.session.report.terminal:
-            self.session.ingest(self.runtime.observation)
-            self.session.cancel(reason)
+        self.session.ingest(self.runtime.observation)
+        report = self.session.report
+        # A navigation failure inside the same world keeps the task's hand-off evidence for
+        # recovery (T418 fence_center); a world/session identity change has nothing to resume.
+        if not report.terminal or report.reason != "world_session_changed":
+            self.session.begin_body_transfer(
+                successor.source.source_id, reason,
+                input_floor=self._last_navigation_control_sequence,
+                suspended_for_interaction=(
+                    self.state is RuntimeNavigationDriverState.INTERACTION_SUSPENDED
+                ),
+            )
         self._release_source()
         self._set_state(RuntimeNavigationDriverState.STOPPED, reason)
 
-    def suspend_for_interaction(self) -> bool:
+    def complete_body_transfer(
+        self, observation: ObservationSnapshotV3, ledger: InputApplicationLedger,
+    ) -> bool:
+        """Complete the old task's bookkeeping after its successor released."""
+        if self.source is not None or self.state is not RuntimeNavigationDriverState.STOPPED:
+            raise ContractViolation("navigation body transfer has not released its source")
+        completed = self.session.complete_body_transfer(observation, ledger)
+        if completed:
+            self._sync_report()
+        return completed
+
+    def suspend_for_interaction(self, *, external: bool = False) -> bool:
         """Release movement input while preserving the final navigation goal."""
+        if type(external) is not bool:
+            raise ContractViolation("interaction suspension mode must be explicit")
         if (self.source is None
-                or self.session.report.state is not NavigationSessionState.REQUIRES_INTERACTION
-                or self._prepared_deadline_ns is not None):
+                or self._prepared_deadline_ns is not None
+                or (self.session.report.terminal
+                    if external
+                    else self.session.report.state
+                        is not NavigationSessionState.REQUIRES_INTERACTION)):
             raise ContractViolation("navigation has no ready world interaction")
         evidence = self.session.body_handoff(
             self.runtime.observation, self.runtime.input_ledger,
@@ -811,27 +1012,11 @@ class RuntimeNavigationDriver:
         source = self.source
         if source is None:
             return
-        if self._prepared_body_release_pending():
-            raise ContractViolation("BODY_RESPONSIBILITY_UNRESOLVED: navigation retains its input owner")
         if self.runtime.state is RuntimeStateV1.READY:
             self.runtime.cancel_source(source.source_id)
             self.runtime.unregister_ordered_source(source)
         self.session.unbind_source(source)
         self.source = None
-
-    def _prepared_body_release_pending(self) -> bool:
-        """Business failure and compute close cannot resolve a submitted stream."""
-        ledger = self.runtime.input_ledger
-        records = tuple(record for record in ledger.snapshot() if record.stream_command is not None)
-        if not records:
-            return False
-        pending = any(not input_application_has_finished(record) for record in records)
-        if not pending:
-            evidence = self.session.body_handoff(self.runtime.observation, ledger)
-            pending = evidence.disposition is not HandoffDisposition.QUIESCENT
-        if pending:
-            self._set_state(RuntimeNavigationDriverState.STOPPING, "BODY_RESPONSIBILITY_UNRESOLVED")
-        return pending
 
     def _sync_report(self, *, unavailable_runtime: RuntimeStateV1 | None = None) -> None:
         report = self.session.report

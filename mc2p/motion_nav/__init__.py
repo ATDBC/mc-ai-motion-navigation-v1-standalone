@@ -11,10 +11,8 @@ from mc2p.motion_nav.fixed_route import (
     FixedRouteState, RoutePoint,
 )
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapBounds, KnownMapSnapshot, KnownMapSnapshotBuilder, PlanningRequest,
-    PlanningStatus, RouteCandidate, SnapshotBuildProgress, SnapshotBuildStatus,
-    WalkEdge, WalkGraph, WalkNode, astar_plan, build_walk_graph,
-    plan_known_snapshot, plan_known_surface_snapshot,
+    KnownMapBounds, KnownMapSnapshot, KnownMapSnapshotBuilder,
+    SnapshotBuildProgress, SnapshotBuildStatus, plan_known_surface_snapshot,
     seconds_to_planning_ticks,
     PlannerStateKey, SurfaceGraph, SurfaceNode, SurfacePlanningRequest,
     SurfacePlanningStatus, PlanningBlocker, PlanningBlockerKind,
@@ -24,12 +22,9 @@ from mc2p.motion_nav.known_map_planner import (
     build_surface_graph, dijkstra_surface_reference,
 )
 
-# The materialized graph symbols above remain public only because B04-B09
-# evidence imported them here. New code uses the lazy ``plan_known_*`` entries;
-# reference and diagnostic callers use ``mc2p.motion_nav.planning_reference``.
 from mc2p.motion_nav.air_motion import (
-    AirMotionController, AirMotionDecision, AirMotionProfile, AirMotionQuery,
-    AirMotionState, load_air_motion_profiles, query_air_motion,
+    AirMotionProfile, AirMotionQuery,
+    load_air_motion_profiles, query_air_motion,
 )
 from mc2p.motion_nav.controlled_drop import ControlledDropEdge, query_controlled_drop
 from mc2p.motion_nav.jump_gap import JumpGapEdge, query_jump_gap
@@ -42,6 +37,18 @@ from mc2p.motion_nav.step_transition import (
     load_step_profile, query_step,
 )
 from mc2p.motion_nav.planner_worker import PlannerWorker
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+    AirTransitionCommandTemplate, AirTransitionSolveRequest,
+    AirTransitionSolverPolicy,
+    LandingRegion, MotionCommandTick, SolveResult,
+    SolveStatus, TrajectoryValidation, VerifiedMotionResult,
+    VerifiedMotionStartVariant,
+    load_air_transition_solver_policies,
+    revalidate_air_transition, revalidate_gap_motion,
+    solve_air_transition,
+    validate_gap_trajectory,
+)
 from mc2p.motion_nav.planning_coordinator import (
     InformationOutcome,
     PlanningAttemptPermit,
@@ -88,18 +95,7 @@ from mc2p.motion_nav.online_motion import (
     MotionTickPhase, PredictionValidity, ProjectionResult, ProjectionStatus,
     StateAnchor, StateAnchorBuilder, project_movement_command,
 )
-from mc2p.motion_nav.motion_solver import (
-    DEFAULT_AIR_TRANSITION_POLICIES, DEFAULT_GAP_SOLVER_POLICY,
-    AirTransitionCommandTemplate, AirTransitionSolveRequest,
-    AirTransitionSolverPolicy, GapCommandTemplate, GapSolveRequest,
-    GapSolverPolicy, LandingRegion, MotionCommandTick, MotionSolveKind, SolveResult,
-    SolveStatus, TrajectoryValidation, VerifiedMotionResult,
-    VerifiedMotionStartVariant,
-    load_air_transition_solver_policies, load_gap_solver_policy,
-    revalidate_air_transition, revalidate_gap_motion,
-    solve_air_transition, solve_one_cell_gap,
-    validate_gap_trajectory,
-)
+
 from mc2p.motion_nav.motion_candidate import (
     AdmittedMotionCandidate, MotionCandidateAdmission, MotionCandidateAdmitter,
     MotionCandidateContext, MotionCandidateStatus, VerifiedMotionCandidate,
@@ -107,7 +103,7 @@ from mc2p.motion_nav.motion_candidate import (
 )
 from mc2p.motion_nav.motion_coordination import (
     GapPreparationResult, GapPreparationStatus, MotionRouteCoordinator,
-    prepare_planned_air_transition, prepare_planned_gap_motion,
+    prepare_planned_air_transition,
 )
 from mc2p.motion_nav.motion_worker import (
     GapMotionSolveJob, GapMotionSolveResult, MotionSolverWorker,
@@ -143,23 +139,7 @@ from mc2p.motion_nav.external_motion_recovery import (
     ExternalMotionRecoveryConfig, ExternalMotionRecoveryController,
     ExternalMotionRecoveryDecision, RecoveryDirective,
 )
-from mc2p.contracts.motion_activation import (
-    ActivationRejectReason, ActivationResult, ActivationStatus, FirstStreamApplication,
-    InputStreamCommandFact, PreparedActivationAcceptance, PreparedActivationDelivery,
-    PreparedActivationTransaction, PreparedStreamActivationPort, PreparedStreamDispatch,
-    StreamActivationBinding, StreamActivationProposal, StreamApplicationReason,
-    StreamApplicationResult, StreamApplicationStatus, StreamStartBranch,
-)
-from mc2p.motion_nav.prepared_motion import (
-    PreparedAdmissionResult, PreparedAdmissionStatus, PreparedBranchProof,
-    PreparedComputeResult, PreparedComputeStatus, PreparedCurrentFacts,
-    PreparedMotionBundle, PreparedMotionHandle, PreparedMotionHotView,
-    PreparedMotionProof, PreparedMotionRequest, PreparedQueryResult, PreparedQueryStatus,
-    PreparedRejectReason, PreparedSafetyTail, PreparedScanBudget, PreparedSubmitResult,
-    PreparedSubmitStatus, SnapshotIdentity, SnapshotLease, SnapshotLeaseResult,
-    SnapshotLeaseStatus, StreamGeneration, WorldSnapshotVersion,
-)
-from mc2p.motion_nav.input_stream import InputStreamTracker
+from mc2p.motion_nav.prepared_motion import WorldSnapshotVersion
 
 __all__ = (
     "Aabb", "BlockGeometry", "CellKnowledge", "ObservationStamp",
@@ -169,9 +149,7 @@ __all__ = (
     "FixedRoute", "FixedRouteConfig", "FixedRouteController", "FixedRouteDecision",
     "FixedRouteState", "RoutePoint",
     "KnownMapBounds", "KnownMapSnapshot", "KnownMapSnapshotBuilder",
-    "PlanningRequest", "PlanningStatus", "RouteCandidate",
-    "SnapshotBuildProgress", "SnapshotBuildStatus", "WalkEdge", "WalkGraph",
-    "WalkNode", "astar_plan", "build_walk_graph", "plan_known_snapshot",
+    "SnapshotBuildProgress", "SnapshotBuildStatus",
     "plan_known_surface_snapshot", "seconds_to_planning_ticks",
     "PlannerStateKey", "SurfaceGraph", "SurfaceNode", "SurfacePlanningRequest",
     "SurfacePlanningStatus", "PlanningBlocker", "PlanningBlockerKind",
@@ -196,8 +174,7 @@ __all__ = (
     "GroundModeProfile", "GroundModeProfiles", "ModeReadiness",
     "evaluate_ground_mode", "load_ground_mode_profiles", "movement_for_ground_mode",
     "observed_ground_mode",
-    "AirMotionController", "AirMotionDecision", "AirMotionProfile",
-    "AirMotionQuery", "AirMotionState", "load_air_motion_profiles",
+    "AirMotionProfile", "AirMotionQuery", "load_air_motion_profiles",
     "query_air_motion", "ControlledDropEdge", "query_controlled_drop",
     "JumpGapEdge", "query_jump_gap",
     "JAVA_1_21_RULESET", "CalculationStatus", "PhysicsRuleset",
@@ -209,15 +186,15 @@ __all__ = (
     "InputApplicationLedger", "InputApplicationRecord", "InputApplicationStatus",
     "MotionTickPhase", "PredictionValidity", "ProjectionResult", "ProjectionStatus",
     "StateAnchor", "StateAnchorBuilder", "project_movement_command",
-    "DEFAULT_AIR_TRANSITION_POLICIES", "DEFAULT_GAP_SOLVER_POLICY",
+    "DEFAULT_AIR_TRANSITION_POLICIES",
     "AirTransitionCommandTemplate", "AirTransitionSolveRequest",
-    "AirTransitionSolverPolicy", "GapCommandTemplate", "GapSolveRequest",
-    "GapSolverPolicy", "LandingRegion", "MotionCommandTick", "SolveResult",
-    "MotionSolveKind", "SolveStatus", "TrajectoryValidation", "VerifiedMotionResult",
+    "AirTransitionSolverPolicy",
+    "LandingRegion", "MotionCommandTick", "SolveResult",
+    "SolveStatus", "TrajectoryValidation", "VerifiedMotionResult",
     "VerifiedMotionStartVariant",
-    "load_air_transition_solver_policies", "load_gap_solver_policy",
+    "load_air_transition_solver_policies",
     "revalidate_air_transition", "revalidate_gap_motion",
-    "solve_air_transition", "solve_one_cell_gap",
+    "solve_air_transition",
     "validate_gap_trajectory",
     "AdmittedMotionCandidate", "MotionCandidateAdmission",
     "MotionCandidateAdmitter", "MotionCandidateContext",
@@ -226,7 +203,6 @@ __all__ = (
     "VerifiedMotionExecutorState",
     "GapPreparationResult", "GapPreparationStatus",
     "MotionRouteCoordinator", "prepare_planned_air_transition",
-    "prepare_planned_gap_motion",
     "GapMotionSolveJob", "GapMotionSolveResult", "MotionSolverWorker",
     "ExternalMotionReentryDecision", "ExternalMotionReentryStatus",
     "NavigationSession", "NavigationSessionPort", "NavigationSessionProfiles",
@@ -246,16 +222,5 @@ __all__ = (
     "verify_ground_traversal",
     "ExternalMotionRecoveryConfig", "ExternalMotionRecoveryController",
     "ExternalMotionRecoveryDecision", "RecoveryDirective",
-    "ActivationRejectReason", "ActivationResult", "ActivationStatus", "FirstStreamApplication",
-    "InputStreamCommandFact", "PreparedActivationAcceptance", "PreparedActivationDelivery",
-    "PreparedActivationTransaction", "PreparedStreamActivationPort", "PreparedStreamDispatch",
-    "StreamActivationBinding", "StreamActivationProposal", "StreamApplicationReason",
-    "StreamApplicationResult", "StreamApplicationStatus", "StreamStartBranch",
-    "PreparedAdmissionResult", "PreparedAdmissionStatus", "PreparedBranchProof",
-    "PreparedComputeResult", "PreparedComputeStatus", "PreparedCurrentFacts",
-    "PreparedMotionBundle", "PreparedMotionHandle", "PreparedMotionHotView",
-    "PreparedMotionProof", "PreparedMotionRequest", "PreparedQueryResult", "PreparedQueryStatus",
-    "PreparedRejectReason", "PreparedSafetyTail", "PreparedScanBudget", "PreparedSubmitResult",
-    "PreparedSubmitStatus", "SnapshotIdentity", "SnapshotLease", "SnapshotLeaseResult",
-    "SnapshotLeaseStatus", "StreamGeneration", "WorldSnapshotVersion", "InputStreamTracker",
+    "WorldSnapshotVersion",
 )

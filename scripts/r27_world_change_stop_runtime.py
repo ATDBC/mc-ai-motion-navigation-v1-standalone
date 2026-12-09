@@ -10,6 +10,7 @@ from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.motion_nav.bridge_planner import BridgePlacementPolicy
 from mc2p.motion_nav.navigation_session import NavigationSession
 from mc2p.motion_nav.world_interaction import PlacementState
+from mc2p.skills.navigation_session_driver import remote_rejection_can_continue
 from mc2p.skills.world_change_navigation_driver import RuntimeWorldChangeNavigationDriver
 from scripts.control_probe_core import append_jsonl
 
@@ -42,10 +43,16 @@ def run_world_change_stop_cases(runtime, backend, directory, deadline_ns, profil
                 for tick in range(1, 161):
                     if driver.report.terminal:
                         break
+                    navigation_source = driver.navigation.source
                     result = driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 500_000_000))
                     if result is not None:
                         diagnostic()
-                        if result.report.failure is not None:
+                        navigation_rejection = (
+                            navigation_source is not None
+                            and driver.navigation.source is navigation_source
+                            and remote_rejection_can_continue(runtime, result)
+                        )
+                        if result.report.failure is not None and not navigation_rejection:
                             raise RuntimeError(f"full parent stop control failed: {result.report.failure}")
                         operations += int(result.decision is not None and result.decision.action.operation is not None)
                     active = driver.placement

@@ -65,7 +65,8 @@ class FollowRuntimeHost:
     def __init__(self, run_dir: Path, seed: int = 21001, server_port: int = 25597,
                  follower_port: int = 8141, leader_port: int = 8142, *, scenario: str = "static",
                  client_names: tuple[str, str] = PLAYERS, launch_path: Path | None = None,
-                 deadline_ns: int | None = None):
+                 deadline_ns: int | None = None,
+                 requested_action_schema: str = "mc2p.client_action.v1"):
         path = Path(run_dir)
         if ".." in path.parts:
             raise ValueError("follow run cannot escape through parent segments")
@@ -82,6 +83,7 @@ class FollowRuntimeHost:
         if any(not port_free(p) for p in ports):
             raise RuntimeError("follow port is occupied; existing owners are not modified")
         self.seed, self.scenario, self.ports = seed, scenario, ports
+        self.requested_action_schema = requested_action_schema
         self.launch_path = launch_path or ROOT/"deployment/fabric-observation-probe/build/launch/client-launch.json"
         self.deadline_ns = deadline_ns or time.perf_counter_ns()+240_000_000_000
         self.clients: list[OwnedClient] = []
@@ -170,7 +172,8 @@ class FollowRuntimeHost:
         owned.identity = ClientProcessIdentity(owned.process.pid, psutil.Process(owned.process.pid).create_time())
         write_json_atomic(directory/"identity.json", asdict(owned.identity))
         owned.backend = FabricBehaviorBackendV1(transport=owned.transport, client_identity=owned.identity, token=token,
-                                                server_port=self.ports[0],observation_schema_version='mc2p.client_observation.v3')
+                                                server_port=self.ports[0],observation_schema_version='mc2p.client_observation.v3',
+                                                requested_action_schema=self.requested_action_schema)
         owned.runtime = PlayerRuntimeV1(owned.backend, self._create_trace(directory, owned.backend))
 
     def _client_environment(self, token: str, port: int) -> dict:

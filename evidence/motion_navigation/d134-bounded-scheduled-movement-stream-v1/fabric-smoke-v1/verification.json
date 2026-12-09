@@ -1,0 +1,25 @@
+{
+  "classification": "VALID_PRODUCT_FAILURE/deployment_step_nesting",
+  "conclusion": "The formal v3 stream reached the production deployment decoder, which rejected its depth-6 command movement before returning any receipt.",
+  "evidence": {
+    "actual_depth": 6,
+    "decoder_limit": 5,
+    "default_activation_tick": 62,
+    "encoded_step_bytes": 4026,
+    "first_rejected_path": "$.action.scheduled_movement_stream.commands[0].movement.forward",
+    "last_observed_grounded": true,
+    "last_physics_tick": 32,
+    "post_disconnect_terminal_health": "UNKNOWN",
+    "receipt_returned": false,
+    "request_sequence_id": 12,
+    "stream_commands": 26,
+    "stream_ticks": [
+      36,
+      61
+    ]
+  },
+  "matrix_run": false,
+  "remaining_smoke_run": false,
+  "schema": "mc2p.d134-fabric-smoke-verification.v2",
+  "status": "PARTIAL_STOPPED"
+}

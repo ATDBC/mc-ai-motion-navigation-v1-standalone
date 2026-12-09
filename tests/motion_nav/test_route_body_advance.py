@@ -22,7 +22,7 @@ from mc2p.motion_nav.jump_up import JumpUpEdge
 from mc2p.motion_nav.landing_edge_probe import (
     LandingEdgeProbe, LandingEdgeProbeState,
 )
-from mc2p.motion_nav.ground_modes import observed_ground_mode
+from mc2p.motion_nav.ground_modes import NavigationUrgency, observed_ground_mode
 from mc2p.motion_nav.segment_entry import body_fits_segment_entry
 from mc2p.motion_nav.online_motion import InputApplicationLedger
 from mc2p.motion_nav.route_body_controller import RouteControl
@@ -56,7 +56,7 @@ class _FrameExecutor(_RepeatingRecoveryExecutor):
 
 
 class RouteBodyAdvanceTests(unittest.TestCase):
-    def _run_direct_drop_acquisition(self, scenario_name):
+    def _run_direct_drop_acquisition(self, scenario_name, *, landing_preview=True):
         strict_entries = []
         probe_frames = []
         context_now = None
@@ -128,7 +128,7 @@ class RouteBodyAdvanceTests(unittest.TestCase):
             "enter_upcoming_action_boundary",
             enter,
         ):
-            result = run(scenario, control_step=control)
+            result = run(replace(scenario, landing_preview=landing_preview, require_landing_sight=True), control_step=control)
 
         return result, strict_entries, probe_frames
 
@@ -151,9 +151,11 @@ class RouteBodyAdvanceTests(unittest.TestCase):
         self.assertTrue(all(item[3] and item[4] for item in probe_frames))
 
     def test_two_block_direct_drop_uses_the_same_typed_entry(self):
-        result, strict_entries, probe_frames = (
-            self._run_direct_drop_acquisition("direct_drop_2")
-        )
+        # Exercise the strict edge-probe fallback when ordinary proof is unavailable.
+        with patch("mc2p.motion_nav.actions.controlled_drop.prove_low_descent", return_value=None):
+            result, strict_entries, probe_frames = (
+                self._run_direct_drop_acquisition("direct_drop_2", landing_preview=False)
+            )
 
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertEqual(result.violations, [])
@@ -161,6 +163,21 @@ class RouteBodyAdvanceTests(unittest.TestCase):
         self.assertTrue(strict_entries[0][1], strict_entries[0])
         self.assertTrue(strict_entries[0][2], strict_entries[0])
         self.assertTrue(probe_frames)
+
+    def test_two_block_direct_drop_uses_verified_walk_when_proof_is_available(self):
+        result, strict_entries, _ = self._run_direct_drop_acquisition(
+            "direct_drop_2", landing_preview=False,
+        )
+
+        self.assertEqual(result.outcome, "success", result.reason)
+        self.assertEqual(result.violations, [])
+        self.assertEqual(strict_entries, [])
+        self.assertTrue(any(
+            row["action_kind"] == "WalkSegment"
+            and row["session_reason"] == "tracking_verified_ground_traversal"
+            and not row["on_ground"]
+            for row in result.trace
+        ))
 
     def test_far_landing_probe_enters_strict_on_its_ready_frame(self):
         result, strict_entries, _ = self._run_direct_drop_acquisition(
@@ -246,7 +263,8 @@ class RouteBodyAdvanceTests(unittest.TestCase):
         with patch.object(
             ActionRouteExecutor, "enter_upcoming_action_boundary", enter,
         ):
-            result = run(scenario, control_step=control_step)
+            result = run(replace(scenario, require_landing_sight=True), control_step=control_step,
+                         urgency=NavigationUrgency.UNHURRIED)
 
         self.assertTrue(deferred)
         self.assertTrue(retained)
@@ -284,7 +302,7 @@ class RouteBodyAdvanceTests(unittest.TestCase):
         with patch.object(
             ActionRouteExecutor, "enter_upcoming_action_boundary", enter,
         ):
-            result = run(scenario, control_step=control_step)
+            result = run(replace(scenario, require_landing_sight=True), control_step=control_step)
 
         self.assertGreater(ready_deferrals, 1)
         self.assertEqual(
@@ -363,10 +381,12 @@ class RouteBodyAdvanceTests(unittest.TestCase):
                     "risk rejection advanced the same body controller twice in one observation")
 
     def test_formal_risk_refusal_preserves_legacy_stop_timing_inputs_and_body(self):
-        def legacy(supervisor, advance, frame, ledger, anchor, *, current_scope):
+        def legacy(supervisor, advance, frame, ledger, anchor, *, current_scope,
+                   remaining_damage_points=None):
             raw = advance.route_advance
             decision = raw.control.executor.decide(frame,
-                state_anchor=anchor, input_ledger=ledger)
+                state_anchor=anchor, input_ledger=ledger,
+                remaining_damage_points=remaining_damage_points)
             return BodyFrameAdvance(replace(raw, decision=decision))
 
         fields = ("tick", "session_state", "session_reason", "source_bound", "position",
@@ -402,7 +422,7 @@ class RouteBodyAdvanceTests(unittest.TestCase):
         solved = test_b10_motion_candidate.solve_planned_gap(
             active, 0, anchor, world, 11,
         )
-        prepared = test_b10_motion_candidate.prepare_planned_gap_motion(
+        prepared = test_b10_motion_candidate.prepare_planned_air_transition(
             active, 0, anchor, world, candidate_revision=1,
             intended_start_tick=11, precomputed=solved)
         frame = fixture.frame(world._world, anchor.physics_state,

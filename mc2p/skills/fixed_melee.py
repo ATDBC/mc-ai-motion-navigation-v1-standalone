@@ -1,4 +1,4 @@
-"""Pure C1-A assessment, candidate enumeration and deterministic selection."""
+"""Pure melee assessment, candidate enumeration and deterministic selection."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -9,13 +9,9 @@ from mc2p.contracts.common import (
     ContractViolation, FieldStatusV0, require_finite, require_identifier,
     require_nonnegative_int,
 )
-from mc2p.contracts.observation import Vec3V0
 from mc2p.contracts.observation_v2 import VisibleEntityV2
 from mc2p.contracts.observation_v3 import ObservationSnapshotV3
-from mc2p.motion_nav.movement_transition import (
-    GoalState, GoalSupport, MovementMode,
-)
-from mc2p.motion_nav.world_model import Aabb
+from mc2p.skills.standoff import stable_attack_position
 from mc2p.skills.targeting import confirmed_entity_target
 
 
@@ -68,6 +64,43 @@ class CombatTargetV1:
 
 
 @dataclass(frozen=True, slots=True)
+class MeleeEncounterV1:
+    entity_types: frozenset[str]
+    center: tuple[float, float, float]
+    radius_blocks: float
+    # None includes all observed hostiles; the attack radius stays independent.
+    threat_entity_types: frozenset[str] | None = None
+    reserve_health: float = 6.0
+    schema_version: str = field(default="mc2p.melee-encounter.v1", init=False)
+
+    def __post_init__(self) -> None:
+        scopes = (self.entity_types,) if self.threat_entity_types is None else (
+            self.entity_types, self.threat_entity_types,
+        )
+        for species in scopes:
+            if type(species) is not frozenset:
+                raise ContractViolation("melee encounter species must be a frozenset")
+            for entity_type in species:
+                require_identifier(entity_type, "encounter entity type")
+                if len(entity_type) > 128:
+                    raise ContractViolation("encounter entity type exceeds 128 characters")
+        require_finite(self.reserve_health, "encounter reserve health")
+        if self.reserve_health < 0:
+            raise ContractViolation("encounter reserve health must be non-negative")
+
+        if type(self.center) is not tuple or len(self.center) != 3:
+            raise ContractViolation("melee encounter center must be a 3-tuple")
+        for coordinate in self.center:
+            require_finite(coordinate, "encounter center coordinate")
+        require_finite(self.radius_blocks, "encounter radius")
+        if self.radius_blocks <= 0.0:
+            raise ContractViolation("encounter radius must be positive")
+
+    def contains_position(self, position: tuple[float, float, float]) -> bool:
+        return math.dist(position, self.center) <= self.radius_blocks
+
+
+@dataclass(frozen=True, slots=True)
 class MeleeAssessmentV1:
     decision_generation: int
     observation_sequence_id: int
@@ -100,49 +133,6 @@ class FixedMeleeDecisionV1:
     candidates: tuple[MeleeCandidateV1, ...]
     selected_candidate_id: str
     schema_version: str = field(default="mc2p.fixed-melee-decision.v1", init=False)
-
-
-def stable_attack_position(
-    self_position: Vec3V0,
-    target_relative_position: Vec3V0,
-    stand_distance_blocks: float = 2.5,
-) -> Vec3V0:
-    if type(self_position) is not Vec3V0 or type(target_relative_position) is not Vec3V0:
-        raise ContractViolation("stable attack position requires typed vectors")
-    if (type(stand_distance_blocks) not in (int, float) or isinstance(stand_distance_blocks, bool)
-            or not math.isfinite(stand_distance_blocks) or stand_distance_blocks <= 0):
-        raise ContractViolation("stable attack distance must be positive and finite")
-    length = math.hypot(target_relative_position.x, target_relative_position.z)
-    if length == 0:
-        raise ContractViolation("stable attack direction has zero horizontal length")
-    target_x = self_position.x + target_relative_position.x
-    target_z = self_position.z + target_relative_position.z
-    return Vec3V0(
-        target_x - target_relative_position.x / length * stand_distance_blocks,
-        self_position.y,
-        target_z - target_relative_position.z / length * stand_distance_blocks,
-    )
-
-
-def combat_standoff_goal_state(
-    self_position: Vec3V0,
-    target_relative_position: Vec3V0,
-) -> tuple[Vec3V0, GoalState]:
-    """Return one stand point and a planner goal that stays inside melee reach."""
-    stand = stable_attack_position(
-        self_position, target_relative_position, COMBAT_STAND_DISTANCE_BLOCKS,
-    )
-    radius = COMBAT_GOAL_RADIUS_BLOCKS
-    return stand, GoalState(
-        Aabb(
-            stand.x - radius, stand.y - .1, stand.z - radius,
-            stand.x + radius, stand.y + .1, stand.z + radius,
-        ),
-        GoalSupport.SOLID,
-        frozenset({MovementMode.WALK}),
-        frozenset({"standing"}),
-        .6,
-    )
 
 
 def _candidate_set(selected: str, reason: str) -> tuple[MeleeCandidateV1, ...]:

@@ -15,6 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class PublicRepositoryCompletenessTests(unittest.TestCase):
+    def test_d140_test_tiers_config_is_required_and_selected(self):
+        relative = "config/motion-navigation/test-tiers-v1.json"
+        manifest = load_manifest()
+        self.assertIn(relative, {path.as_posix() for path in manifest.required_paths})
+        self.assertIn(relative, {path.as_posix() for path in collect_export_files(manifest)})
+        self.assertTrue((ROOT / relative).is_file())
+
     def test_d111_publication_inputs_and_published_attribution_are_complete(self):
         selected = {path.as_posix() for path in collect_export_files(load_manifest())}
         directory = "evidence/motion_navigation/d111-b10-gc-attribution-v1"
@@ -164,13 +171,13 @@ class PublicRepositoryCompletenessTests(unittest.TestCase):
     def test_standalone_manifest_selects_reviewed_runtime_dependencies(self):
         selected = collect_export_files(load_manifest())
         required = (
-            "tests/test_navigation_motion.py",
+            "tests/navigation_motion_fixture.py",
             "tests/test_visible_equipment_projection.py",
             "tests/test_action_arbiter_v1.py",
             "tests/test_player_runtime_v1.py",
             "tests/test_runtime_failure_disposition.py",
             "tests/test_engagement_memory.py",
-            "tests/test_fixed_melee_driver.py",
+            "tests/melee_backend_fixtures.py",
             "tests/test_moving_melee_driver.py",
             "tests/test_c1_navigation_session.py",
             "tests/test_b10_runtime_probe.py",

@@ -1,0 +1,14 @@
+{
+  "files": {
+    "mc2p/motion_nav/action_route_executor.py": "f08beb35ec257fcaacd52ae69dc8c8c509ee984c255ccd10f23bac694ab77bfc",
+    "mc2p/motion_nav/motion_candidate.py": "3e091e58fa7357650cc571af7133fc44a1ec09f0a045ed28b4d0601461d0cd41",
+    "mc2p/motion_nav/motion_coordination.py": "9083e3be5f4e739f582893f920317d526a40469c33f3718dfbad17cfac2341d5",
+    "mc2p/motion_nav/online_motion.py": "78568c7b5fc58860363277e9c4da5ffeab43b888dc12870629a044b116c9e32e",
+    "mc2p/motion_nav/route_admission.py": "50dc73e41e2df12fb8487751cda45192edfcce54c24967bd363deeaef8eead08"
+  },
+  "normalization": "CRLF_TO_LF",
+  "previous_d132_current_record_sha256": "96515947ec504ed32095ac77e9965d4322e644835a0b78d57960579018e628fa",
+  "schema": "mc2p.public-production-semantic-hashes.v1",
+  "scope": "D133 current production semantics after scheduled delivery lead",
+  "status": "current"
+}

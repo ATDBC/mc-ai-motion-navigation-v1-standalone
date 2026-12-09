@@ -1,7 +1,9 @@
 """One bounded background process for B04 global route search."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from queue import Empty, Full
 import math
@@ -11,52 +13,33 @@ from typing import Protocol, runtime_checkable
 
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapSnapshot, PlanningRequest, PlanningStatus, RouteCandidate, WalkGraph,
-    plan_known_snapshot,
-    SurfaceGraph, SurfacePlanningRequest, SurfacePlanningStatus,
-    SurfaceRouteCandidate,
+    KnownMapSnapshot, SurfacePlanningRequest, SurfacePlanningStatus,
+    SurfaceRouteCandidate, SurfaceWalkEdge, _surface_edge_cost_ticks,
     plan_known_surface_snapshot,
 )
-from mc2p.motion_nav.planning_reference import astar_plan, astar_surface_plan
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
 from mc2p.motion_nav.ground_modes import GroundModeProfile
-from mc2p.motion_nav.air_motion import AirMotionProfile
-from mc2p.motion_nav.jump_up import JumpUpProfile
-from mc2p.motion_nav.step_transition import StepProfile
+from mc2p.motion_nav.route_costs import RouteCostTimings, candidate_costs_match, recipe_costs_match
+from mc2p.motion_nav.standing_regions import StandingRegions
 
 
 @dataclass(frozen=True, slots=True)
 class _PlanningJob:
-    graph: WalkGraph | SurfaceGraph | None
     snapshot: KnownMapSnapshot | None
     profile: GroundMotionProfile | None
     ground_mode_profile: GroundModeProfile | None
-    step_profile: StepProfile | None
-    jump_profile: JumpUpProfile | None
-    air_profiles: tuple[AirMotionProfile, ...]
-    request: PlanningRequest | SurfacePlanningRequest
+    action_profiles: ActionProfiles
+    request: SurfacePlanningRequest
+    submitted_ns: int = 0
 
     def __post_init__(self) -> None:
-        if (self.graph is None) == (self.snapshot is None):
-            raise ContractViolation("planning job requires exactly one map source")
         if self.snapshot is not None and type(self.profile) is not GroundMotionProfile:
             raise ContractViolation("snapshot planning requires a motion profile")
-        if ((type(self.graph) is SurfaceGraph) !=
-                (type(self.request) is SurfacePlanningRequest)):
-            if self.graph is not None:
-                raise ContractViolation("surface graph requires a surface planning request")
-        if self.snapshot is not None:
-            surface = type(self.request) is SurfacePlanningRequest
-            if surface != (type(self.step_profile) is StepProfile):
-                raise ContractViolation(
-                    "surface snapshot requires a surface request and Step profile"
-                )
-        if (type(self.air_profiles) is not tuple
-                or any(type(profile) is not AirMotionProfile
-                       for profile in self.air_profiles)):
-            raise ContractViolation("planning job air profiles must be typed")
-        if type(self.request) is not SurfacePlanningRequest and self.air_profiles:
-            raise ContractViolation("air profiles require surface planning")
+        if type(self.action_profiles) is not ActionProfiles:
+            raise ContractViolation("planning job requires immutable capability profiles")
+        if self.snapshot is not None and type(self.request) is not SurfacePlanningRequest:
+            raise ContractViolation("surface snapshot requires a surface request")
+
 
 
 def _replace(queue, value) -> bool:
@@ -88,59 +71,130 @@ class PlanningSubmissionStatus(StrEnum):
         return self is PlanningSubmissionStatus.ACCEPTED
 
 
-def _failure_candidate(job: _PlanningJob, reason: str):
+def _failure_candidate(job: _PlanningJob, reason: str, *, costs=None,
+                       build_status=None, timings=None, status=SurfacePlanningStatus.INTERNAL_ERROR):
     request = job.request
-    source = job.graph if job.graph is not None else job.snapshot
-    geometry_revision = (
-        source.geometry_revision if job.graph is not None
-        else source.world.geometry_revision
-    )
-    if type(request) is SurfacePlanningRequest:
-        return SurfaceRouteCandidate(
-            request.sequence, request.request_id, request.goal_id,
-            request.goal_revision, request.world_session, geometry_revision,
-            request.start, request.goal, SurfacePlanningStatus.INTERNAL_ERROR,
-            (), (), None, (), 0, goal_state=request.goal_state,
-            initial_resources=request.initial_resources,
-            minimum_resources=request.minimum_resources,
-            reasons=(reason,),
-            work_identity=request.work_identity,
-        )
-    return RouteCandidate(
+    costs = request.route_costs if costs is None else costs
+    geometry_revision = job.snapshot.world.geometry_revision
+    return SurfaceRouteCandidate(
         request.sequence, request.request_id, request.goal_id,
         request.goal_revision, request.world_session, geometry_revision,
-        request.start, request.goal, PlanningStatus.INTERNAL_ERROR,
+        request.start, request.goal, status,
         (), (), None, (), 0, goal_state=request.goal_state,
+        initial_resources=request.initial_resources,
+        minimum_resources=request.minimum_resources,
         reasons=(reason,),
         work_identity=request.work_identity,
+        cost_snapshot_id=(None if costs is None else costs.snapshot_id),
+        cost_snapshot_version=(None if costs is None else costs.version),
+        route_costs=costs,
+        cost_recipe_identity=(None if request.cost_recipe is None else request.cost_recipe.identity),
+        cost_build_status=(build_status or ("worker_died" if reason == "planner_worker_died"
+            else "build_failed")) if request.cost_recipe is not None else "not_requested",
+        cost_timings=timings,
     )
 
 
-def _execute_job(job: _PlanningJob):
+def _estimate_approach(candidate, costs):
+    if not candidate.segments or not all(type(edge) is SurfaceWalkEdge for edge in candidate.segments):
+        return None
+    ticks = tuple(_surface_edge_cost_ticks(edge) for edge in candidate.segments)
+    loss = sum(costs.exposure_loss(a.position, b.position, duration)
+               for a, b, duration in zip(candidate.path, candidate.path[1:], ticks))
+    return sum(ticks), loss
+
+
+def _execute_job(job: _PlanningJob, geometry_cache=None):
+    request = job.request
+    if request.cost_recipe is not None:
+        started = time.monotonic_ns()
+        origin = request.preparation_started_ns or job.submitted_ns or started
+        deadline = origin + int(request.maximum_planning_seconds * 1e9)
+        costs = None
+        built = started
+        def timings():
+            return RouteCostTimings(origin, job.submitted_ns or started, started, built,
+                                    time.monotonic_ns())
+        try:
+            if started >= deadline:
+                return _failure_candidate(job, "planning_timeout", build_status="deadline_exceeded",
+                    timings=timings(), status=SurfacePlanningStatus.TIMEOUT)
+            recipe = request.cost_recipe
+            cached_build = getattr(recipe, "build_cached", None)
+            prepared = (recipe.build(job.snapshot.world) if cached_build is None else
+                     cached_build(job.snapshot.world, {} if geometry_cache is None else geometry_cache))
+            built = time.monotonic_ns()
+            if not recipe_costs_match(prepared, recipe, world_session=request.world_session,
+                                      geometry_version=job.snapshot.world.geometry_revision):
+                raise ContractViolation("recipe returned a different cost basis")
+            costs = prepared
+            if built >= deadline:
+                return _failure_candidate(job, "planning_timeout", costs=costs, build_status="complete",
+                    timings=timings(), status=SurfacePlanningStatus.TIMEOUT)
+            if request.build_costs_only:
+                return replace(_failure_candidate(job, "costs_built", costs=costs,
+                    build_status="complete", timings=timings(), status=SurfacePlanningStatus.COSTS_READY), reasons=())
+            search_request = replace(request, cost_recipe=None, build_costs_only=False,
+                route_costs=costs, maximum_planning_seconds=(deadline-built)/1e9)
+            options = {}
+            if costs.exposure_rate:
+                from mc2p.motion_nav.actions.walk import WALK_SPEC
+                options = {"enabled_action_specs": (WALK_SPEC,)}
+            candidate = plan_known_surface_snapshot(job.snapshot, job.profile, job.action_profiles,
+                search_request, ground_mode_profile=job.ground_mode_profile, **options)
+            if costs.exposure_rate and candidate.path:
+                from mc2p.motion_nav.route_straightening import straighten_candidate
+                direct_request = replace(search_request, costs_enabled=False, route_costs=None,
+                    maximum_planning_seconds=max(1e-6, (deadline-time.monotonic_ns())/1e9))
+                direct = plan_known_surface_snapshot(job.snapshot, job.profile, job.action_profiles,
+                    direct_request, ground_mode_profile=job.ground_mode_profile, **options)
+                direct = straighten_candidate(direct, direct_request, job.snapshot.world)
+                candidate = replace(candidate, exposed_approach=_estimate_approach(candidate, costs),
+                                    direct_approach=_estimate_approach(direct, costs))
+            completed = timings()
+            if completed.search_finished_ns >= deadline:
+                return _failure_candidate(job, "planning_timeout", costs=costs, build_status="complete",
+                    timings=completed, status=SurfacePlanningStatus.TIMEOUT)
+            return replace(candidate, route_costs=costs, cost_recipe_identity=recipe.identity,
+                           cost_build_status="complete", cost_timings=completed)
+        except Exception as error:
+            if costs is None:
+                built = time.monotonic_ns()
+            return _failure_candidate(job, type(error).__name__, costs=costs,
+                build_status="complete" if costs is not None else "build_failed", timings=timings())
+    if request.costs_enabled and request.route_costs is None:
+        return _failure_candidate(job, "route_costs_not_ready", status=SurfacePlanningStatus.UNSUPPORTED)
     try:
-        if type(job.graph) is SurfaceGraph:
-            return astar_surface_plan(job.graph, job.request)
-        if job.graph is not None:
-            return astar_plan(job.graph, job.request)
-        if type(job.request) is SurfacePlanningRequest:
-            return plan_known_surface_snapshot(
-                job.snapshot, job.profile, job.step_profile, job.request,
-                job.jump_profile, air_profiles=job.air_profiles,
-                ground_mode_profile=job.ground_mode_profile,
-            )
-        return plan_known_snapshot(
-            job.snapshot, job.profile, job.request, job.jump_profile,
-        )
+        from mc2p.motion_nav.route_straightening import straighten_candidate
+        deadline = None
+        search_request = request
+        if job.submitted_ns > 0:
+            deadline = job.submitted_ns + int(request.maximum_planning_seconds * 1e9)
+            remaining = deadline - time.monotonic_ns()
+            if remaining <= 0:
+                return _failure_candidate(job, "planning_timeout", status=SurfacePlanningStatus.TIMEOUT)
+            search_request = replace(request, maximum_planning_seconds=remaining / 1e9)
+        world = job.snapshot.world
+        standing_query = StandingRegions().bind_real(world, job.snapshot.bounds)
+        candidate = plan_known_surface_snapshot(job.snapshot, job.profile, job.action_profiles,
+            search_request, ground_mode_profile=job.ground_mode_profile,
+            standing_query=standing_query,
+            shape_candidate=lambda candidate: straighten_candidate(
+                candidate, search_request, world, standing_query=standing_query))
+        if deadline is not None and time.monotonic_ns() >= deadline:
+            return _failure_candidate(job, "planning_timeout", status=SurfacePlanningStatus.TIMEOUT)
+        return candidate
     except Exception as error:
         return _failure_candidate(job, type(error).__name__)
 
 
 def _worker(requests, results, delay_seconds: float) -> None:
+    geometry_cache = {}
     while True:
         job=requests.get()
         if job is None:return
         if delay_seconds:time.sleep(delay_seconds)
-        candidate = _execute_job(job)
+        candidate = _execute_job(job, geometry_cache)
         _publish(results,candidate)
 
 
@@ -150,13 +204,11 @@ class PlannerWorkerPort(Protocol):
 
     def submit_surface_snapshot(
         self, snapshot: KnownMapSnapshot, ground_profile: GroundMotionProfile,
-        step_profile: StepProfile, request: SurfacePlanningRequest,
-        jump_profile: JumpUpProfile | None = None, *,
-        air_profiles: tuple[AirMotionProfile, ...] = (),
+        action_profiles: ActionProfiles, request: SurfacePlanningRequest, *,
         ground_mode_profile: GroundModeProfile | None = None,
     ) -> PlanningSubmissionStatus: ...
-    def poll_available(self) -> tuple[RouteCandidate | SurfaceRouteCandidate, ...]: ...
-    def poll_latest(self) -> RouteCandidate | SurfaceRouteCandidate | None: ...
+    def poll_available(self) -> tuple[SurfaceRouteCandidate, ...]: ...
+    def poll_latest(self) -> SurfaceRouteCandidate | None: ...
     def close(self) -> None: ...
     def is_alive(self) -> bool: ...
 
@@ -187,63 +239,24 @@ class PlannerWorker:
     def is_alive(self) -> bool:
         return self._process.is_alive()
 
-    def submit(self, graph: WalkGraph, request: PlanningRequest) -> PlanningSubmissionStatus:
-        """Submit a frozen materialized graph for compatibility tests only."""
-        if self._closed:raise ContractViolation("planner worker is closed")
-        if type(graph) is not WalkGraph or type(request) is not PlanningRequest:
-            raise ContractViolation("planner submission requires graph and request")
-        return self._enqueue(_PlanningJob(graph,None,None,None,None,None,(),request))
-
-    def submit_surface(self, graph: SurfaceGraph,
-                       request: SurfacePlanningRequest) -> PlanningSubmissionStatus:
-        """Submit a materialized surface graph for diagnostics only."""
-        if self._closed:
-            raise ContractViolation("planner worker is closed")
-        if type(graph) is not SurfaceGraph or type(request) is not SurfacePlanningRequest:
-            raise ContractViolation("surface planner submission requires graph and request")
-        return self._enqueue(_PlanningJob(graph, None, None, None, None, None, (), request))
-
-    def submit_snapshot(self, snapshot: KnownMapSnapshot,
-                        profile: GroundMotionProfile,
-                        request: PlanningRequest,
-                        jump_profile: JumpUpProfile | None = None) -> PlanningSubmissionStatus:
-        if self._closed:raise ContractViolation("planner worker is closed")
-        if (type(snapshot) is not KnownMapSnapshot
-                or type(profile) is not GroundMotionProfile
-                or type(request) is not PlanningRequest):
-            raise ContractViolation("snapshot submission requires snapshot, profile and request")
-        if jump_profile is not None and type(jump_profile) is not JumpUpProfile:
-            raise ContractViolation("snapshot submission requires a JumpUp profile or None")
-        return self._enqueue(_PlanningJob(None,snapshot,profile,None,None,jump_profile,(),request))
 
     def submit_surface_snapshot(
         self,
         snapshot: KnownMapSnapshot,
         ground_profile: GroundMotionProfile,
-        step_profile: StepProfile,
+        action_profiles: ActionProfiles,
         request: SurfacePlanningRequest,
-        jump_profile: JumpUpProfile | None = None,
         *,
-        air_profiles: tuple[AirMotionProfile, ...] = (),
         ground_mode_profile: GroundModeProfile | None = None,
     ) -> PlanningSubmissionStatus:
         if self._closed:
             raise ContractViolation("planner worker is closed")
         if (type(snapshot) is not KnownMapSnapshot
                 or type(ground_profile) is not GroundMotionProfile
-                or type(step_profile) is not StepProfile
+                or type(action_profiles) is not ActionProfiles
                 or type(request) is not SurfacePlanningRequest):
             raise ContractViolation(
                 "surface snapshot submission requires snapshot, profiles and request"
-            )
-        if jump_profile is not None and type(jump_profile) is not JumpUpProfile:
-            raise ContractViolation(
-                "surface snapshot submission requires a JumpUp profile or None"
-            )
-        if (type(air_profiles) is not tuple
-                or any(type(profile) is not AirMotionProfile for profile in air_profiles)):
-            raise ContractViolation(
-                "surface snapshot submission requires typed air profiles"
             )
         if (ground_mode_profile is not None
                 and type(ground_mode_profile) is not GroundModeProfile):
@@ -251,14 +264,14 @@ class PlannerWorker:
                 "surface snapshot submission requires a typed ground mode profile"
             )
         return self._enqueue(_PlanningJob(
-            None, snapshot, ground_profile, ground_mode_profile,
-            step_profile, jump_profile,
-            air_profiles, request,
+            snapshot, ground_profile, ground_mode_profile,
+            action_profiles, request,
         ))
 
     def _enqueue(self, job: _PlanningJob) -> PlanningSubmissionStatus:
         if len(self._submitted) >= 2:
             return PlanningSubmissionStatus.BUSY
+        job = replace(job, submitted_ns=time.monotonic_ns())
         try:
             self._requests.put_nowait(job)
         except Full:
@@ -270,7 +283,7 @@ class PlannerWorker:
     def outstanding_identities(self):
         return tuple(job.request.work_identity for job in self._submitted)
 
-    def poll_latest(self) -> RouteCandidate | SurfaceRouteCandidate | None:
+    def poll_latest(self) -> SurfaceRouteCandidate | None:
         """Compatibility read for diagnostics; formal owners use poll_available."""
         if not self._diagnostic_deliveries:
             self._diagnostic_deliveries.extend(self.poll_available())
@@ -278,7 +291,7 @@ class PlannerWorker:
             return None
         return self._diagnostic_deliveries.pop(0)
 
-    def poll_available(self) -> tuple[RouteCandidate | SurfaceRouteCandidate, ...]:
+    def poll_available(self) -> tuple[SurfaceRouteCandidate, ...]:
         delivered = []
         for _ in range(2):
             try:candidate=self._results.get_nowait()
@@ -298,6 +311,8 @@ class PlannerWorker:
     @staticmethod
     def _matches_submission(candidate, job: _PlanningJob) -> bool:
         request = job.request
+        if not candidate_costs_match(candidate, request):
+            return False
         if request.work_identity is not None:
             return candidate.work_identity == request.work_identity
         # Diagnostic jobs have no computation scope. Match their explicit

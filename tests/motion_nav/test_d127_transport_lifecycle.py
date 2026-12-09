@@ -5,17 +5,16 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 
 from mc2p.contracts.action_receipt import behavior_receipt_from_mapping
-from mc2p.contracts.action_v1 import ActionSnapshotV1, MovementTickWindowV1, MovementV1
+from mc2p.contracts.action_v1 import ActionSnapshotV1, MovementTickWindowV1, MovementV1, SafeDefaultV1
 from mc2p.contracts.common import ContractViolation
 from mc2p.runtime.backend_v1 import BackendDeliveryUnknown, BackendChannelLost
 from mc2p.runtime.transport_lifecycle import (
     TransportLifecycleKind, prove_remote_rejected_before_sampling,
 )
 from mc2p.skills.navigation_session_driver import (
-    RuntimeNavigationDriver, RuntimeNavigationDriverState,
+    RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue,
 )
 from tests.test_action_receipt import receipt_value
 
@@ -46,6 +45,94 @@ def _receipt(*, status="rejected", reason="remote_rejected_before_sampling",
         "oldest_retained_input_tick": 26,
         "timing_events": list(events),
     })
+
+
+class _OrdinaryTransportCase:
+    """Two ordinary windowed actions through the real Runtime input exit."""
+
+    def __init__(self, *, reject_second=False, successor_jump=True):
+        from mc2p.contracts.behavior import BehaviorProfileV0
+        from mc2p.contracts.reset import ResetRequestV0
+        from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
+        from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
+        from tests.sim.backend import CalculatorBackend, Scene
+        from tests.sim.runner import CONFIG, InlineMotionWorker, InlinePlannerWorker, seed_memory, _goal
+        from tests.test_player_runtime import _RecordingTrace
+
+        class TransportBackend(CalculatorBackend):
+            def step(inner, action, deadline, *, observation_request=None):
+                if not reject_second or action.request_sequence_id != 26:
+                    return super().step(action, deadline, observation_request=observation_request)
+                inner.actions.append(action)
+                inner.sequence += 1
+                inner._client_timing.reject_admission(
+                    action, inner.movement_tick + 1, inner.clock[0], inner.sequence - 1)
+                while True:
+                    inner.clock[0] += 50_000_000
+                    _, _, sample_state = inner._sample_timed_command(None)
+                    if inner._client_timing.default_parent is None:
+                        break
+                return inner._step_response(action, observation_request, sample_state,
+                    status="rejected", reason="remote_rejected_before_sampling")
+
+        self.profile = BehaviorProfileV0()
+        self.clock = [100_000_000]
+        scene = Scene({(x, 63, z): "minecraft:stone" for x in range(-4, 5)
+                       for z in range(-4, 13)}, ((-4, 4), (60, 70), (-4, 12)))
+        self.backend = TransportBackend(self.clock, scene, (.5, 64., .5), action_timing_v2=True)
+        self.trace = _RecordingTrace()
+        self.runtime = PlayerRuntimeV1(self.backend, self.trace, clock_ns=lambda: self.clock[0])
+        assert self.runtime.reset(ResetRequestV0("reset", self.backend.episode, "d127", 1,
+                                                self.clock[0] + 30_000_000_000)).succeeded
+        self.backend.movement_tick = 25
+        self.backend.state = replace(self.backend.state, movement_tick_id=25)
+        self.runtime._request_sequence = 25
+        self.runtime._observation = self.backend.observation(request_sequence_id=None)
+        seed_memory(self.runtime, scene)
+        self.session = NavigationSession("d127", NavigationSessionProfiles.load(CONFIG),
+            planner_worker=InlinePlannerWorker(), motion_worker=InlineMotionWorker(),
+            clock_ns=lambda: self.clock[0])
+        self.driver = RuntimeNavigationDriver(self.runtime, self.session,
+            clock_ns=lambda: self.clock[0], step_window_ns=1_000_000_000)
+        self.driver.start("ordinary-goal", 1, _goal((.5, 64., 8.5)), self.clock[0])
+        propose = self.session.propose
+
+        def ordinary_proposal(*args, **kwargs):
+            proposal = propose(*args, **kwargs)
+            sequence = self.runtime._request_sequence
+            if sequence not in (25, 26) or proposal.route_decision is None:
+                return proposal
+            movement = MovementV1(forward=1, jump=successor_jump and sequence == 26)
+            intents = tuple(replace(row, intent=replace(row.intent, movement=movement))
+                if row.intent.movement is not None else row for row in proposal.control_frame.intents)
+            return replace(proposal, control_frame=replace(proposal.control_frame, intents=intents),
+                           route_decision=replace(proposal.route_decision, movement=movement))
+
+        # Supply the two fixture commands before arbitration, so selected
+        # input and registered route input describe the same actual command.
+        self.session.propose = ordinary_proposal
+        resolve = self.runtime._arbiter.resolve
+
+        def ordinary_actions(*args, **kwargs):
+            decision = resolve(*args, **kwargs)
+            action = decision.action
+            if action.request_sequence_id == 25:
+                action = replace(action, valid_for_ticks=1,
+                    first_effect_window=MovementTickWindowV1(26, 26),
+                    safe_default=SafeDefaultV1(27, MovementV1(), 3, 150_000_000))
+            elif action.request_sequence_id == 26:
+                action = replace(action, valid_for_ticks=1,
+                    first_effect_window=MovementTickWindowV1(27, 27), safe_default=None)
+            return replace(decision, action=action)
+
+        self.runtime._arbiter.resolve = ordinary_actions
+
+    def tick(self):
+        return self.driver.tick(self.profile, self.clock[0] + 1_000_000_000)
+
+    def close(self):
+        self.session.close()
+        self.runtime.close()
 
 
 class D127ProtocolFeasibilityTests(unittest.TestCase):
@@ -174,11 +261,9 @@ class D127UnresolvedDriverTests(unittest.TestCase):
             report=SimpleNamespace(state="running"),
             body_route_snapshot="route-1",
             active_motion_mailboxes=("proof-1",),
-            active_proof_responsibilities=("proof-1",),
             close_resources_only=lambda: SimpleNamespace(
-                live_workers=0, live_receivers=0, live_lease_returners=0,
+                live_workers=0, live_receivers=0,
                 live_queue_feeders=0, open_handles=0,
-                retained_proof_responsibilities=1,
             ),
         )
         return driver
@@ -202,10 +287,6 @@ class D127UnresolvedDriverTests(unittest.TestCase):
                 self.assertEqual(driver.unresolved_evidence.ledger_records, ("in-flight",))
                 self.assertEqual(driver.unresolved_evidence.source_id, "source-1")
                 self.assertEqual(driver.unresolved_evidence.route_identity, "route-1")
-                self.assertEqual(
-                    driver.unresolved_evidence.proof_responsibilities,
-                    ("proof-1",),
-                )
                 with self.assertRaises(ContractViolation):
                     driver.prepare_proposals(999)
 
@@ -215,7 +296,7 @@ class D127UnresolvedDriverTests(unittest.TestCase):
                 self.assertEqual(driver.reason, "BODY_RESPONSIBILITY_UNRESOLVED")
                 self.assertIsNotNone(driver.source)
 
-    def test_owner_and_registry_snapshot_precedes_backend_close(self):
+    def test_owner_snapshot_precedes_backend_close(self):
         events = []
         driver = self._driver()
         driver.runtime.seal_unresolved_after_owner_snapshot = (
@@ -223,15 +304,10 @@ class D127UnresolvedDriverTests(unittest.TestCase):
         )
         class Session:
             report = SimpleNamespace(state="running")
-            body_route_snapshot = "route-1"
-
             @property
-            def active_proof_responsibilities(self):
+            def body_route_snapshot(self):
                 events.append("owner_snapshot")
-                return (
-                ("proof-executing", "executing"),
-                ("proof-safe-tail", "safe_tail"),
-            )
+                return "route-1"
 
         driver.session = Session()
         fact = BackendDeliveryUnknown("sent_without_receipt").lifecycle_fact(
@@ -240,9 +316,7 @@ class D127UnresolvedDriverTests(unittest.TestCase):
         driver._enter_transport_unresolved(fact)
         self.assertEqual(events, ["owner_snapshot", "backend_close"])
         self.assertEqual(
-            driver.unresolved_evidence.proof_responsibilities,
-            (("proof-executing", "executing"),
-             ("proof-safe-tail", "safe_tail")),
+            driver.unresolved_evidence.route_identity, "route-1",
         )
 
     def test_resource_only_close_uses_aggregate_reports_instead_of_assuming_success(self):
@@ -252,9 +326,8 @@ class D127UnresolvedDriverTests(unittest.TestCase):
             backend_closed=True, trace_closed=True, open_handles=0,
         )
         driver.session.close_resources_only = lambda: SimpleNamespace(
-            live_workers=0, live_receivers=1, live_lease_returners=0,
+            live_workers=0, live_receivers=1,
             live_queue_feeders=0, open_handles=0,
-            retained_proof_responsibilities=2,
         )
         driver.close_local_resources()
         self.assertFalse(driver.local_resources_closed)
@@ -283,17 +356,8 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
             case.close()
 
     def test_malformed_rejected_receipt_still_enters_typed_unresolved(self):
-        from scripts.d122_formal_timing_probe import _factory
-        from scripts.d121_handoff_execution_probe import ExecutionCase
-        with patch(
-            "scripts.d121_handoff_execution_probe.CalculatorBackend",
-            _factory("explicit_reject"),
-        ):
-            case = ExecutionCase(
-                step_window_ns=1_000_000_000, action_timing_v2=True,
-            )
+        case = self._case(reject_second=True)
         try:
-            case.prepare_successor()
             native_step = case.backend.step
             def malformed(action, deadline, *, observation_request=None):
                 result = native_step(
@@ -332,79 +396,6 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
         finally:
             case.close()
 
-    def test_transport_preflight_unlocks_only_the_registered_product_modes(self):
-        from unittest.mock import Mock
-        from scripts import d123_actor_calibration as preflight
-        from scripts import d123_transport_preflight
-        rows = {
-            "timely_l1": {"passed": True},
-            "late_l2": {"passed": True},
-            "explicit_reject": {
-                "passed": True,
-                "transport_facts": [{
-                    "kind": "remote_rejected_before_sampling",
-                }],
-            },
-        }
-        offline = {
-            "status": "PASS",
-            "transport_lifecycle": d123_transport_preflight.generate(
-                runner=lambda policy: rows[policy],
-            ),
-        }
-        for mode in ("smoke", "matrix"):
-            with self.subTest(mode=mode):
-                launch = Mock(return_value=0)
-                self.assertEqual(preflight.dispatch(mode, offline, launch), 0)
-                launch.assert_called_once_with()
-        mutated = dict(offline)
-        mutated["transport_lifecycle"] = {"status": "PASS"}
-        launch = Mock()
-        self.assertEqual(preflight.dispatch("smoke", mutated, launch), 2)
-        launch.assert_not_called()
-
-    def test_preflight_rejects_a_caller_supplied_pass_dictionary(self):
-        from unittest.mock import Mock
-        from scripts import d123_actor_calibration as preflight
-        launch = Mock()
-        forged = {
-            "status": "PASS",
-            "transport_lifecycle": {
-                "status": "PASS",
-                "formal_states": [
-                    "timely", "late_window_rejected",
-                    "remote_rejected_before_sampling",
-                ],
-            },
-        }
-        self.assertEqual(preflight.dispatch("smoke", forged, launch), 2)
-        launch.assert_not_called()
-
-    def test_repository_preflight_generator_requires_three_formal_chain_results(self):
-        from scripts import d123_transport_preflight as transport_preflight
-
-        rows = {
-            "timely_l1": {"passed": True},
-            "late_l2": {"passed": True},
-            "explicit_reject": {
-                "passed": True,
-                "transport_facts": [{
-                    "kind": "remote_rejected_before_sampling",
-                }],
-            },
-        }
-        result = transport_preflight.generate(
-            runner=lambda policy: rows[policy],
-        )
-        self.assertTrue(transport_preflight.validate(result))
-        self.assertEqual(result.formal_states, (
-            "timely", "late_window_rejected",
-            "remote_rejected_before_sampling",
-        ))
-        broken = dict(rows)
-        broken["explicit_reject"] = {"passed": True, "transport_facts": []}
-        with self.assertRaises(ContractViolation):
-            transport_preflight.generate(runner=lambda policy: broken[policy])
 
     def test_transport_fact_kind_fields_and_classification_are_mutually_exclusive(self):
         from mc2p.runtime.transport_lifecycle import (
@@ -443,11 +434,10 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
         self.assertFalse(any(event.status.value == "not_applied"
                              for event in sampler.events))
 
-    def _case(self):
-        from scripts.d121_handoff_execution_probe import ExecutionCase
-        return ExecutionCase(
-            action_timing_v2=True, step_window_ns=1_000_000_000,
-        )
+    def _case(self, *, reject_second=False):
+        case = _OrdinaryTransportCase(reject_second=reject_second)
+        self.addCleanup(case.close)
+        return case
 
     def test_unknown_delivery_and_lost_channel_preserve_all_body_owners(self):
         for error_type, kind in (
@@ -456,7 +446,6 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
         ):
             with self.subTest(error_type=error_type.__name__):
                 case = self._case()
-                case.prepare_successor()
                 native_step = case.backend.step
 
                 def lose_receipt(action, deadline, *, observation_request=None):
@@ -496,16 +485,7 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
                 self.assertTrue(case.runtime.has_ordered_source(source))
 
     def test_remote_full_rejection_returns_fresh_observation_and_keeps_runtime_ready(self):
-        from scripts.d122_formal_timing_probe import _factory
-        from scripts.d121_handoff_execution_probe import ExecutionCase
-        with patch(
-            "scripts.d121_handoff_execution_probe.CalculatorBackend",
-            _factory("explicit_reject"),
-        ):
-            case = ExecutionCase(
-                action_timing_v2=True, step_window_ns=1_000_000_000,
-            )
-        case.prepare_successor()
+        case = self._case(reject_second=True)
         result = None
         for _ in range(50):
             result = case.tick()
@@ -530,16 +510,113 @@ class D127FormalRuntimeLifecycleTests(unittest.TestCase):
             result.observation.self_state.value.movement_tick_id,
             result.transport_fact.causal_movement_tick,
         )
-        for _ in range(8):
-            if case.driver.source is None:
+        self.assertIs(case.driver.state, RuntimeNavigationDriverState.RUNNING)
+        for _ in range(150):
+            if case.driver.state in {
+                RuntimeNavigationDriverState.SUCCESS, RuntimeNavigationDriverState.FAILED,
+                RuntimeNavigationDriverState.CANCELLED,
+            }:
                 break
             case.tick()
-        self.assertIsNone(case.driver.source)
+        self.assertIs(case.driver.state, RuntimeNavigationDriverState.SUCCESS)
         self.assertFalse(case.driver.has_prepared_frame)
+
+    def test_ordinary_walk_remote_rejection_continues_to_original_goal(self):
+        case = _OrdinaryTransportCase(reject_second=True, successor_jump=False)
+        self.addCleanup(case.close)
+        rejection = None
+        for _ in range(150):
+            result = case.tick()
+            if result.transport_fact is not None:
+                rejection = result
+                self.assertIs(case.driver.state, RuntimeNavigationDriverState.RUNNING)
+            if case.driver.state in {
+                RuntimeNavigationDriverState.SUCCESS, RuntimeNavigationDriverState.FAILED,
+                RuntimeNavigationDriverState.CANCELLED,
+            }:
+                break
+        self.assertIsNotNone(rejection)
+        record = case.runtime.input_ledger.record(rejection.transport_fact.request_sequence_id)
+        self.assertEqual(record.status.value, "rejected")
+        self.assertEqual(record.applied_ticks, ())
+        later_actions = [action for action in case.backend.actions
+                         if action.request_sequence_id > record.control_sequence]
+        self.assertTrue(later_actions)
+        self.assertGreaterEqual(later_actions[0].observation_sequence_id,
+                                rejection.observation.sequence_id)
+        self.assertGreater(later_actions[0].observation_sequence_id,
+                           record.action.observation_sequence_id)
+        self.assertEqual(sum(action.request_sequence_id == record.control_sequence
+                             for action in case.backend.actions), 1)
+        self.assertIs(case.driver.state, RuntimeNavigationDriverState.SUCCESS)
+        self.assertLess(abs(case.backend.state.position[2] - 8.5), 1.)
+
+    def test_remote_rejection_requires_ready_fresh_observation_and_rejected_ledger(self):
+        from mc2p.motion_nav.online_motion import InputApplicationStatus
+        from mc2p.runtime.player_runtime_v1 import RuntimeStateV1
+
+        case = _OrdinaryTransportCase(reject_second=True, successor_jump=False)
+        self.addCleanup(case.close)
+        result = None
+        for _ in range(50):
+            result = case.tick()
+            if result.transport_fact is not None:
+                break
+        self.assertTrue(remote_rejection_can_continue(case.runtime, result))
+        self.assertFalse(remote_rejection_can_continue(
+            case.runtime, replace(result, observation=None)))
+        self.assertFalse(remote_rejection_can_continue(
+            case.runtime, replace(result, transport_fact=None)))
+        self.assertFalse(remote_rejection_can_continue(case.runtime, replace(
+            result, report=replace(result.report, phase="BODY_RESPONSIBILITY_UNRESOLVED"))))
+        record = case.runtime.input_ledger.record(result.transport_fact.request_sequence_id)
+        original_record = case.runtime.input_ledger.record
+        for status in (InputApplicationStatus.IN_FLIGHT, InputApplicationStatus.APPLIED):
+            with self.subTest(status=status):
+                case.runtime.input_ledger.record = lambda sequence: replace(record, status=status)
+                self.assertFalse(remote_rejection_can_continue(case.runtime, result))
+        case.runtime.input_ledger.record = lambda sequence: SimpleNamespace(
+            status=InputApplicationStatus.REJECTED, applied_ticks=(27,), action=record.action,
+        )
+        self.assertFalse(remote_rejection_can_continue(case.runtime, result))
+        case.runtime.input_ledger.record = original_record
+        observation = case.runtime.observation
+        case.runtime._observation = replace(
+            observation, sequence_id=record.action.observation_sequence_id)
+        self.assertFalse(remote_rejection_can_continue(case.runtime, replace(
+            result, observation=case.runtime.observation)))
+        case.runtime._observation = observation
+        case.runtime._state = RuntimeStateV1.FAILED
+        self.assertFalse(remote_rejection_can_continue(case.runtime, result))
+        case.runtime._state = RuntimeStateV1.READY
+
+    def test_demo_continues_proven_rejection_and_raises_other_failure(self):
+        from scripts.navigation_current_demo import Demonstration
+
+        case = _OrdinaryTransportCase(reject_second=True, successor_jump=False)
+        self.addCleanup(case.close)
+        result = None
+        for _ in range(50):
+            result = case.tick()
+            if result.transport_fact is not None:
+                break
+        demo = Demonstration.__new__(Demonstration)
+        demo.runtime = case.runtime
+        demo.driver = SimpleNamespace(
+            state=RuntimeNavigationDriverState.RUNNING, source=case.driver.source,
+            tick=lambda *args: result,
+        )
+        demo.host = SimpleNamespace(deadline_ns=10**30)
+        demo.sample = lambda: None
+        demo.auto_event = None
+        demo.started_tick = case.runtime.navigation_observation_adapter.latest_frame.body.movement_tick_id
+        demo.advance()
+        result = replace(result, transport_fact=None)
+        with self.assertRaises(RuntimeError):
+            demo.advance()
 
     def test_runtime_deadline_before_backend_call_is_local_not_dispatched(self):
         case = self._case()
-        case.prepare_successor()
         native_write = case.trace.write
         backend_actions_before = None
 

@@ -18,15 +18,6 @@ class MotionBenchmarkTests(unittest.TestCase):
             [(1, 1), (6, 1), (20, 1), (60, 1), (20, 32), (20, 128)],
         )
 
-    def test_legacy_known_map_benchmark_builds_a_complete_snapshot(self):
-        from scripts.benchmark_known_map_planner import run_benchmark
-
-        result = run_benchmark(size=4, runs=1, snapshot_batch_cells=16)
-
-        self.assertEqual(result["node_count"], 16)
-        self.assertTrue(result["passed"])
-        self.assertGreater(result["path_nodes"], 0)
-
     def test_surface_planner_benchmark_uses_the_formal_snapshot_entry(self):
         from scripts.benchmark_surface_planner import run_benchmark
 

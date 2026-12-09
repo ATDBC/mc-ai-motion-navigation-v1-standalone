@@ -14,11 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class DeploymentLaunchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from scripts.build_fabric_deployment_probe import validate_probe_gradle_home
+        from scripts.build_fabric_deployment_probe import select_probe_gradle_home
         cls.script = ROOT / "scripts/fabric_deployment_launch.py"
-        cls.gradle_home = validate_probe_gradle_home(
-            (ROOT / ".tmp/d122-gradle-home").absolute(),
-        )
+        cls.gradle_home = select_probe_gradle_home()
 
     def test_real_loom_export_is_independent_and_all_runtime_inputs_are_verified(self):
         self.assertTrue(self.script.is_file(), "independent launch provenance driver is missing")

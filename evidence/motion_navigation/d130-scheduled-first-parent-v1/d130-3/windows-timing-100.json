@@ -1,0 +1,30 @@
+{
+  "calibration": {
+    "absolute_drift_ratio": 0.2814976721910048,
+    "after_median_ms": 499.2911,
+    "before_median_ms": 389.6153,
+    "comparable": false,
+    "samples_each": 5
+  },
+  "candidate_k": 13,
+  "candidate_wait_ms": 650,
+  "hot_path": {
+    "max_ms": 501.6823,
+    "median_ms": 388.9588,
+    "p95_ms": 498.9431,
+    "p99_ms": 501.3549,
+    "samples": 100
+  },
+  "measurement_k": 20,
+  "platform": "Windows-10-10.0.26200-SP0",
+  "preanchor_prepare": {
+    "max_ms": 1929.0157,
+    "median_ms": 1422.1535,
+    "p95_ms": 1923.4516,
+    "p99_ms": 1928.9728,
+    "samples": 100
+  },
+  "python": "3.11.16",
+  "schema": "mc2p.d130-windows-timing.v1",
+  "within_stage_limit": true
+}

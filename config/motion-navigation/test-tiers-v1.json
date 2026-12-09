@@ -1,0 +1,19 @@
+{
+  "schema": "mc2p.motion-nav-test-tiers.v1",
+  "decision": "docs/motion_navigation/decisions/0140-verification-tiers.md",
+  "external_environment": {
+    "tests.test_client_scheduling": "Requires the offline Kotlin 2.0.0 compiler-embeddable, stdlib, script-runtime and daemon-embeddable artifacts; this machine's Gradle cache lacks org.jetbrains.kotlin.",
+    "tests.test_lockstep_scheduling": "Requires the offline Kotlin 2.0.0 compiler-embeddable, stdlib, script-runtime and daemon-embeddable artifacts; this machine's Gradle cache lacks org.jetbrains.kotlin.",
+    "tests.test_visual_client_launch": "Requires the locked Minecraft 1.21 vanilla metadata with SHA1 f4a5d9917728e89bcdeb63cba3094d4536a82214 and its verified client/library cache; the available metadata has a different hash."
+  },
+  "frozen": [],
+  "exclusive": [
+    "tests.motion_nav.test_d102_registry_lifecycle",
+    "tests.motion_nav.test_d107_shard_runner",
+    "tests.motion_nav.test_planner_worker"
+  ],
+  "publish": [
+    "tests.motion_nav.test_public_repository_completeness",
+    "tests.motion_nav.test_standalone_export"
+  ]
+}

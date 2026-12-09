@@ -1,0 +1,17 @@
+{
+  "AGENTS.md": "32246a716b96672ff3b0e9a7a7737a78ddc42fd1af6ae30ff440fb222ff33e59",
+  "config/motion-navigation/standalone-export-v1.json": "080203462f306252bb437d8cad4f5048ad638ea2ad919da2d90bb76948d71606",
+  "docs/motion_navigation/acceptance/d131-scheduled-fixed-proof-revalidation.md": "5680f3bca9220b1387a6e82f7e956204c876d6571500561e4fb4713ec67542e7",
+  "docs/motion_navigation/acceptance/defect-ledger.md": "cddffd087b46ef7286ebdba108d13fdd076e0e1270f48342c0185ad40fed5836",
+  "docs/motion_navigation/architecture/scheduled-fixed-proof-revalidation-v1.md": "9b50a396728059b00f0a46c3a5a41329be15cf4d729bc67c2a6280009a8e1508",
+  "docs/motion_navigation/decisions/0131-revalidate-scheduled-fixed-proof.md": "8b89237a0fa6d1ad48813b07f915b1c04d5662f5006beb844f5af511d1d9b65d",
+  "docs/motion_navigation/stages/d131-scheduled-fixed-proof-revalidation-plan.md": "37d49caeabba422c9daad620ace115b61e2063baa486fcf22d9bd5a8f5d008f6",
+  "packaging/motion-navigation-standalone/README.md": "81e56ed6923c4bb2cda3edf4f7fc646a550ca2b350890de4976bcfbd53256cb3",
+  "scripts/d122_fabric_timing.py": "655197bef83e6facc3000f44c42a5b5e248dd014c2ca7c3837bafe8a9c5cbc78",
+  "scripts/d130_scheduled_trial.py": "e11ffb0a2bd31b4aba38cc95242d5486ab0c99ecf49463fe4c70d648f55a1ae3",
+  "scripts/probe_fabric_deployment_observation.py": "2bc94e76bd7fb7d1f41b004d54c38434b149ce4b42a931cfef452ed2c1de84aa",
+  "tests/motion_nav/test_d122_fabric_timing.py": "d5c40483dcc660988581e571e863764e3c560aa10ff1d7e97c96299104af252a",
+  "tests/motion_nav/test_d123_fabric_transport.py": "4067e18d7df6c0ce35cb3b3b906303bc89361c0bfa8f099278a0c0e33fc8b87f",
+  "tests/motion_nav/test_d131_scheduled_revalidation.py": "896dedc16482984b033286a8fd048b21367f689b19568d55bc19f38c44bb9e5d",
+  "tests/motion_nav/test_standalone_export.py": "fa933b496b560eb52d82ed64830a14a5bfed3e2e953ba5fda9e3ff45b3c9259e"
+}

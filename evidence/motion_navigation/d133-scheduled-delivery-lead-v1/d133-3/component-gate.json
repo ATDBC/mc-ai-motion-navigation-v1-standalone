@@ -1,0 +1,112 @@
+{
+  "schema": "mc2p.d133-component-gate.v1",
+  "delivery_lead_ticks": 4,
+  "rows": [
+    {
+      "direction_index": 0,
+      "status": "completed",
+      "detail": "completed",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "request_receipt_continuous": true,
+      "owner_continuous": true,
+      "successor_identity": {
+        "generation_id": "stream-5c655bee4c0b427e94a19b97ed0fb515",
+        "owner_id": "route/d130-scheduled-route",
+        "request_id": "motion-cf4e84f280144009839115a19fead07b",
+        "candidate_revision": 2,
+        "work_subject_id": "motion-cf4e84f280144009839115a19fead07b",
+        "first_request_sequence_id": 25,
+        "first_application_tick": 29
+      },
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 1,
+      "status": "completed",
+      "detail": "completed",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "request_receipt_continuous": true,
+      "owner_continuous": true,
+      "successor_identity": {
+        "generation_id": "stream-80f1e21291e3421c87d01e54629b1520",
+        "owner_id": "route/d130-scheduled-route",
+        "request_id": "motion-763d195f841f436faa560398d2ac9cfb",
+        "candidate_revision": 2,
+        "work_subject_id": "motion-763d195f841f436faa560398d2ac9cfb",
+        "first_request_sequence_id": 25,
+        "first_application_tick": 29
+      },
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 2,
+      "status": "completed",
+      "detail": "completed",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "request_receipt_continuous": true,
+      "owner_continuous": true,
+      "successor_identity": {
+        "generation_id": "stream-0d0c24121be541018ce24cb9ff541b69",
+        "owner_id": "route/d130-scheduled-route",
+        "request_id": "motion-ab98ef714b84459eb66fa4a8834c495f",
+        "candidate_revision": 2,
+        "work_subject_id": "motion-ab98ef714b84459eb66fa4a8834c495f",
+        "first_request_sequence_id": 25,
+        "first_application_tick": 29
+      },
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 3,
+      "status": "completed",
+      "detail": "completed",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "request_receipt_continuous": true,
+      "owner_continuous": true,
+      "successor_identity": {
+        "generation_id": "stream-7448d33431404957a16e3e2af9f5e6e4",
+        "owner_id": "route/d130-scheduled-route",
+        "request_id": "motion-a7331aa2d3cb42d58f7fe1a0c5972883",
+        "candidate_revision": 2,
+        "work_subject_id": "motion-a7331aa2d3cb42d58f7fe1a0c5972883",
+        "first_request_sequence_id": 25,
+        "first_application_tick": 29
+      },
+      "closed": true,
+      "passed": true
+    }
+  ],
+  "passed": 4,
+  "total": 4,
+  "all_passed": true,
+  "fallback_row": {
+    "name": "successor_never_delivered",
+    "status": "bounded_failure",
+    "detail": "motion_unsolvable:motion_solver_request_expired",
+    "safe": true,
+    "closed": true,
+    "passed": true
+  },
+  "successor_preparation_moved": true,
+  "successor_boundary": "submitted after the real first parent application and before the next parent input; no S-1 anchor was fabricated",
+  "fabric_ran": false
+}

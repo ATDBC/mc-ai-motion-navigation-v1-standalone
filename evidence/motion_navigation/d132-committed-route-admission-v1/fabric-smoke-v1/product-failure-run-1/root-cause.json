@@ -1,0 +1,35 @@
+{
+  "schema": "mc2p.d132-smoke-root-cause.v1",
+  "status": "CONFIRMED",
+  "observed": {
+    "anchor_tick": 25,
+    "scheduled_tick": 37,
+    "scheduled_fixed_proof_solved": true,
+    "committed_route_admission_succeeded": true,
+    "parent_dispatched": true,
+    "request_sequence_id": 16,
+    "first_effect_window": [
+      37,
+      37
+    ],
+    "client_frame_received_before_observation_tick": 38,
+    "application_count": 0,
+    "terminal_reason": "remote_window_missed"
+  },
+  "cause": "the formally admitted parent request reached the client after movement tick 37 had already sampled the previous neutral request",
+  "excluded_explanations": [
+    "scheduled fixed-proof replay failure",
+    "template search budget exhaustion",
+    "committed route admission rejection",
+    "executor ownership rejection",
+    "health or damage failure"
+  ],
+  "open_cleanup_defect": "driver source was not released although the source, Session, worker, prewarm and Runtime were closed",
+  "forbidden_shortcuts": [
+    "widen the exact first-effect window",
+    "change K only for a retry",
+    "clear allow_committed_main_suffix",
+    "retry remaining smoke runs to overwrite this product result"
+  ],
+  "next_decision": "define sufficient admission-to-client scheduling slack and close the driver-source release tail before another smoke"
+}

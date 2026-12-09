@@ -47,7 +47,7 @@ def main():
         "production_files_sha256": {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
                                     for name in ("mc2p/motion_nav/fixed_route.py",
                                                  "mc2p/motion_nav/ground_route_execution.py",
-                                                 "mc2p/motion_nav/safe_ground_control.py")},
+                                                 "mc2p/motion_nav/safety.py")},
         "active_index": active, "retired_component_cases": retired,
         "retired_reason": "component-only declared-edge experiment; no production producer",
     })
@@ -55,9 +55,9 @@ def main():
 
     # A missing safety check must actually be detected, not merely named.
     from tests.motion_nav.test_f2rec_r3_cleanup import R3CleanupTests
-    from mc2p.motion_nav import safe_ground_control
-    namespace = dict(vars(safe_ground_control))
-    source = (ROOT / "mc2p/motion_nav/safe_ground_control.py").read_text("utf-8")
+    from mc2p.motion_nav import safety
+    namespace = dict(vars(safety))
+    source = (ROOT / "mc2p/motion_nav/safety.py").read_text("utf-8")
     original = "support.support_fraction < minimum_support"
     assert source.count(original) == 2  # ordinary replay and shared recovery replay
     mutated = source.replace(original, "False", 1)

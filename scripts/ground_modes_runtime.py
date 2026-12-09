@@ -12,7 +12,7 @@ from mc2p.contracts.action_v1 import ActionIntentV1, LookV1, MovementV1
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.contracts.task import ComparisonOperatorV0, SuccessCriterionV0, TaskIntentV0
-from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
+from mc2p.motion_nav.block_motion_traits import default_block_motion_catalog
 from mc2p.motion_nav.environment_identity import load_frozen_environment
 from mc2p.motion_nav.fixed_route import FixedRoute, FixedRouteController, FixedRouteState, RoutePoint
 from mc2p.motion_nav.evidence.ground_calibration import (
@@ -68,10 +68,7 @@ def run_ground_modes_runtime(
     player_teleporter: Callable[[float, float, float, float, float], None],
 ) -> tuple[dict, list[dict], list[dict]]:
     environment = load_frozen_environment(CONFIG / "environment-v1.json")
-    catalog = BlockMotionCatalog.load(
-        CONFIG / "block-motion-traits-v1.json",
-        CONFIG / "vanilla-block-registry-1_21.json",
-    )
+    catalog = default_block_motion_catalog()
     profiles = load_ground_mode_profiles(
         CONFIG / "ground-modes-b08-v1.json", environment=environment, catalog=catalog,
     )

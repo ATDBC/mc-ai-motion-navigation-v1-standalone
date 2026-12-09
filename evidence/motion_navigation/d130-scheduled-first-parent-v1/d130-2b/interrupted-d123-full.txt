@@ -1,0 +1,4 @@
+classification=TOOL_RUN_INTERRUPTED
+command=python -m unittest tests.motion_nav.test_d123_fabric_transport tests.motion_nav.test_d130_scheduled_trial tests.motion_nav.test_d130_shared_trial_runner tests.motion_nav.test_d130_scheduled_start
+reason=D123 setUpClass reruns the complete 36-trial component matrix even when selecting one test; stopped after about four minutes with no bounded result
+product_conclusion=none

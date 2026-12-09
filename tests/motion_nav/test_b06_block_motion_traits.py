@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import pickle
+import tempfile
 import unittest
 
+from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.block_motion_traits import (
-    BlockMotionCatalog,
+    BlockMotionCatalog, default_block_motion_catalog,
     MotionEffect,
     TraitStatus,
 )
@@ -13,12 +17,13 @@ from mc2p.motion_nav.world_model import Aabb, BlockGeometry
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "config/motion-navigation/vanilla-block-registry-1_21.json"
-TRAITS = ROOT / "config/motion-navigation/block-motion-traits-v1.json"
+FACTS = ROOT / "config/motion-navigation/block-motion-facts-1_21.json"
 
 
 class B06BlockMotionTraitsTests(unittest.TestCase):
-    def setUp(self):
-        self.catalog = BlockMotionCatalog.load(TRAITS, REGISTRY)
+    @classmethod
+    def setUpClass(cls):
+        cls.catalog = BlockMotionCatalog.load(FACTS, REGISTRY)
 
     def test_registry_snapshot_covers_the_frozen_vanilla_blockstate_set(self):
         self.assertEqual(self.catalog.minecraft_version, "1.21")
@@ -26,6 +31,54 @@ class B06BlockMotionTraitsTests(unittest.TestCase):
         self.assertIn("minecraft:air", self.catalog.registered_materials)
         self.assertIn("minecraft:stone", self.catalog.registered_materials)
         self.assertIn("minecraft:powder_snow", self.catalog.registered_materials)
+
+    def test_dry_empty_states_allow_occupancy_without_support(self):
+        for material in ("air", "cave_air", "void_air", "short_grass", "dandelion",
+                         "torch", "rail", "redstone_wire", "sugar_cane", "light", "snow"):
+            with self.subTest(material=material):
+                geometry = BlockGeometry.empty(f"minecraft:{material}")
+                self.assertEqual(self.catalog.classify(geometry).status.value, "passable")
+                self.assertTrue(self.catalog.allows_occupancy(geometry, "ordinary-ground-v1"))
+                self.assertFalse(self.catalog.allows_support(geometry, "ordinary-ground-v1"))
+
+        for material in ("detector_rail", "stone_button", "wither_rose", "tripwire_hook"):
+            with self.subTest(material=material):
+                self.assertFalse(self.catalog.allows_occupancy(
+                    BlockGeometry.empty(f"minecraft:{material}"), "ordinary-ground-v1"))
+        self.assertFalse(self.catalog.allows_occupancy(
+            BlockGeometry.empty("minecraft:light", fluid=True), "ordinary-ground-v1"))
+
+    def test_stage_one_support_expands_only_the_validated_families(self):
+        ground = self.catalog.materials_for_ground_model("ordinary-ground-v1")
+        with_shapes = self.catalog.materials_for_ground_model(
+            "ordinary-ground-v1", include_shape_materials=True)
+        self.assertEqual(len(ground), 391)
+        self.assertEqual(len(with_shapes), 526)
+        self.assertTrue({"minecraft:bedrock", "minecraft:sand", "minecraft:gravel",
+                         "minecraft:cobblestone", "minecraft:diamond_block"} <= ground)
+        self.assertTrue({"minecraft:dirt_path", "minecraft:oak_slab", "minecraft:snow"} <= with_shapes)
+        self.assertFalse({"minecraft:ice", "minecraft:piston", "minecraft:mud",
+                          "minecraft:magma_block", "minecraft:farmland"} & with_shapes)
+        self.assertNotIn("minecraft:cut_copper_slab", ground)
+        self.assertTrue(self.catalog.allows_support(
+            BlockGeometry.full_cube("minecraft:cut_copper_slab"), "ordinary-ground-v1"))
+
+    def test_installed_catalog_is_reused_across_worker_payloads(self):
+        installed = default_block_motion_catalog()
+        self.assertIs(pickle.loads(pickle.dumps(installed)), installed)
+
+    def test_loader_refuses_to_open_hazard_states(self):
+        facts = json.loads(FACTS.read_text("utf-8"))
+        magma = facts["blocks"]["minecraft:magma_block"]
+        magma["motion_effects"] = []
+        magma["contact_callbacks"] = {}
+        for group in magma["collision"]["shapes"][0]["recommendations"]:
+            group["use"] = "ordinary"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / FACTS.name
+            path.write_text(json.dumps(facts), encoding="utf-8", newline="\n")
+            with self.assertRaisesRegex(ContractViolation, "hazard or trigger.*minecraft:magma_block"):
+                BlockMotionCatalog.load(path, REGISTRY)
 
     def test_confirmed_ordinary_full_cubes_share_one_motion_model(self):
         results = tuple(self.catalog.classify(BlockGeometry.full_cube(material)) for material in (
@@ -61,7 +114,7 @@ class B06BlockMotionTraitsTests(unittest.TestCase):
 
     def test_unregistered_behavior_and_unknown_id_are_not_treated_as_ordinary(self):
         known_but_unclassified = self.catalog.classify(
-            BlockGeometry.full_cube("minecraft:diamond_block")
+            BlockGeometry.full_cube("minecraft:item_frame")
         )
         self.assertIs(known_but_unclassified.status, TraitStatus.UNSUPPORTED)
         self.assertEqual(known_but_unclassified.reason_code, "motion_behavior_unclassified")

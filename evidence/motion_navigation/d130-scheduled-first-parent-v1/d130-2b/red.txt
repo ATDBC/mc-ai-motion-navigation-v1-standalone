@@ -1,0 +1,54 @@
+EEEEE
+======================================================================
+ERROR: test_local_boundary_at_or_after_start_is_typed_miss (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_local_boundary_at_or_after_start_is_typed_miss)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 63, in test_local_boundary_at_or_after_start_is_typed_miss
+    result = d130.run_scheduled_trial(phases, prelude_ticks=8)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'scripts.d130_scheduled_trial' has no attribute 'run_scheduled_trial'
+
+======================================================================
+ERROR: test_remote_window_miss_and_protocol_rejection_stay_distinct (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_remote_window_miss_and_protocol_rejection_stay_distinct)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 72, in test_remote_window_miss_and_protocol_rejection_stay_distinct
+    missed = d130.run_scheduled_trial(
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'scripts.d130_scheduled_trial' has no attribute 'run_scheduled_trial'
+
+======================================================================
+ERROR: test_runner_does_not_accept_a_changed_or_widened_schedule (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_runner_does_not_accept_a_changed_or_widened_schedule)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 89, in test_runner_does_not_accept_a_changed_or_widened_schedule
+    result = d130.run_scheduled_trial(Changed(), prelude_ticks=2)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'scripts.d130_scheduled_trial' has no attribute 'run_scheduled_trial'
+
+======================================================================
+ERROR: test_timely_trial_uses_one_exact_reserved_tick (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_timely_trial_uses_one_exact_reserved_tick)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 49, in test_timely_trial_uses_one_exact_reserved_tick
+    result = d130.run_scheduled_trial(phases, prelude_ticks=8)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'scripts.d130_scheduled_trial' has no attribute 'run_scheduled_trial'
+
+======================================================================
+ERROR: test_component_and_fabric_wrappers_call_the_same_runner (tests.motion_nav.test_d130_shared_trial_runner.SharedWrapperTests.test_component_and_fabric_wrappers_call_the_same_runner)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 98, in test_component_and_fabric_wrappers_call_the_same_runner
+    with patch.object(d123, "run_scheduled_trial", return_value=marker) as shared:
+  File "D:\My_project\mc_ai\.venv\Lib\unittest\mock.py", line 1446, in __enter__
+    original, local = self.get_original()
+                      ^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\.venv\Lib\unittest\mock.py", line 1419, in get_original
+    raise AttributeError(
+AttributeError: <module 'scripts.d123_fabric_transport' from 'D:\\My_project\\mc_ai\\scripts\\d123_fabric_transport.py'> does not have the attribute 'run_scheduled_trial'
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.002s
+
+FAILED (errors=5)

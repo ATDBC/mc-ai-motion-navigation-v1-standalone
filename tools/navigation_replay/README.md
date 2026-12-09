@@ -22,7 +22,7 @@ B03 运动形状记录也会自动出现。此类记录用橙色虚线显示评�
 
 ## 启动
 
-也可以直接双击仓库根目录的 `Start-navigation-replay.cmd`。脚本会启动或重启本项目的回放服务，再打开本机网页；后台服务不会随启动窗口关闭而退出。保留已有 Tailscale Serve 配置，启动时自动读取本机域名。若端口被其他程序占用，脚本会报错，不会结束那个程序。启动日志保存在 `artifacts/navigation-replay-cache/launcher`。
+也可以直接双击仓库根目录的 `Start-navigation-replay.cmd`。脚本会启动或重启本项目的回放服务，再打开本机网页；后台服务不会随启动窗口关闭而退出。Tailscale 不是必需的：已登录时保留已有 Serve 配置，并自动读取本机域名；没装、没运行或未登录时照常启动，只能在本机访问。若端口被其他程序占用，脚本会报错，不会结束那个程序。启动日志保存在 `artifacts/navigation-replay-cache/launcher`。
 
 在仓库根目录运行：
 
@@ -89,5 +89,40 @@ node tools/navigation_replay/browser_physics_check.cjs
 ```
 
 浏览器检查使用当前机器已有的 Playwright 和无头 Edge，不安装依赖。浏览器命令要求本地服务已启动，地址可作为参数传入。常规截图位于 `output/playwright/navigation-replay`，迷宫截图与核验结果位于 `output/navigation-mazes-v1/browser`。
+
+## 探索回放
+
+启动同一个本机服务，从首页进入「探索回放」，或打开 `http://127.0.0.1:8766/exploration.html`。选择场景和来源可单独回放，或用「并排对照」在同一条 tick 时间轴上查看多份记录。模拟来源的「比主线」以 `route-reset` 为基准。
+
+包含空间记录的 Fabric 场景默认使用三维地图。拖动画布可环绕并切到透视，滚轮缩放，也可以选择俯视或跟随。脚高曲线与播放共用时间轴。深灰斜纹表示评测地形中尚未观察的部分，已知地图保留材质，本帧观察用青蓝标出。视锥表示录制的观察范围。
+
+旧模拟来源有同一版场景夹具时，也能在 3D 中查看夹具地形。逐帧只有 X/Z 的来源会标为「3D 地形 · 平面轨迹」。这个视图保留已有轨迹、路线和事件，逐帧脚高和视锥仅在记录带有这些数据时显示。缺少配套夹具的历史记录仍显示原平面地图。
+
+在地图视图选择「2D」可回到平面回放，页面地址会保留 `map=2d`。并排对照可以同时查看不同类型的记录。
+
+模拟来源放在 `artifacts/exploration-replay/sources/`，每份 JSON 包含来源 ID、标签、采集条件和逐场景记录。恢复的五份旧来源合在 `legacy-v8.json`。页面先取场景目录和总览指标，选中后才请求逐帧数据。
+
+在仓库根目录用项目环境导出量尺夹具，再采集一份默认配置的确定性来源。版本对照时只导出一次夹具，两边都指向同一个文件。下面两个命令使用维护的 Windows 项目环境。
+
+```powershell
+& 'D:/Miniforge3/Scripts/conda.exe' run --prefix 'D:/My_project/mc_ai/.venv' --no-capture-output python -B tools/navigation_replay/exploration_capture.py --export-fixtures artifacts/exploration-replay/fixtures/group1.json
+& 'D:/Miniforge3/Scripts/conda.exe' run --prefix 'D:/My_project/mc_ai/.venv' --no-capture-output python -B tools/navigation_replay/exploration_capture.py artifacts/exploration-replay/sources/local.json --id local --label '本机模拟' --fixtures artifacts/exploration-replay/fixtures/group1.json --workers 6
+```
+
+采集器使用调用时所在的代码工作树。采集另一个工作树时，从该工作树调用本脚本的绝对路径，并为夹具和输出指定绝对路径。只读工作树用 `PYTHONDONTWRITEBYTECODE=1`，把输出留在回放工作区。全部场景是 T279 第 1 组的 33 场，也可用 `--scenes` 选择其中几场。
+
+实机来源从 `artifacts/fabric-deployment/<运行>/client-*/` 自动发现。该目录需要有 `exploration-summary.json`、各场的逐帧文件和正式观察 `trace.jsonl`。新运行记录写好后，点「刷新来源」即可显示。服务首次打开该场时用生产观察适配器重放已知地图，把解析结果缓存到 `artifacts/navigation-replay-cache/`。若 Fabric 记录在另一个工作树，可给现有 `server.py` 启动命令加上 `--fabric-root D:/My_project/mc_ai/artifacts/fabric-deployment`，原目录可供只读访问。
+
+浏览器检查需要两份 T280 模拟来源及至少一份自动发现的 Fabric 实机来源。服务启动后运行以下命令，截图保存到 `artifacts/exploration-replay/shots/d162/`。
+
+```powershell
+node tools/navigation_replay/browser_exploration_check.cjs http://127.0.0.1:8766
+```
+
+三维浏览器检查读取封存的薄雪和矮墙 Fabric 场次、D164 T288 模拟及其配套夹具，还有一份原平面档案。
+
+```powershell
+node tools/navigation_replay/browser_exploration_3d_check.cjs http://127.0.0.1:8766
+```
 
 [设计](../../docs/superpowers/specs/2026-09-12-navigation-replay-web-design.md) · [实施计划](../../docs/superpowers/plans/2026-09-12-navigation-replay-web.md) · [验证记录](../../docs/worklogs/2026-09-12-navigation-replay-web.md)

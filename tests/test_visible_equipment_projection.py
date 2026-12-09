@@ -12,6 +12,19 @@ class VisibleEquipmentProjectionTests(unittest.TestCase):
     def test_real_collector_does_not_serialize_other_equipment_private_components(self):
         self._run_java_harness("VisibleEquipmentProjectionTest", "VISIBLE_EQUIPMENT_PROJECTION_OK")
 
+    def test_executor_instant_crossbow_receipt_does_not_install_a_use_lease(self):
+        overlays = ROOT / "mc2p/backends/runtime_overlays"
+        self._run_java_harness(
+            "InstantCrossbowUseTest", "INSTANT_CROSSBOW_USE_OK",
+            extra_sources=tuple(
+                source for directory in ("mc121_actions", "mc121_diagnostics")
+                for source in sorted((overlays / directory).glob("*.java"))
+            ),
+        )
+
+    def test_own_inventory_only_exports_charged_crossbow_projectile_counts(self):
+        self._run_java_harness("ChargedCrossbowObservationTest", "CHARGED_CROSSBOW_OBSERVATION_OK")
+
     def test_native_entity_name_visibility_conditions_without_rendering(self):
         self._run_java_harness("VisibleEntityNameTest", "VISIBLE_ENTITY_NAME_OK")
 
@@ -42,9 +55,11 @@ class VisibleEquipmentProjectionTests(unittest.TestCase):
         classpath = ";".join(map(str, jars))
         java = ROOT / ".venv/Library/bin"
         sources = list((ROOT / "mc2p/backends/runtime_overlays/mc121_observation").glob("*.java"))
+        sources.append(ROOT / "deployment/fabric-aggro-protocol/src/main/java/com/mc2p/aggro/AggroProtocol.java")
         sources.extend((
             ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientRequestGate.java",
             ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorInput.java",
+            ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientTimingSchedule.java",
             ROOT / "mc2p/backends/runtime_overlays/mc121_surface/com/mc2p/surface/SurfaceVisibilityRules.java",
         ))
         harness_path = Path(harness)
@@ -54,7 +69,7 @@ class VisibleEquipmentProjectionTests(unittest.TestCase):
                 "-cp", classpath, "-d", directory, *map(str, sources),
                 str(ROOT / "tests/java" / harness_path.with_suffix(".java")),
                 str(ROOT / "tests/java/DetachedTestWorld.java"),
-                str(ROOT / "tests/java/VanillaObjectTestHost.java"), *map(str, extra_sources)],
+                str(ROOT / "tests/java/VanillaObjectTestHost.java"), *map(str, set(extra_sources) - set(sources))],
                 cwd=directory, capture_output=True, text=True, timeout=45)
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
             result = subprocess.run([str(java / "java.exe"), "-cp", directory + ";" + classpath,

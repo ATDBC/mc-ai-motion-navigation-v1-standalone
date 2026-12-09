@@ -52,11 +52,30 @@ public final class ClientEntityIndex {
     }
 
     public void offer(Entity entity, Vec3d relative, String type) {
+        Track track = register(entity);
+        if (track.offered) throw new IllegalStateException("duplicate entity candidate");
+        track.offered = true;
+        track.visuallyObserved = true;
+        visibleCount = Math.incrementExact(visibleCount);
+        Candidate candidate = new Candidate(entity, relative, relative.lengthSquared(), type, track.id);
+        if (selected.size() < MAX_VISIBLE_ENTITIES) selected.add(candidate);
+        else if (ORDER.compare(candidate, selected.peek()) < 0) {
+            selected.remove();
+            selected.add(candidate);
+        }
+    }
+
+    /** Retain a local identity without entering this frame's direct-vision selection. */
+    public String trackOrRegister(Entity entity) {
+        return register(entity).id;
+    }
+
+    private Track register(Entity entity) {
         requireFrame();
-        if (entity.isRemoved()) throw new IllegalArgumentException("removed entity candidate");
+        if (entity == null || entity.isRemoved()) throw new IllegalArgumentException("invalid entity candidate");
         Track track = tracks.get(entity);
         if (track == null) {
-            if (tracks.size() == MAX_RETAINED_REFERENCES) {
+            if (tracks.size() >= MAX_RETAINED_REFERENCES) {
                 failed = true;
                 throw new IllegalStateException("entity_track_capacity_exceeded");
             }
@@ -65,18 +84,8 @@ public final class ClientEntityIndex {
             tracks.put(entity, track);
             entitiesByTrackId.put(track.id, entity);
         }
-        // New tracks are created after beginFrame's loaded scan. Offering the
-        // entity is the current-frame proof that the retained reference is loaded.
         track.loaded = true;
-        if (track.offered) throw new IllegalStateException("duplicate entity candidate");
-        track.offered = true;
-        visibleCount = Math.incrementExact(visibleCount);
-        Candidate candidate = new Candidate(entity, relative, relative.lengthSquared(), type, track.id);
-        if (selected.size() < MAX_VISIBLE_ENTITIES) selected.add(candidate);
-        else if (ORDER.compare(candidate, selected.peek()) < 0) {
-            selected.remove();
-            selected.add(candidate);
-        }
+        return track;
     }
 
     public List<Candidate> selected() {
@@ -104,6 +113,17 @@ public final class ClientEntityIndex {
         return track == null || !track.loaded || entity.isRemoved() ? null : entity;
     }
 
+    /** Existing entity fact channels require a track previously offered by direct vision. */
+    public String visuallyObservedTrackId(Entity entity) {
+        Track track = tracks.get(entity);
+        return track == null || !track.visuallyObserved ? null : trackId(entity);
+    }
+
+    public Entity resolveVisuallyObserved(String trackId) {
+        Entity entity = resolveLoaded(trackId);
+        return entity != null && tracks.get(entity).visuallyObserved ? entity : null;
+    }
+
     public void clear() {
         tracks.clear();
         entitiesByTrackId.clear();
@@ -124,6 +144,7 @@ public final class ClientEntityIndex {
         final String id;
         boolean loaded;
         boolean offered;
+        boolean visuallyObserved;
         Track(String id) { this.id = id; }
     }
 

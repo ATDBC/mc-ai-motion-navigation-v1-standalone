@@ -1,0 +1,11 @@
+{
+  "files": {
+    "mc2p/motion_nav/__init__.py": "7340a43d6e71613d4f0d8e65a66e75b5ef68bc19dd9048a4a291aefe694dbaeb",
+    "mc2p/motion_nav/motion_solver.py": "57f4b0461ee19711c68b0509ed28d088d40e55ff02e81a71ce4e3b9caf7b2fb4"
+  },
+  "normalization": "CRLF_TO_LF",
+  "previous_d130_current_record_sha256": "2a04c58ba2953e3a4e4fb2213c2af02c3b44dd72f923e594b8a631bb9e8c931e",
+  "schema": "mc2p.public-production-semantic-hashes.v1",
+  "scope": "D131 current production semantics after scheduled fixed-proof revalidation",
+  "status": "current"
+}

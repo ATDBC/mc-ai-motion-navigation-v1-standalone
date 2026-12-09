@@ -6,6 +6,7 @@ import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityType;
 import net.minecraft.entity.mob.ZombieEntity;
@@ -32,9 +33,14 @@ public final class C1FixtureServer implements ModInitializer {
     private static final Map<String, Long> CANCELLED_DAMAGE = new HashMap<>();
     private static final Map<String, Long> REAL_DAMAGE = new HashMap<>();
     private static final Map<String, String> DAMAGE_MODES = new HashMap<>();
+    private static final Map<String, PendingVanish> PENDING_VANISH = new HashMap<>();
+
+    private record PendingVanish(ZombieEntity zombie, long hitTick) {}
 
     @Override
     public void onInitialize() {
+        ServerAggroFixture.initialize();
+        EntityTruthFixture.initialize();
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             dispatcher.register(CommandManager.literal("mc2p_c1_spawn")
                 .requires(source -> source.hasPermissionLevel(4))
@@ -85,18 +91,37 @@ public final class C1FixtureServer implements ModInitializer {
                 return true;
             }
             String damageMode = DAMAGE_MODES.get(scenario);
-            if ("real".equals(damageMode)) {
+            if ("real".equals(damageMode) || "real_vanish".equals(damageMode)) {
                 long count = REAL_DAMAGE.merge(scenario, 1L, Long::sum);
                 ServerWorld world = (ServerWorld) zombie.getWorld();
                 append(zombie.getServer(), "{\"event\":\"damage_allowed\",\"scenario_id\":\""
                     + scenario + "\",\"server_tick\":" + world.getTime()
+                    + ",\"hit_tick\":" + world.getTime() + ",\"damage_mode\":\"" + damageMode + "\""
                     + ",\"amount\":" + amount + ",\"damage_event_count\":" + count + "}");
+                if ("real_vanish".equals(damageMode)) {
+                    PENDING_VANISH.putIfAbsent(scenario, new PendingVanish(zombie, world.getTime()));
+                }
                 return true;
             }
             long count = CANCELLED_DAMAGE.merge(scenario, 1L, Long::sum);
             append(zombie.getServer(), "{\"event\":\"damage_isolated\",\"scenario_id\":\""
                 + scenario + "\",\"damage_isolation_count\":" + count + "}");
             return false;
+        });
+        ServerTickEvents.END_WORLD_TICK.register(world -> {
+            PENDING_VANISH.entrySet().removeIf(entry -> {
+                PendingVanish pending = entry.getValue();
+                if (pending.zombie().getWorld() != world || world.getTime() <= pending.hitTick()) {
+                    return false;
+                }
+                pending.zombie().discard();
+                append(world.getServer(), "{\"event\":\"vanished\",\"scenario_id\":\""
+                    + entry.getKey() + "\",\"entity_uuid\":\"" + pending.zombie().getUuid()
+                    + "\",\"hit_tick\":" + pending.hitTick()
+                    + ",\"vanish_tick\":" + world.getTime()
+                    + ",\"server_tick\":" + world.getTime() + "}");
+                return true;
+            });
         });
     }
 
@@ -105,7 +130,8 @@ public final class C1FixtureServer implements ModInitializer {
         if (!SCENARIO.matcher(scenario).matches() || ACTIVE.containsKey(scenario)) {
             throw new IllegalArgumentException("invalid or duplicate C1 scenario id");
         }
-        if (!("isolated".equals(damageMode) || "real".equals(damageMode))) {
+        if (!("isolated".equals(damageMode) || "real".equals(damageMode)
+                || "real_vanish".equals(damageMode))) {
             throw new IllegalArgumentException("invalid C1 damage mode");
         }
         ensureEvidenceWritable(server);
@@ -134,6 +160,7 @@ public final class C1FixtureServer implements ModInitializer {
             CANCELLED_DAMAGE.remove(scenario);
             REAL_DAMAGE.remove(scenario);
             DAMAGE_MODES.remove(scenario);
+            PENDING_VANISH.remove(scenario);
             throw error;
         }
         return 1;
@@ -149,6 +176,7 @@ public final class C1FixtureServer implements ModInitializer {
         long count = CANCELLED_DAMAGE.remove(scenario);
         long realCount = REAL_DAMAGE.remove(scenario);
         String damageMode = DAMAGE_MODES.remove(scenario);
+        PENDING_VANISH.remove(scenario);
         append(server, "{\"event\":\"removed\",\"scenario_id\":\"" + scenario
             + "\",\"damage_mode\":\"" + damageMode
             + "\",\"damage_isolation_count\":" + count

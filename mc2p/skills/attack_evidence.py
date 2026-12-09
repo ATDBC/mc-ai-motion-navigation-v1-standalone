@@ -22,6 +22,7 @@ class AttackAttemptPhase(StrEnum):
 class AttackAttemptOutcome(StrEnum):
     DEFERRED_BY_ARBITRATION = "deferred_by_arbitration"
     GATE_REJECTED = "gate_rejected"
+    TARGET_LEFT_REACH = "target_left_reach"
     INPUT_FAILED = "input_failed"
     CONFIRMATION_TIMEOUT = "confirmation_timeout"
     OBSERVATION_INTERRUPTED = "observation_interrupted"
@@ -30,6 +31,12 @@ class AttackAttemptOutcome(StrEnum):
     TARGET_DEAD_UNATTRIBUTED = "target_dead_unattributed"
     TARGET_REVISED = "target_revised"
     CANCELLED = "cancelled"
+
+
+TARGET_LEFT_REACH_REJECTION_REASONS: frozenset[str] = frozenset({
+    "target_miss",
+    "target_out_of_reach",
+})
 
 
 class AttackEvidenceGrade(StrEnum):
@@ -246,6 +253,11 @@ def advance_attack_retry(
         )
         if streak >= gate_limit:
             task_outcome = AttackTaskOutcome.GATE_RETRY_EXHAUSTED
+    elif attempt.outcome is AttackAttemptOutcome.TARGET_LEFT_REACH:
+        next_ledger = replace(
+            next_ledger,
+            failures_since_confirmed_hit=ledger.failures_since_confirmed_hit + 1,
+        )
     elif attempt.outcome is AttackAttemptOutcome.INPUT_FAILED:
         streak = ledger.consecutive_input_failures + 1
         next_ledger = replace(

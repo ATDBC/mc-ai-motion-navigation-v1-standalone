@@ -1,0 +1,9 @@
+test_late_successor_reaches_a_safe_bounded_terminal (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_late_successor_reaches_a_safe_bounded_terminal) ... ok
+test_result_reports_preanchor_and_anchor_to_dispatch_host_time (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_result_reports_preanchor_and_anchor_to_dispatch_host_time) ... ok
+test_runner_preserves_a_typed_safe_bounded_failure (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_runner_preserves_a_typed_safe_bounded_failure) ... ok
+test_successor_that_never_returns_is_still_bounded_and_safe (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_successor_that_never_returns_is_still_bounded_and_safe) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 6.659s
+
+OK

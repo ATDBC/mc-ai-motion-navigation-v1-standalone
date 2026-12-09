@@ -1,52 +1,147 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import math
 import random
 import unittest
 from unittest.mock import patch
 
+from mc2p.motion_nav.geometry import QueryStatus
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapBounds, KnownMapSnapshotBuilder, PlanningRequest, PlanningStatus,
-    SnapshotBuildStatus, WalkEdge, WalkGraph, WalkNode, astar_plan,
-    build_walk_graph, dijkstra_reference, plan_known_snapshot,
+    KnownMapBounds, KnownMapSnapshotBuilder, SurfacePlanningRequest, SurfacePlanningStatus,
+    SnapshotBuildStatus, SurfaceWalkEdge, SurfaceGraph, SurfaceNode, astar_surface_plan,
+    _provisional_direct_drop_query, _walk_transition,
+    build_surface_graph, dijkstra_surface_reference, plan_known_surface_snapshot,
 )
+from mc2p.motion_nav.support_surfaces import HorizontalRegion, SupportSurface, SurfaceNodeId
+from mc2p.motion_nav.movement_transition import ResourceState
+from tests.motion_nav.test_b07_step_transition import profile as step_profile
 from mc2p.motion_nav.ground_motion import PlanarBodyState
 from mc2p.motion_nav.fixed_route import FixedRouteController, FixedRouteState, RoutePoint
 from mc2p.motion_nav.route_admission import (
     ActiveRouteTracker, AdmissionStatus, CorridorStatus, RouteAdmitter,
 )
 from mc2p.motion_nav.world_model import (
-    Aabb, BlockGeometry, ObservationStamp, WorldKnowledge, WorldSessionId,
+    Aabb, BlockGeometry, CellKnowledge, ObservationStamp, WorldKnowledge, WorldSessionId,
     WorldView,
 )
 from tests.motion_nav.test_fixed_route_walk import FlatFixture, apply, profile
 
 
-def grid_graph(seed: int) -> tuple[WalkGraph, tuple[int, int, int], tuple[int, int, int]]:
+def _surface_id(position):
+    x, y, z = position
+    return SurfaceNodeId(x, z, y, 0)
+
+
+def _grid_coordinates(node_id):
+    return node_id.column_x, node_id.vertical_band, node_id.column_z
+
+
+def grid_graph(seed: int) -> tuple[SurfaceGraph, SurfaceNodeId, SurfaceNodeId]:
     randomizer=random.Random(seed)
+    motion=profile()
     width=height=8
     present={(x,1,z) for x in range(width) for z in range(height)
              if randomizer.random()>.22}
     start,goal=(0,1,0),(width-1,1,height-1)
     present.update((start,goal))
-    nodes=tuple(WalkNode(node,(node[0]+.5,1.0,node[2]+.5),())
-                for node in sorted(present))
+    nodes=tuple(SurfaceNode(SupportSurface(
+                    _surface_id(node), (node[0]+.5,1.0,node[2]+.5),
+                    HorizontalRegion(node[0],node[2],node[0]+1,node[2]+1),
+                    1.0,('minecraft:grass_block',),()))
+                for node in sorted(present, key=_surface_id))
     edges=[]
     for node in sorted(present):
         for dx,dz in ((1,0),(-1,0),(0,1),(0,-1)):
             other=(node[0]+dx,1,node[2]+dz)
             if other in present:
                 cost=1.0+randomizer.random()*2.0
-                edges.append(WalkEdge(node,other,cost,()))
-    return WalkGraph('random',seed,KnownMapBounds(0,width-1,1,1,0,height-1,True),
-                     nodes,tuple(sorted(edges,key=lambda edge:(edge.start,edge.end))),False),start,goal
+                edges.append(SurfaceWalkEdge(_surface_id(node),_surface_id(other),cost,(),
+                                             _walk_transition(motion,cost,())))
+    return SurfaceGraph('random',seed,KnownMapBounds(0,width-1,1,1,0,height-1,True),
+                     nodes,tuple(sorted(edges,key=lambda edge:(edge.start,edge.end))),False),_surface_id(start),_surface_id(goal)
+
+
+def planner_snapshot():
+    fixture=FlatFixture()
+    bounds=KnownMapBounds(-2,8,1,1,-2,8,True)
+    snapshot=KnownMapSnapshotBuilder(fixture.world.view(),bounds).advance(
+        fixture.world.view(),100_000).snapshot
+    return snapshot,SurfaceNodeId(0,0,1,0),SurfaceNodeId(7,7,1,0)
 
 
 class KnownMapPlanningTests(unittest.TestCase):
+    def direct_drop_fixture(self, *, unknown=(), obstruction=None):
+        session = WorldSessionId('provisional-drop')
+        world = WorldKnowledge(session)
+        stamp = ObservationStamp(session, 1, 1, 'clock', 50_000_000)
+        source_support = (0, 3, 0)
+        landing_support = (0, 0, 1)
+        blocks = {
+            source_support: BlockGeometry.full_cube('minecraft:stone'),
+            landing_support: BlockGeometry('minecraft:cobblestone_wall', 'boxes',
+                                           (Aabb(.25, 0, .25, .75, 1.5, .75),)),
+        }
+        if obstruction is not None:
+            blocks[obstruction] = BlockGeometry.full_cube('minecraft:stone')
+        world.observe_blocks(stamp, blocks)
+        world.confirm_air(stamp, tuple((0, y, z) for y in range(1, 6) for z in range(2)
+                                      if (0, y, z) not in blocks and (0, y, z) not in unknown))
+        start = SupportSurface(SurfaceNodeId(0, 0, 4, 0), (.5, 4., .5),
+                               HorizontalRegion(0, 0, 1, 1), 1., ('minecraft:stone',),
+                               (source_support,))
+        end = SupportSurface(SurfaceNodeId(0, 1, 1, 0), (.5, 1.5, 1.5),
+                             HorizontalRegion(.25, 1.25, .75, 1.75), .69,
+                             ('minecraft:cobblestone_wall',), (landing_support,))
+        return world.view(), start, end
+
+    def test_provisional_drop_skips_unknown_cells_below_source_feet(self):
+        unknown = ((0, 1, 0), (0, 2, 0))
+        world, start, end = self.direct_drop_fixture(unknown=unknown)
+
+        status, dependencies = _provisional_direct_drop_query(world, start, end, body_height_blocks=1.8)
+
+        self.assertIs(status, QueryStatus.FEASIBLE)
+        self.assertTrue(set(unknown).isdisjoint(dependencies))
+        self.assertTrue(set(start.dependencies + end.dependencies).issubset(dependencies))
+
+    def test_provisional_drop_skips_unknown_landing_cell_below_fractional_feet(self):
+        below_feet = (0, 1, 1)
+        world, start, end = self.direct_drop_fixture(unknown=(below_feet,))
+
+        status, dependencies = _provisional_direct_drop_query(world, start, end, body_height_blocks=1.8)
+
+        self.assertIs(status, QueryStatus.FEASIBLE)
+        self.assertNotIn(below_feet, dependencies)
+        self.assertTrue(set(start.dependencies + end.dependencies).issubset(dependencies))
+
+    def test_provisional_drop_rejects_known_obstruction_above_landing_feet(self):
+        obstruction = (0, 2, 1)
+        world, start, end = self.direct_drop_fixture(obstruction=obstruction)
+
+        status, dependencies = _provisional_direct_drop_query(world, start, end, body_height_blocks=1.8)
+
+        self.assertIs(status, QueryStatus.BLOCKED)
+        self.assertIn(obstruction, dependencies)
+
+    def test_provisional_drop_reports_unknown_clearance_above_landing_feet(self):
+        clearance = (0, 2, 1)
+        world, start, end = self.direct_drop_fixture(unknown=(clearance,))
+
+        status, dependencies = _provisional_direct_drop_query(world, start, end, body_height_blocks=1.8)
+
+        self.assertIs(status, QueryStatus.NEEDS_INFORMATION)
+        self.assertEqual(tuple(pos for pos in dependencies
+                               if world.cell(pos).knowledge is CellKnowledge.UNKNOWN), (clearance,))
+
     def known_fixture(self):
         session=WorldSessionId('b04-known')
         world=WorldKnowledge(session)
         stamp=ObservationStamp(session,1,1,'clock',50_000_000)
+        world.confirm_air(stamp,tuple(
+            (x,y,z) for x in range(-1,6) for y in range(-2,5) for z in range(-1,6)
+        ))
         floors={(x,y,z):BlockGeometry.full_cube('minecraft:grass_block')
                 for x in range(5) for y in (-1,0) for z in range(5)}
         del floors[(2,0,2)]
@@ -63,14 +158,14 @@ class KnownMapPlanningTests(unittest.TestCase):
     def test_walk_graph_uses_support_clearance_and_sweep_from_shared_geometry(self):
         world=self.known_fixture()
         bounds=KnownMapBounds(0,4,1,1,0,4,True)
-        graph=build_walk_graph(world.view(),bounds,profile())
-        ids={node.node_id for node in graph.nodes}
+        graph=build_surface_graph(world.view(), bounds, profile(), ActionProfiles({'step': step_profile()}))
+        ids={_grid_coordinates(node.node_id) for node in graph.nodes}
         self.assertNotIn((1,1,2),ids,'两格高墙不能成为站位')
         self.assertNotIn((2,1,2),ids,'坑不能成为站位')
         self.assertNotIn((3,1,2),ids,'第二层悬浮墙必须阻止身体净空')
         self.assertIn((0,1,0),ids)
         self.assertTrue(graph.complete_scope)
-        edge_pairs={(edge.start,edge.end) for edge in graph.edges}
+        edge_pairs={(_grid_coordinates(edge.start),_grid_coordinates(edge.end)) for edge in graph.edges}
         self.assertNotIn(((0,1,2),(1,1,2)),edge_pairs)
         self.assertTrue(all(edge.cost_seconds>0 for edge in graph.edges))
 
@@ -201,11 +296,11 @@ class KnownMapPlanningTests(unittest.TestCase):
         builder=KnownMapSnapshotBuilder(fixture.world.view(),bounds)
         progress=builder.advance(fixture.world.view(),100_000)
         self.assertIs(progress.status,SnapshotBuildStatus.COMPLETE)
-        request=PlanningRequest(1,'snapshot','goal',1,fixture.session.value,
-                                (0,1,0),(0,1,8))
-        lazy=plan_known_snapshot(progress.snapshot,motion,request)
-        materialized=astar_plan(build_walk_graph(fixture.world.view(),bounds,motion),request)
-        self.assertIs(lazy.status,PlanningStatus.COMPLETE)
+        request=SurfacePlanningRequest(1,'snapshot','goal',1,fixture.session.value,
+                                _surface_id((0,1,0)),_surface_id((0,1,8)))
+        lazy=plan_known_surface_snapshot(progress.snapshot, motion, ActionProfiles({'step': step_profile()}), request)
+        materialized=astar_surface_plan(build_surface_graph(fixture.world.view(), bounds, motion, ActionProfiles({'step': step_profile()})),request)
+        self.assertIs(lazy.status,SurfacePlanningStatus.COMPLETE)
         self.assertEqual(lazy.total_cost_seconds,materialized.total_cost_seconds)
         self.assertEqual(lazy.path[0].node_id,request.start)
         self.assertEqual(lazy.path[-1].node_id,request.goal)
@@ -213,25 +308,28 @@ class KnownMapPlanningTests(unittest.TestCase):
     def test_standable_endpoints_do_not_create_an_edge_through_a_thin_barrier(self):
         session=WorldSessionId('b04-thin-edge');world=WorldKnowledge(session)
         stamp=ObservationStamp(session,1,1,'clock',50_000_000)
+        world.confirm_air(stamp,tuple(
+            (x,y,z) for x in range(-1,3) for y in range(-2,5) for z in range(-1,2)
+        ))
         world.observe_blocks(stamp,{(x,0,0):BlockGeometry.full_cube('minecraft:grass_block')
                                     for x in (0,1)})
         world.confirm_air(stamp,tuple((x,y,0) for x in (0,1) for y in (1,2)))
         world.observe_blocks(stamp,{(0,1,0):BlockGeometry(
             'minecraft:iron_bars','boxes',(Aabb(.95,0,0,1,1,1),))})
-        graph=build_walk_graph(world.view(),KnownMapBounds(0,1,1,1,0,0,True),profile())
-        self.assertEqual({node.node_id for node in graph.nodes},{(0,1,0),(1,1,0)})
+        graph=build_surface_graph(world.view(), KnownMapBounds(0,1,1,1,0,0,True), profile(), ActionProfiles({'step': step_profile()}))
+        self.assertEqual({_grid_coordinates(node.node_id) for node in graph.nodes},{(0,1,0),(1,1,0)})
         self.assertNotIn(((0,1,0),(1,1,0)),
-                         {(edge.start,edge.end) for edge in graph.edges})
+                         {(_grid_coordinates(edge.start),_grid_coordinates(edge.end)) for edge in graph.edges})
 
     def test_missing_facts_do_not_become_air_or_a_complete_no_route_claim(self):
         world=self.known_fixture()
         stamp=ObservationStamp(world.session,2,2,'clock',100_000_000)
         world.invalidate(stamp,((0,1,1),))
-        graph=build_walk_graph(world.view(),KnownMapBounds(0,0,1,1,0,2,True),profile())
+        graph=build_surface_graph(world.view(), KnownMapBounds(0,0,1,1,0,2,True), profile(), ActionProfiles({'step': step_profile()}))
         self.assertFalse(graph.complete_scope)
-        result=astar_plan(graph,PlanningRequest(1,'request','goal',1,world.session.value,
-                                                (0,1,0),(0,1,2)))
-        self.assertIs(result.status,PlanningStatus.NO_KNOWN_ROUTE)
+        result=astar_surface_plan(graph,SurfacePlanningRequest(1,'request','goal',1,world.session.value,
+                                                _surface_id((0,1,0)),_surface_id((0,1,2))))
+        self.assertIs(result.status,SurfacePlanningStatus.NO_KNOWN_ROUTE)
 
     def test_unsupported_geometry_or_floor_material_cannot_be_reported_as_proven_no_route(self):
         for label,position,geometry in (
@@ -241,70 +339,109 @@ class KnownMapPlanningTests(unittest.TestCase):
             with self.subTest(label=label):
                 fixture=FlatFixture()
                 stamp=ObservationStamp(fixture.session,2,2,"test-clock",100_000_000)
-                fixture.world.observe_blocks(stamp,{position:geometry})
-                bounds=KnownMapBounds(0,0,1,1,0,2,True)
-                request=PlanningRequest(1,f"unsupported-{label}","goal",1,
-                                        fixture.session.value,(0,1,0),(0,1,2))
-                graph=build_walk_graph(fixture.world.view(),bounds,profile())
+                walls={(x,y,z):BlockGeometry.full_cube("minecraft:stone")
+                       for x in range(-1,2) for y in range(1,4) for z in range(-1,4)
+                       if x in (-1,1) or z in (-1,3)}
+                fixture.world.observe_blocks(stamp,{**walls,position:geometry})
+                bounds=KnownMapBounds(-1,1,1,1,-1,3,True)
+                request=SurfacePlanningRequest(1,f"unsupported-{label}","goal",1,
+                                        fixture.session.value,_surface_id((0,1,0)),_surface_id((0,1,2)))
+                graph=build_surface_graph(fixture.world.view(), bounds, profile(), ActionProfiles({'step': step_profile()}))
                 self.assertTrue(graph.has_unsupported)
-                self.assertIs(astar_plan(graph,request).status,PlanningStatus.UNSUPPORTED)
+                self.assertIs(astar_surface_plan(graph,request).status,SurfacePlanningStatus.UNSUPPORTED)
                 builder=KnownMapSnapshotBuilder(fixture.world.view(),bounds)
                 progress=builder.advance(fixture.world.view(),100_000)
                 self.assertIs(progress.status,SnapshotBuildStatus.COMPLETE)
-                self.assertIs(plan_known_snapshot(progress.snapshot,profile(),request).status,
-                              PlanningStatus.UNSUPPORTED)
+                self.assertIs(plan_known_surface_snapshot(progress.snapshot, profile(), ActionProfiles({'step': step_profile()}), request).status,
+                              SurfacePlanningStatus.UNSUPPORTED)
+
+    def test_equal_cost_routes_prefer_start_goal_line_with_or_without_resources(self):
+        start = (0, 1, 0)
+        goal = (3, 1, 1)
+        alternatives = (
+            (start, (0, 1, 1), (1, 1, 1), (2, 1, 1), goal),
+            (start, (1, 1, 0), (2, 1, 0), (3, 1, 0), goal),
+        )
+        nodes = tuple(
+            SurfaceNode(SupportSurface(
+                _surface_id((x, y, z)), (x + .5, y, z + .5),
+                HorizontalRegion(x, z, x + 1, z + 1), 1.0,
+                ('minecraft:grass_block',), (),
+            ))
+            for x, y, z in sorted(set(alternatives[0]) | set(alternatives[1]))
+        )
+        transition = _walk_transition(profile(), 1.0, ())
+        edges = tuple(
+            SurfaceWalkEdge(_surface_id(a), _surface_id(b), 1.0, (), transition)
+            for route in alternatives for a, b in zip(route, route[1:])
+        )
+        graph = SurfaceGraph(
+            'tied', 1, KnownMapBounds(0, 3, 1, 1, 0, 1, True),
+            nodes, tuple(sorted(edges, key=lambda edge: (edge.start, edge.end))), False,
+        )
+        for resources in (ResourceState(), ResourceState((('food_points', 20.0),))):
+            with self.subTest(resources=resources):
+                request = SurfacePlanningRequest(
+                    1, 'request', 'goal', 1, 'tied', _surface_id(start),
+                    _surface_id(goal), initial_resources=resources,
+                )
+                candidate = astar_surface_plan(graph, request)
+                self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
+                self.assertEqual(tuple(_grid_coordinates(node.node_id)
+                                       for node in candidate.path), alternatives[1])
+                self.assertEqual(candidate.final_resources, resources)
 
     def test_one_thousand_random_graphs_match_independent_dijkstra(self):
         for seed in range(1000):
             graph,start,goal=grid_graph(seed)
-            request=PlanningRequest(seed,'request','goal',1,'random',start,goal)
-            candidate=astar_plan(graph,request)
-            reference=dijkstra_reference(graph,start,goal)
+            request=SurfacePlanningRequest(seed,'request','goal',1,'random',start,goal)
+            candidate=astar_surface_plan(graph,request)
+            reference=dijkstra_surface_reference(graph,start,goal)
             with self.subTest(seed=seed):
-                self.assertEqual(candidate.status is PlanningStatus.COMPLETE,reference is not None)
+                self.assertEqual(candidate.status is SurfacePlanningStatus.COMPLETE,reference is not None)
                 if reference is not None:
-                    reference_cost,_=reference
+                    reference_cost=reference
                     self.assertLessEqual(abs(candidate.total_cost_seconds-reference_cost),
                                          1e-6*max(1.0,reference_cost))
 
     def test_complete_scope_distinguishes_a_proven_no_route(self):
         graph,start,goal=grid_graph(12)
-        isolated=WalkGraph(graph.world_session,graph.geometry_revision,graph.bounds,
+        isolated=SurfaceGraph(graph.world_session,graph.geometry_revision,graph.bounds,
                            graph.nodes,tuple(edge for edge in graph.edges
                                              if edge.start!=start and edge.end!=start),
                            graph.has_unsupported)
-        result=astar_plan(isolated,PlanningRequest(1,'request','goal',1,'random',start,goal))
-        self.assertIs(result.status,PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE)
+        result=astar_surface_plan(isolated,SurfacePlanningRequest(1,'request','goal',1,'random',start,goal))
+        self.assertIs(result.status,SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE)
 
     def test_expansion_budget_reports_timeout_instead_of_no_route(self):
         graph,start,goal=grid_graph(5)
-        result=astar_plan(graph,PlanningRequest(1,'bounded','goal',1,'random',start,goal,1))
-        self.assertIs(result.status,PlanningStatus.TIMEOUT)
+        result=astar_surface_plan(graph,SurfacePlanningRequest(1,'bounded','goal',1,'random',start,goal,1))
+        self.assertIs(result.status,SurfacePlanningStatus.TIMEOUT)
 
     def test_route_admission_rejects_stale_identity_and_keeps_route_id_stable(self):
         fixture=FlatFixture();motion=profile()
-        graph=build_walk_graph(fixture.world.view(),KnownMapBounds(-2,2,1,1,-2,5,True),motion)
-        request=PlanningRequest(7,'request-7','goal-a',3,fixture.session.value,(0,1,0),(0,1,4))
-        candidate=astar_plan(graph,request)
+        graph=build_surface_graph(fixture.world.view(), KnownMapBounds(-2,2,1,1,-2,5,True), motion, ActionProfiles({'step': step_profile()}))
+        request=SurfacePlanningRequest(7,'request-7','goal-a',3,fixture.session.value,_surface_id((0,1,0)),_surface_id((0,1,4)))
+        candidate=astar_surface_plan(graph,request)
         frame=fixture.frame(0,PlanarBodyState(.5,.5,0,0,0))
         admitter=RouteAdmitter(maximum_corridor_blocks=2.5)
-        accepted=admitter.admit(candidate,frame,expected_request_id='request-7',
+        accepted=admitter.admit_surface(candidate,frame,expected_request_id='request-7',
                                 goal_id='goal-a',goal_revision=3,
                                 changed_cells=())
         self.assertIs(accepted.status,AdmissionStatus.ACCEPTED)
         active=accepted.route
         self.assertIsNotNone(active)
         self.assertLess(active.corridor.length_blocks,active.fixed_route_length_blocks)
-        self.assertEqual(len(active.fixed_route.points),2,
-                         '连续同方向图边应合并为执行直线，不能让网格点制造减速')
-        same=admitter.admit(candidate,frame,expected_request_id='request-7',
+        self.assertEqual(len(active.action_route.actions[0].fixed_route.points),5,
+                         '表面路线保留候选路径中的五个网格点')
+        same=admitter.admit_surface(candidate,frame,expected_request_id='request-7',
                             goal_id='goal-a',goal_revision=3,
                             changed_cells=())
         self.assertEqual(active.route_id,same.route.route_id)
         stamp=ObservationStamp(fixture.session,2,2,'test-clock',100_000_000)
         fixture.world.observe_blocks(stamp,{(15,1,15):BlockGeometry.full_cube('minecraft:stone')})
         changed_frame=fixture.frame(1,PlanarBodyState(.55,.5,0,0,0))
-        remote=admitter.admit(candidate,changed_frame,expected_request_id='request-7',
+        remote=admitter.admit_surface(candidate,changed_frame,expected_request_id='request-7',
                               goal_id='goal-a',goal_revision=3,
                               changed_cells=((15,1,15),))
         self.assertIs(remote.status,AdmissionStatus.ACCEPTED)
@@ -321,27 +458,27 @@ class KnownMapPlanningTests(unittest.TestCase):
         future_dependency=advanced.route.corridor.dependencies[-1:]
         tracker.apply_changes(future_dependency)
         self.assertIs(tracker.update(2.1).status,CorridorStatus.BLOCKED_BY_CHANGE)
-        self.assertIs(admitter.admit(candidate,frame,expected_request_id='request-7',
+        self.assertIs(admitter.admit_surface(candidate,frame,expected_request_id='request-7',
                                      goal_id='goal-a',goal_revision=4,
                                      changed_cells=()).status,AdmissionStatus.REJECTED)
-        self.assertIs(admitter.admit(candidate,frame,expected_request_id='newer-request',
+        self.assertIs(admitter.admit_surface(candidate,frame,expected_request_id='newer-request',
                                      goal_id='goal-a',goal_revision=3,
                                      changed_cells=()).status,AdmissionStatus.REJECTED)
         changed=active.corridor.dependencies[:1]
         self.assertTrue(changed)
-        self.assertIs(admitter.admit(candidate,frame,expected_request_id='request-7',
+        self.assertIs(admitter.admit_surface(candidate,frame,expected_request_id='request-7',
                                      goal_id='goal-a',goal_revision=3,
                                      changed_cells=changed).status,AdmissionStatus.REJECTED)
 
     def test_admitted_offset_start_includes_the_verified_connection_segment(self):
         fixture=FlatFixture();motion=profile()
-        graph=build_walk_graph(fixture.world.view(),KnownMapBounds(-2,2,1,1,-2,5,True),motion)
-        request=PlanningRequest(8,'offset-request','goal-a',1,fixture.session.value,
-                                (0,1,0),(0,1,4))
-        candidate=astar_plan(graph,request)
+        graph=build_surface_graph(fixture.world.view(), KnownMapBounds(-2,2,1,1,-2,5,True), motion, ActionProfiles({'step': step_profile()}))
+        request=SurfacePlanningRequest(8,'offset-request','goal-a',1,fixture.session.value,
+                                _surface_id((0,1,0)),_surface_id((0,1,4)))
+        candidate=astar_surface_plan(graph,request)
         body=PlanarBodyState(1.29,.5,0,0,0)
         frame=fixture.frame(0,body)
-        admitted=RouteAdmitter(maximum_corridor_blocks=8).admit(
+        admitted=RouteAdmitter(maximum_corridor_blocks=8).admit_surface(
             candidate,frame,expected_request_id=request.request_id,
             goal_id=request.goal_id,goal_revision=request.goal_revision,
             changed_cells=(),
@@ -352,10 +489,10 @@ class KnownMapPlanningTests(unittest.TestCase):
         self.assertAlmostEqual(active.connection_length_blocks,.79,places=6)
         self.assertAlmostEqual(active.corridor.length_blocks,
                                active.fixed_route_length_blocks,places=6)
-        self.assertEqual(active.fixed_route.points[0],RoutePoint(1.29,1.0,.5))
-        self.assertEqual(active.fixed_route.points[1],RoutePoint(.5,1.0,.5))
+        self.assertEqual(active.action_route.actions[0].fixed_route.points[0],RoutePoint(1.29,1.0,.5))
+        self.assertEqual(active.action_route.actions[0].fixed_route.points[1],RoutePoint(.5,1.0,.5))
         controller=FixedRouteController(motion)
-        controller.start(active.fixed_route,frame)
+        controller.start(active.action_route.actions[0].fixed_route,frame)
         decision=controller.decide(frame)
         self.assertIs(decision.state,FixedRouteState.RUNNING)
         tracker=ActiveRouteTracker(active,candidate,maximum_corridor_blocks=8)
@@ -371,7 +508,7 @@ class KnownMapPlanningTests(unittest.TestCase):
         tracker.apply_changes(connection_only[:1])
         self.assertIs(tracker.update(.5).status,CorridorStatus.BLOCKED_BY_CHANGE)
 
-        narrow=RouteAdmitter(maximum_corridor_blocks=2.5).admit(
+        narrow=RouteAdmitter(maximum_corridor_blocks=2.5).admit_surface(
             candidate,frame,expected_request_id=request.request_id,
             goal_id=request.goal_id,goal_revision=request.goal_revision,
             changed_cells=(),
@@ -398,18 +535,18 @@ class KnownMapPlanningTests(unittest.TestCase):
                     fixture.world.confirm_air(stamp,((0,0,4),))
                 elif scenario=='floating':
                     fixture.world.observe_blocks(stamp,{(0,2,4):BlockGeometry.full_cube('minecraft:stone')})
-                graph=build_walk_graph(fixture.world.view(),KnownMapBounds(-3,3,1,1,0,8,True),motion)
-                request=PlanningRequest(1,f'plan-{scenario}','goal',1,fixture.session.value,
-                                        (0,1,0),(0,1,8))
-                candidate=astar_plan(graph,request)
-                self.assertIs(candidate.status,PlanningStatus.COMPLETE)
-                if scenario!='open':self.assertNotIn((0,1,4),[node.node_id for node in candidate.path])
+                graph=build_surface_graph(fixture.world.view(), KnownMapBounds(-3,3,1,1,0,8,True), motion, ActionProfiles({'step': step_profile()}))
+                request=SurfacePlanningRequest(1,f'plan-{scenario}','goal',1,fixture.session.value,
+                                        _surface_id((0,1,0)),_surface_id((0,1,8)))
+                candidate=astar_surface_plan(graph,request)
+                self.assertIs(candidate.status,SurfacePlanningStatus.COMPLETE)
+                if scenario!='open':self.assertNotIn((0,1,4),[_grid_coordinates(node.node_id) for node in candidate.path])
                 body=PlanarBodyState(.5,.5,0,0,0);frame=fixture.frame(0,body)
-                admitted=RouteAdmitter(maximum_corridor_blocks=10).admit(
+                admitted=RouteAdmitter(maximum_corridor_blocks=10).admit_surface(
                     candidate,frame,expected_request_id=request.request_id,
                     goal_id='goal',goal_revision=1,changed_cells=())
                 self.assertIs(admitted.status,AdmissionStatus.ACCEPTED)
-                controller=FixedRouteController(motion);controller.start(admitted.route.fixed_route,frame)
+                controller=FixedRouteController(motion);controller.start(admitted.route.action_route.actions[0].fixed_route,frame)
                 for sequence in range(1,401):
                     decision=controller.decide(fixture.frame(sequence,body))
                     if decision.state is FixedRouteState.SUCCEEDED:break

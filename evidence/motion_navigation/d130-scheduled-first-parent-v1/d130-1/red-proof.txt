@@ -1,0 +1,148 @@
+.FFFFFFFFFFFFFFFFF
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, 1), prelude_ticks=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, 1), prelude_ticks=8)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, 1), prelude_ticks=20)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(1, 0), prelude_ticks=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(1, 0), prelude_ticks=8)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(1, 0), prelude_ticks=20)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, -1), prelude_ticks=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, -1), prelude_ticks=8)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(0, -1), prelude_ticks=20)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(-1, 0), prelude_ticks=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(-1, 0), prelude_ticks=8)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) (direction=(-1, 0), prelude_ticks=20)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 58, in test_four_directions_keep_every_neutral_prelude_tick
+    self.assertIs(result.status, motion_solver.SolveStatus.SOLVED,
+AssertionError: <SolveStatus.INVALID_INPUT: 'invalid_input'> is not <SolveStatus.SOLVED: 'solved'> : ('scheduled_start_not_implemented',)
+
+======================================================================
+FAIL: test_k_zero_is_exactly_the_existing_solver_result (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_k_zero_is_exactly_the_existing_solver_result) (direction=(0, 1))
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 45, in test_k_zero_is_exactly_the_existing_solver_result
+    self.assertEqual(actual, expected)
+AssertionError: Solve[22 chars]atus.INVALID_INPUT: 'invalid_input'>, proof=No[86 chars]d',)) != Solve[22 chars]atus.SOLVED: 'solved'>, proof=VerifiedMotionRe[213518 chars]s=())
+
+======================================================================
+FAIL: test_k_zero_is_exactly_the_existing_solver_result (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_k_zero_is_exactly_the_existing_solver_result) (direction=(1, 0))
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 45, in test_k_zero_is_exactly_the_existing_solver_result
+    self.assertEqual(actual, expected)
+AssertionError: Solve[22 chars]atus.INVALID_INPUT: 'invalid_input'>, proof=No[86 chars]d',)) != Solve[22 chars]atus.SOLVED: 'solved'>, proof=VerifiedMotionRe[220088 chars]s=())
+
+======================================================================
+FAIL: test_k_zero_is_exactly_the_existing_solver_result (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_k_zero_is_exactly_the_existing_solver_result) (direction=(0, -1))
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 45, in test_k_zero_is_exactly_the_existing_solver_result
+    self.assertEqual(actual, expected)
+AssertionError: Solve[22 chars]atus.INVALID_INPUT: 'invalid_input'>, proof=No[86 chars]d',)) != Solve[22 chars]atus.SOLVED: 'solved'>, proof=VerifiedMotionRe[219809 chars]s=())
+
+======================================================================
+FAIL: test_k_zero_is_exactly_the_existing_solver_result (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_k_zero_is_exactly_the_existing_solver_result) (direction=(-1, 0))
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 45, in test_k_zero_is_exactly_the_existing_solver_result
+    self.assertEqual(actual, expected)
+AssertionError: Solve[22 chars]atus.INVALID_INPUT: 'invalid_input'>, proof=No[86 chars]d',)) != Solve[22 chars]atus.SOLVED: 'solved'>, proof=VerifiedMotionRe[220211 chars]s=())
+
+======================================================================
+FAIL: test_too_long_or_non_exact_schedule_is_typed_invalid_input (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_too_long_or_non_exact_schedule_is_typed_invalid_input)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 90, in test_too_long_or_non_exact_schedule_is_typed_invalid_input
+    self.assertEqual(too_long.reasons, ("scheduled_start_prelude_limit",))
+AssertionError: Tuples differ: ('scheduled_start_not_implemented',) != ('scheduled_start_prelude_limit',)
+
+First differing element 0:
+'scheduled_start_not_implemented'
+'scheduled_start_prelude_limit'
+
+- ('scheduled_start_not_implemented',)
++ ('scheduled_start_prelude_limit',)
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.361s
+
+FAILED (failures=17)

@@ -1,0 +1,44 @@
+{
+  "schema": "mc2p.d131-fabric-smoke-summary.v1",
+  "status": "PARTIAL_STOPPED",
+  "platform": "Windows",
+  "date": "2026-10-23",
+  "base_commit": "22b5758cc801143e67a4e9457021ef3603606963",
+  "scheduled_start": {
+    "prelude_ticks": 11
+  },
+  "offline_preflight": {
+    "status": "PASS",
+    "component_smoke": {
+      "passed": 3,
+      "total": 3
+    },
+    "component_matrix": {
+      "passed": 36,
+      "total": 36
+    }
+  },
+  "fabric_smoke": {
+    "valid_completed": 0,
+    "valid_required": 3,
+    "product_failures": 1,
+    "invalid_pretrial_runs": 3
+  },
+  "product_failure": {
+    "id": "product-failure-run-1",
+    "anchor_tick": 26,
+    "scheduled_tick": 38,
+    "formal_proof_ready": true,
+    "parent_dispatched": false,
+    "reason": "committed_main_suffix_execution_not_enabled",
+    "health_start": 20.0,
+    "health_final": 20.0,
+    "final_grounded": true,
+    "driver_source_released": false
+  },
+  "matrix": {
+    "run": false,
+    "authorized": false
+  },
+  "next_step": "new decision required for committed-main-suffix admission ownership before another smoke"
+}

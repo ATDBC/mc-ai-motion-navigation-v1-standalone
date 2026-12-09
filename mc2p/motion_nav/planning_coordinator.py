@@ -6,6 +6,8 @@ session router.
 """
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import hashlib
@@ -13,7 +15,7 @@ import math
 from itertools import chain
 from typing import Callable
 
-from mc2p.contracts.common import ContractViolation, require_identifier
+from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
 from mc2p.motion_nav.async_work import (
     AsyncWorkLifecycle,
     AsyncComputationScope,
@@ -34,9 +36,16 @@ from mc2p.motion_nav.bridge_planner import (
     BridgePlacementPolicy,
     plan_next_bridge_interaction,
 )
+from mc2p.motion_nav.terrain_change_planner import (
+    TerrainChangePlan,
+    TerrainChangePolicy,
+    TerrainLedger,
+    normalize_terrain_change_policy,
+    plan_terrain_change_route,
+)
+from mc2p.motion_nav.world_interaction import RequiredBlockMining
 from mc2p.motion_nav.ground_modes import GroundModeProfiles
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
-from mc2p.motion_nav.jump_up import JumpUpProfile
 from mc2p.motion_nav.known_map_planner import (
     KnownMapBounds,
     KnownMapSnapshotBuilder,
@@ -46,12 +55,15 @@ from mc2p.motion_nav.known_map_planner import (
     PlanningFactRequirementKind,
     PlanningFrontierKind,
     PlanningInformationNeed,
-    PlanningRequest,
-    PlanningStatus,
     SnapshotBuildStatus,
     SurfacePlanningRequest,
     SurfacePlanningStatus,
     SurfaceRouteCandidate,
+    rescore_surface_candidate,
+)
+from mc2p.motion_nav.route_costs import (
+    RouteCostSnapshot, RouteCostRecipe, cost_snapshot_identity,
+    cost_input_identity, candidate_costs_match,
 )
 from mc2p.motion_nav.landing_edge_probe import LandingEdgeProbe
 from mc2p.motion_nav.landing_evidence import direct_drop_visual_evidence_sufficient
@@ -80,8 +92,7 @@ from mc2p.motion_nav.route_admission import (
     RouteAdmitter,
 )
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.step_transition import StepProfile
-from mc2p.motion_nav.support_surfaces import SurfaceNodeId, query_support_surfaces
+from mc2p.motion_nav.support_surfaces import SurfaceNodeId, surface_for_body
 from mc2p.motion_nav.world_model import (
     COLLISION_OWNER_BELOW_REACH_CELLS,
     CellKnowledge,
@@ -90,6 +101,8 @@ from mc2p.motion_nav.world_model import (
 
 _INFORMATION_WORK_LIMIT_NS = 2_000_000_000
 _PLANNING_HISTORY_LIMIT = 64
+_EXPANDED_PLANNING_MARGIN_CELLS = 8
+_EXPANDED_PLANNING_VERTICAL_MARGIN_CELLS = 4
 
 
 class PlanningHistoryCapacityExceeded(ContractViolation):
@@ -100,6 +113,7 @@ class PlanningAttemptPermitKind(StrEnum):
     TASK_UPDATE = "task_update"
     PROGRESS = "progress"
     RETRY = "retry"
+    COST_UPDATE = "cost_update"
 
 
 class PlanningRetryTrigger(StrEnum):
@@ -136,12 +150,12 @@ class PlanningAttemptPermit:
 class PlanningCalculationBasis:
     """Frozen producer facts; the lifecycle alone owns the work window."""
 
-    request: PlanningRequest | SurfacePlanningRequest
+    request: SurfacePlanningRequest
     permit: PlanningAttemptPermit
     bounds: KnownMapBounds
     work_identity: AsyncWorkIdentity
     capabilities: PlanningCapabilities
-    submitted_request: PlanningRequest | SurfacePlanningRequest | None = None
+    submitted_request: SurfacePlanningRequest | None = None
 
     @property
     def scope(self) -> AsyncComputationScope:
@@ -151,28 +165,21 @@ class PlanningCalculationBasis:
 @dataclass(frozen=True, slots=True)
 class PlanningCapabilities:
     ground: GroundMotionProfile
-    step: StepProfile
-    jump_up: JumpUpProfile
-    air: tuple[AirMotionProfile, ...]
-    ground_modes: GroundModeProfiles | None
+    action_profiles: ActionProfiles
+    ground_modes: GroundModeProfiles | None = None
 
     def __post_init__(self) -> None:
-        if type(self.ground) is not GroundMotionProfile:
-            raise ContractViolation("planning ground profile must be typed")
-        if type(self.step) is not StepProfile:
-            raise ContractViolation("planning step profile must be typed")
-        if type(self.jump_up) is not JumpUpProfile:
-            raise ContractViolation("planning jump profile must be typed")
-        if (type(self.air) is not tuple
-                or any(type(profile) is not AirMotionProfile for profile in self.air)):
-            raise ContractViolation("planning air profiles must be immutable")
-        if (self.ground_modes is not None
-                and type(self.ground_modes) is not GroundModeProfiles):
-            raise ContractViolation("planning ground modes must be typed")
+        if type(self.ground) is not GroundMotionProfile or type(self.action_profiles) is not ActionProfiles:
+            raise ContractViolation("navigation requires calibrated ground and capability profiles")
+        if self.ground_modes is not None and type(self.ground_modes) is not GroundModeProfiles:
+            raise ContractViolation("navigation ground modes must be typed")
+
 
 
 class PlanningUpdateKind(StrEnum):
     RUNNING = "running"
+    SAME_SUPPORT_GOAL = "same_support_goal"
+    COSTS_READY = "costs_ready"
     ROUTE_READY = "route_ready"
     NEEDS_INFORMATION = "needs_information"
     REQUIRES_INTERACTION = "requires_interaction"
@@ -200,6 +207,7 @@ class PlanningFailure:
     attempt_id: str
     request_id: str
     goal_revision: int
+    admission_reason: AdmissionReason | None = None
 
     def __post_init__(self) -> None:
         require_identifier(self.reason, "planning failure reason")
@@ -208,23 +216,40 @@ class PlanningFailure:
         require_identifier(self.request_id, "planning failure request")
         if type(self.goal_revision) is not int or self.goal_revision < 0:
             raise ContractViolation("planning failure goal revision is invalid")
+        if self.admission_reason is not None and type(self.admission_reason) is not AdmissionReason:
+            raise ContractViolation("planning admission failure reason must be typed")
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningStartRefusal:
+    request: SurfacePlanningRequest
+    reason: str
+    missing_cells: tuple[tuple[int, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.request) is not SurfacePlanningRequest:
+            raise ContractViolation("planning start refusal requires a surface request")
+        require_identifier(self.reason, "planning start refusal reason")
 
 
 @dataclass(frozen=True, slots=True)
 class PlanningUpdate:
     kind: PlanningUpdateKind
     world_session_id: str
-    attempt_id: str
+    attempt_id: str | None
     request_id: str
     goal_revision: int
     reason: str
-    request: PlanningRequest | SurfacePlanningRequest
+    request: SurfacePlanningRequest
     route: ActiveRoute | None = None
     information_need: PlanningInformationNeed | None = None
-    interaction: BridgeInteractionPlan | None = None
+    interaction: BridgeInteractionPlan | TerrainChangePlan | None = None
     failure: PlanningFailure | None = None
     information_identity: AsyncWorkIdentity | None = None
     landing_probe_cell: tuple[int, int, int] | None = None
+    candidate: SurfaceRouteCandidate | None = None
+    cost_snapshot_current: bool | None = None
+    costs_only: bool = False
 
     @property
     def missing_cells(self) -> tuple[tuple[int, int, int], ...]:
@@ -235,12 +260,17 @@ class PlanningUpdate:
         if type(self.kind) is not PlanningUpdateKind:
             raise ContractViolation("planning update kind must be typed")
         require_identifier(self.world_session_id, "planning update world")
-        require_identifier(self.attempt_id, "planning update attempt")
+        # A registered request may be waiting for cancelled transport slots,
+        # before any attempt exists. Other notifications still name real work.
+        if not (self.kind is PlanningUpdateKind.RUNNING
+                and self.reason == "planning_capacity_wait"
+                and self.attempt_id is None):
+            require_identifier(self.attempt_id, "planning update attempt")
         require_identifier(self.request_id, "planning update request")
         if type(self.goal_revision) is not int or self.goal_revision < 0:
             raise ContractViolation("planning update goal revision is invalid")
         require_identifier(self.reason, "planning update reason")
-        if (type(self.request) not in (PlanningRequest, SurfacePlanningRequest)
+        if (type(self.request) is not SurfacePlanningRequest
                 or self.request.world_session != self.world_session_id
                 or self.request.request_id != self.request_id
                 or self.request.goal_revision != self.goal_revision):
@@ -325,7 +355,8 @@ class PlanningCoordinator:
         planning_margin_cells: int = 1,
         pipeline: PlanningPipelineState | None = None,
         bridge_policy: BridgePlacementPolicy | None = None,
-        bridge_remaining: int | None = None,
+        terrain_change_policy: TerrainChangePolicy | None = None,
+        terrain_ledger: TerrainLedger | None = None,
         request_ledger: GoalRequestLedger | None = None,
         request_id_prefix: str | None = None,
     ) -> None:
@@ -346,6 +377,9 @@ class PlanningCoordinator:
         if (bridge_policy is not None
                 and type(bridge_policy) is not BridgePlacementPolicy):
             raise ContractViolation("planning bridge policy must be typed")
+        terrain_change_policy = normalize_terrain_change_policy(terrain_change_policy)
+        if bridge_policy is not None and terrain_change_policy is not None:
+            raise ContractViolation("planning accepts either bridge_policy or terrain_change_policy")
         self.task_id = task_id
         self.capabilities = capabilities
         self._planner = planner_worker
@@ -380,17 +414,27 @@ class PlanningCoordinator:
         self._terminal_failure_origin: PlanningCalculationBasis | AsyncWorkIdentity | None = None
         self._observation_update: tuple[int, PlanningUpdate] | None = None
         self._bridge_policy = bridge_policy
-        default_bridge_remaining = (
-            0 if bridge_policy is None else bridge_policy.maximum_blocks
-        )
-        self._bridge_remaining = (
-            default_bridge_remaining
-            if bridge_remaining is None else bridge_remaining
-        )
-        if (type(self._bridge_remaining) is not int
-                or self._bridge_remaining < 0):
-            raise ContractViolation("planning bridge remainder is invalid")
-        self._required_interaction: BridgeInteractionPlan | None = None
+        self._terrain_change_policy = terrain_change_policy
+        if terrain_ledger is not None:
+            if type(terrain_ledger) is not TerrainLedger:
+                raise ContractViolation("planning terrain ledger must be typed")
+            self._terrain_ledger = terrain_ledger
+        else:
+            default_placement = (
+                terrain_change_policy.initial_placement_budget()
+                if terrain_change_policy is not None
+                else (0 if bridge_policy is None else bridge_policy.maximum_blocks)
+            )
+            default_mining = (
+                0 if terrain_change_policy is None
+                else terrain_change_policy.initial_mining_budget()
+            )
+            self._terrain_ledger = TerrainLedger(default_placement, default_mining)
+        self._hotbar_mining_tools: tuple[str, ...] | None = None
+        self._mining_inventory_paused = False
+        self._excluded_mining: dict[tuple, dict] = {}
+        self._available_placement_blocks: int | None = None
+        self._required_interaction: BridgeInteractionPlan | TerrainChangePlan | None = None
         self._confirmed_interaction_id: str | None = None
         self._interaction_approach_pending = False
         self._information_need: PlanningInformationNeed | None = None
@@ -403,6 +447,16 @@ class PlanningCoordinator:
         ] | None = None
         self._fact_queries: list[AsyncFactQueryEvidence] = []
         self._local_attempts = LocalAttemptChain(maximum_failures=3)
+        self._planning_scope_goal: tuple[str, str, int] | None = None
+        self._planning_scope_expanded = False
+        self._planning_scope_failure_reason: str | None = None
+        self._route_costs: RouteCostSnapshot | None = (
+            None if self.request is None else self.request.route_costs)
+        self._cost_recipe = None if self.request is None else self.request.cost_recipe
+        self._latest_route_costs: RouteCostSnapshot | None = self._route_costs
+        self._cost_replan_requested = False
+        self._route_comparison_id = None
+        self._route_comparison = None
 
     @property
     def pipeline(self) -> PlanningPipelineState:
@@ -410,13 +464,34 @@ class PlanningCoordinator:
         return self._selected.pipeline
 
     @property
-    def request(self) -> PlanningRequest | SurfacePlanningRequest | None:
+    def request(self) -> SurfacePlanningRequest | None:
         return self._request_ledger.request
 
     @property
     def calculation_basis(self) -> PlanningCalculationBasis | None:
         self._select_live_work()
         return self._selected.basis
+
+    def connection_refusal_needs_recovery_reanchor(
+        self, recovery_identity: RecoveryIdentity,
+    ) -> bool:
+        """Check the permit ledger even if newer work replaced its origin."""
+        update = self._terminal_update
+        origin = self._terminal_failure_origin
+        return (
+            not self._permit_was_consumed(f"{recovery_identity.label}/permit")
+            and update is not None
+            and update.kind is PlanningUpdateKind.FAILED
+            and update.failure is not None
+            and update.failure.admission_reason
+                is AdmissionReason.CURRENT_BODY_CANNOT_CONNECT
+            and (type(origin) is not PlanningCalculationBasis
+                 or origin.permit.recovery_identity != recovery_identity)
+        )
+
+    def _permit_was_consumed(self, permit_id: str) -> bool:
+        """Read the existing ledger without exposing its mutable contents."""
+        return permit_id in self._used_permits
 
     @property
     def _active_permit(self):
@@ -431,10 +506,10 @@ class PlanningCoordinator:
         return (self.request if self._selected.basis is None
                 else self._selected.basis.request)
 
-    def revise_request(self, request: PlanningRequest | SurfacePlanningRequest) -> None:
+    def revise_request(self, request: SurfacePlanningRequest) -> None:
         """Update the business request without touching the running producer."""
         previous = self.request
-        if (type(request) not in (PlanningRequest, SurfacePlanningRequest)
+        if (type(request) is not SurfacePlanningRequest
                 or previous is None or type(previous) is not type(request)
                 or request.world_session != previous.world_session
                 or request.goal_id != previous.goal_id
@@ -443,7 +518,159 @@ class PlanningCoordinator:
                     and (request.request_id == self._selected.basis.request.request_id
                          or request.goal_revision <= self._selected.basis.request.goal_revision))):
             raise ContractViolation("planning revision requires a newer same-world goal")
+        request = replace(request, route_costs=self._route_costs, cost_recipe=self._cost_recipe)
         self._request_ledger.accept(request)
+        self._observation_update = None
+
+    @property
+    def latest_route_costs(self) -> RouteCostSnapshot | None:
+        """Last published or validated returned table, with its original basis.
+
+        Availability does not imply freshness or agreement with the currently
+        published recipe. Readers must check the table's original evidence.
+        """
+        return self._latest_route_costs
+
+    def update_route_costs(self, snapshot: RouteCostSnapshot) -> bool:
+        """Publish costs without starting work; return whether (id, version) changed.
+
+        After the first begin, this is the only publication entry. Call it
+        before a goal revision to make its new search use the latest costs.
+        Existing in-flight requests keep their frozen snapshot.
+        """
+        if type(snapshot) is not RouteCostSnapshot:
+            raise ContractViolation("planning costs require a frozen route cost snapshot")
+        if cost_snapshot_identity(self._route_costs) == snapshot.identity:
+            return False
+        self._route_costs = snapshot
+        self._latest_route_costs = snapshot
+        self._cost_recipe = None
+        return True
+
+    def update_cost_recipe(self, recipe: RouteCostRecipe) -> bool:
+        """Publish preparation data; the worker builds it on the next request."""
+        if not isinstance(recipe, RouteCostRecipe):
+            raise ContractViolation("planning costs require a frozen recipe")
+        if self._cost_recipe is not None and self._cost_recipe.identity == recipe.identity:
+            return False
+        self._cost_recipe, self._route_costs = recipe, None
+        return True
+
+    def _published_cost_identity(self):
+        return cost_input_identity(self._route_costs, self._cost_recipe)
+
+    def _candidate_cost_current(self, candidate):
+        if candidate is None:
+            return None
+        if self._cost_recipe is not None:
+            return candidate.cost_recipe_identity == self._cost_recipe.identity
+        return (candidate.cost_snapshot_id, candidate.cost_snapshot_version) == (
+            (None, None) if self._route_costs is None else self._route_costs.identity)
+
+    def request_cost_replan(self) -> bool:
+        """Queue one replan after the current logical task and capacity release.
+
+        Updates coalesce while work is in flight. The incumbent route remains
+        with its current owner. No failure or goal revision is manufactured.
+        """
+        if self.request is None:
+            raise ContractViolation("cost replan requires an existing navigation request")
+        if (self._cost_replan_requested or (self._route_costs is None and self._cost_recipe is None)
+                or self._published_cost_identity() == cost_input_identity(
+                    self.request.route_costs, self.request.cost_recipe)):
+            return False
+        self._cost_replan_requested = True
+        return True
+
+    def begin_costs_only(self, request: SurfacePlanningRequest, frame: NavigationFrame,
+                         *, state_anchor: StateAnchor | None,
+                         remaining_damage_budget: TaskDamageBudget) -> bool:
+        """Prepare one table behind a business goal without changing that goal."""
+        if self.has_owned_work or self._cost_recipe is None:
+            return False
+        self._prune_work()
+        if len(self._works) >= 2:
+            return False
+        recipe_id, recipe_version = self._cost_recipe.identity
+        permit_id = f"{request.request_id}/costs/{recipe_id}/{recipe_version}"
+        if permit_id in self._used_permits:
+            return False
+        producer = replace(request, build_costs_only=True, work_identity=None,
+            cost_recipe=self._cost_recipe, route_costs=None)
+        self.begin(producer, frame,
+            permit=PlanningAttemptPermit(permit_id, self.task_id, request.goal_revision,
+                request.request_id, PlanningAttemptPermitKind.COST_UPDATE),
+            state_anchor=state_anchor, remaining_damage_budget=remaining_damage_budget)
+        return True
+
+    @property
+    def has_cost_work(self) -> bool:
+        return any(work.active and work.basis is not None
+            and work.basis.request.cost_recipe is not None for work in self._works)
+
+    @staticmethod
+    def _cost_update(update: PlanningUpdate, producer: SurfacePlanningRequest) -> PlanningUpdate:
+        failure = (None if update.failure is None else replace(update.failure,
+            world_session_id=producer.world_session, request_id=producer.request_id,
+            goal_revision=producer.goal_revision))
+        return replace(update, costs_only=True, request=producer,
+            world_session_id=producer.world_session, request_id=producer.request_id,
+            goal_revision=producer.goal_revision, failure=failure)
+
+    def advance_costs_only(self, frame: NavigationFrame, *,
+                           current_scope: AsyncComputationScope,
+                           state_anchor: StateAnchor | None,
+                           edge_probe: LandingEdgeProbe | None,
+                           remaining_damage_budget: TaskDamageBudget) -> PlanningUpdate:
+        """Consume a cost producer's table, retaining its original request evidence.
+
+        An existing combined preparation/search job may finish its computation,
+        but this call never admits its route or starts a goal-revision search.
+        """
+        self._remaining_accesses = self._snapshot_cells_per_step
+        self._discarded_result = False
+        self._poll_results()
+        update = None
+        for work in tuple(self._works):
+            if not (work.active and work.basis is not None
+                    and work.basis.request.cost_recipe is not None):
+                continue
+            self._selected = work
+            producer = work.basis.submitted_request or work.basis.request
+            update = self._cost_update(self._advance_work(frame,
+                current_scope=current_scope, state_anchor=state_anchor,
+                edge_probe=edge_probe, remaining_damage_budget=remaining_damage_budget,
+                table_only=True), producer)
+            if update.kind is not PlanningUpdateKind.RUNNING:
+                self._terminal_update = update
+                return update
+        if update is None:
+            raise ContractViolation("cost advancement requires active cost preparation")
+        return update
+
+    def _start_cost_replan(self, frame, state_anchor, remaining_damage_budget) -> None:
+        if not self._cost_replan_requested or self.has_owned_work:
+            return
+        if self.request.world_session != frame.session.value:
+            return
+        self._prune_work()
+        if len(self._works) >= 2:
+            return
+        start, _ = self._surface_for_body(frame)
+        if start is None:
+            return  # Keep the request pending until an anchor is available.
+        if self._published_cost_identity() == cost_input_identity(self.request.route_costs, self.request.cost_recipe):
+            self._cost_replan_requested = False
+            return
+        request = self._request_ledger.advance(self._request_id_prefix,
+            start=start, damage_budget=remaining_damage_budget, route_costs=self._route_costs,
+            cost_recipe=self._cost_recipe)
+        event = f"{request.request_id}/cost-update"
+        self.begin(request, frame,
+            permit=PlanningAttemptPermit(event, self.task_id, request.goal_revision,
+                event, PlanningAttemptPermitKind.COST_UPDATE),
+            state_anchor=state_anchor, remaining_damage_budget=remaining_damage_budget)
+        self._cost_replan_requested = False
 
     @property
     def attempt_id(self) -> str | None:
@@ -507,11 +734,23 @@ class PlanningCoordinator:
         return self._unidentified_results
 
     @property
-    def bridge_remaining(self) -> int:
-        return self._bridge_remaining
+    def terrain_ledger(self) -> TerrainLedger:
+        return self._terrain_ledger
 
     @property
-    def required_interaction(self) -> BridgeInteractionPlan | None:
+    def bridge_remaining(self) -> int:
+        return self._terrain_ledger.placement_remaining
+
+    @property
+    def mining_remaining(self) -> int:
+        return self._terrain_ledger.mining_remaining
+
+    @property
+    def recently_placed(self) -> frozenset[tuple[int, int, int]]:
+        return self._terrain_ledger.recently_placed
+
+    @property
+    def required_interaction(self) -> BridgeInteractionPlan | TerrainChangePlan | None:
         return self._required_interaction
 
     @property
@@ -592,6 +831,7 @@ class PlanningCoordinator:
         return summary
 
     def cancel_work(self, cause: str = "planning_cancelled") -> None:
+        self._cost_replan_requested = False
         self._deferred_failure = None
         self._terminal_failure_origin = None
         self._observation_update = None
@@ -624,10 +864,18 @@ class PlanningCoordinator:
         *,
         permit: PlanningAttemptPermit,
         remaining_damage_budget: TaskDamageBudget,
-    ) -> PlanningUpdate:
-        request = self._replacement_request(frame, remaining_damage_budget)
+    ) -> PlanningUpdate | PlanningStartRefusal:
+        request, missing = self._replacement_request(frame, remaining_damage_budget)
         if request is None:
-            return self._finish_failure("current_surface_unavailable")
+            delivered = self._terminal_update
+            if self.has_owned_work or (delivered is not None and delivered.route is not None):
+                self.cancel_work("planning_restart_refused")
+            assert self.request is not None
+            return PlanningStartRefusal(
+                self.request,
+                "start_surface_requires_information" if missing else "current_surface_unavailable",
+                missing_cells=missing,
+            )
         self.begin(
             request,
             frame,
@@ -649,7 +897,7 @@ class PlanningCoordinator:
         failure_id: str,
         remaining_damage_budget: TaskDamageBudget,
         permit: PlanningAttemptPermit | None = None,
-    ) -> PlanningUpdate:
+    ) -> PlanningUpdate | PlanningStartRefusal:
         require_identifier(failure_id, "planning retry failure id")
         if type(trigger) is not PlanningRetryTrigger:
             raise ContractViolation("planning retry trigger must be typed")
@@ -668,9 +916,17 @@ class PlanningCoordinator:
                 "local planning retry cannot consume a handoff permit"
             )
         registration = self._local_attempts.record(failure_id)
-        if registration.verdict is LocalAttemptVerdict.EXHAUSTED:
-            return self._finish_failure("planning_retry_exhausted")
         assert self.request is not None
+        if registration.verdict is LocalAttemptVerdict.EXHAUSTED:
+            attempt_id = self.attempt_id
+            delivered = self._terminal_update
+            # A retained route result identifies the attempt that produced it.
+            if attempt_id is not None and (self.has_owned_work or (
+                    delivered is not None and delivered.route is not None
+                    and delivered.attempt_id == attempt_id
+                    and delivered.request_id == self.request.request_id)):
+                return self._finish_failure("planning_retry_exhausted")
+            return PlanningStartRefusal(self.request, "planning_retry_exhausted")
         retry_permit = permit or PlanningAttemptPermit(
             f"{failure_id}/retry",
             self.task_id,
@@ -715,7 +971,8 @@ class PlanningCoordinator:
                 or current_scope != expected_scope
                 or current_scope.task_id != self.task_id
                 or current_scope.world_session_id != route.world_session
-                or self.has_owned_work
+                or any(work.active and (work.basis is None
+                       or work.basis.request.cost_recipe is None) for work in self._works)
                 or request.work_identity is not None
                 or route.work_identity is not None
                 or route.source_request_id != request.request_id
@@ -734,10 +991,169 @@ class PlanningCoordinator:
                 or self._required_interaction.requirement.interaction_id
                     != interaction_id):
             raise ContractViolation("planning has no matching interaction")
-        if self._bridge_remaining < 1:
-            raise ContractViolation("planning bridge budget is exhausted")
-        self._bridge_remaining -= 1
+        if self._confirmed_interaction_id == interaction_id:
+            return
+        requirement = self._required_interaction.requirement
+        if isinstance(requirement, RequiredBlockMining):
+            self._terrain_ledger.settle(interaction_id, "mining", None)
+        else:
+            self._terrain_ledger.settle(interaction_id, "placement", requirement.destination)
         self._confirmed_interaction_id = interaction_id
+
+    def observe_placement_inventory(self, spendable_blocks: int | None) -> None:
+        if spendable_blocks is not None and (type(spendable_blocks) is not int or spendable_blocks < 0):
+            raise ContractViolation("spendable placement block count must be nonnegative")
+        self._available_placement_blocks = spendable_blocks
+
+    def observe_mining_tools(self, hotbar_tools: tuple[str, ...]) -> None:
+        if hotbar_tools != self._hotbar_mining_tools:
+            self._hotbar_mining_tools = hotbar_tools
+            self._mining_inventory_paused = False
+
+    def reject_mining(self, interaction: TerrainChangePlan, frame: NavigationFrame, reason: str) -> None:
+        if reason in {"no_usable_mining_tool", "target_too_hard_for_tools"}:
+            self._mining_inventory_paused = True
+            return
+        requirement = interaction.requirement
+        node = interaction.work_node
+        work_face = (node.column_x, node.column_z, node.vertical_band, node.surface_index)
+        key = ('mine', work_face, requirement.target, requirement.face)
+        self._excluded_mining[key] = {
+            pos: self._block_fact(frame.world.cell(pos)) for pos in requirement.dependencies
+        }
+
+    @staticmethod
+    def _block_fact(fact):
+        return fact.knowledge, fact.block
+
+    def _effective_placement_budget(self) -> int:
+        remaining = self._terrain_ledger.placement_remaining
+        if (self._terrain_change_policy is not None and self._terrain_change_policy.placement is not None
+                and self._available_placement_blocks is not None):
+            return min(remaining, self._available_placement_blocks)
+        return remaining
+
+    def _effective_mining_budget(self) -> int:
+        policy = self._terrain_change_policy
+        if policy is None or self._mining_inventory_paused or self._hotbar_mining_tools == ():
+            return 0
+        return policy.effective_mining_budget(self._terrain_ledger.mining_remaining)
+
+    def _terrain_budget_available(self) -> bool:
+        return self._effective_placement_budget() > 0 or self._effective_mining_budget() > 0
+
+    def _plan_terrain_change(
+        self,
+        request: SurfacePlanningRequest,
+        snapshot: KnownMapSnapshot,
+        frame: NavigationFrame,
+        *,
+        max_cost_ticks: float | None = None,
+    ) -> BridgeInteractionPlan | TerrainChangePlan | None:
+        if self._terrain_change_policy is not None:
+            budget = self._effective_placement_budget()
+            dig_budget = self._effective_mining_budget()
+            if budget <= 0 and dig_budget <= 0:
+                return None
+            for key, facts in tuple(self._excluded_mining.items()):
+                if any(self._block_fact(frame.world.cell(p)) != fact for p, fact in facts.items()):
+                    del self._excluded_mining[key]
+            modes = self.capabilities.ground_modes
+            return plan_terrain_change_route(
+                snapshot,
+                request,
+                self.capabilities.ground,
+                self.capabilities.action_profiles,
+                self._terrain_change_policy,
+                budget,
+                remaining_mining_budget=dig_budget,
+                hotbar_tools=self._hotbar_mining_tools,
+                recently_placed=self.recently_placed,
+                excluded_mining=frozenset(self._excluded_mining),
+                ground_mode_profile=(
+                    None if modes is None else modes.require(MovementMode.WALK)
+                ),
+                max_cost_ticks=max_cost_ticks,
+                use_material_policy=True,
+            )
+        if self._bridge_policy is not None and max_cost_ticks is None:
+            return plan_next_bridge_interaction(
+                snapshot,
+                request,
+                replace(
+                    self._bridge_policy,
+                    maximum_blocks=min(
+                        self._bridge_policy.maximum_blocks,
+                        self._terrain_ledger.placement_remaining,
+                    ),
+                ),
+                ground_profile=self.capabilities.ground,
+                action_profiles=self.capabilities.action_profiles,
+            )
+        return None
+
+    def _begin_interaction_plan(
+        self,
+        request: SurfacePlanningRequest,
+        frame: NavigationFrame,
+        state_anchor: StateAnchor | None,
+        interaction: BridgeInteractionPlan | TerrainChangePlan,
+    ) -> PlanningUpdate:
+        self._required_interaction = interaction
+        if interaction.work_node == request.start:
+            if not self._record_admission(
+                AsyncAdmissionDisposition.APPLIED,
+                facts_valid=True,
+                identity_matched=True,
+            ):
+                return self._finish_failure("planning_timeout")
+            self._terminal_update = PlanningUpdate(
+                PlanningUpdateKind.REQUIRES_INTERACTION,
+                request.world_session,
+                self._selected.attempt_id,
+                request.request_id,
+                request.goal_revision,
+                "world_interaction_required",
+                request=request,
+                interaction=interaction,
+            )
+            self._complete_active_work("interaction_result_transferred")
+            return self._terminal_update
+        approach = replace(
+            request,
+            goal=interaction.work_node,
+            goal_state=None,
+            entry_physics_state=(
+                state_anchor.physics_state
+                if state_anchor is not None
+                and state_anchor.session == frame.session
+                else None
+            ),
+        )
+        if not self._record_admission(
+            AsyncAdmissionDisposition.APPLIED,
+            facts_valid=True,
+            identity_matched=True,
+        ):
+            return self._finish_failure("planning_timeout")
+        approach = self._begin_bridge_approach_work(approach)
+        submission = self._submit(
+            approach, self._selected.pipeline.snapshot, frame, state_anchor,
+            poll_result=False,
+        )
+        if submission is PlanningSubmissionStatus.BUSY:
+            self._interaction_approach_pending = True
+            return self._update(PlanningUpdateKind.RUNNING, "planner_capacity_wait")
+        if not submission:
+            return self._finish_failure(
+                "planning_timeout" if self._attempt_expired(frame)
+                else "interaction_work_submission_rejected"
+            )
+        self._interaction_approach_pending = True
+        return self._update(
+            PlanningUpdateKind.RUNNING,
+            "interaction_work_route_submitted",
+        )
 
     def interaction_was_confirmed(self, interaction_id: str) -> bool:
         require_identifier(interaction_id, "planning interaction identity")
@@ -761,7 +1177,7 @@ class PlanningCoordinator:
         if not progressed:
             return self._finish_failure("interaction_progress_not_fresh")
         self._local_attempts.reset()
-        request = self._replacement_request(frame, remaining_damage_budget)
+        request, _ = self._replacement_request(frame, remaining_damage_budget)
         if request is None:
             return self._finish_failure("current_surface_unavailable")
         self.begin(
@@ -783,9 +1199,30 @@ class PlanningCoordinator:
             "planning_interaction_confirmed",
         )
 
+    def permit_for_task_update(
+        self, request: SurfacePlanningRequest,
+    ) -> PlanningAttemptPermit | None:
+        """Issue a fresh task-update permit when this request needs new work."""
+        if any(work.active and work.basis is not None
+                and not work.basis.request.build_costs_only
+                and work.basis.request.request_id == request.request_id
+                and work.basis.request.goal_revision == request.goal_revision
+                for work in self._works):
+            return None
+        base = f"{request.request_id}/task-update"
+        permit_id = base
+        start = 1
+        while self._permit_was_consumed(permit_id):
+            start += 1
+            permit_id = f"{base}/start-{start}"
+        return PlanningAttemptPermit(
+            permit_id, self.task_id, request.goal_revision,
+            f"request/{request.request_id}", PlanningAttemptPermitKind.TASK_UPDATE,
+        )
+
     def begin(
         self,
-        request: PlanningRequest | SurfacePlanningRequest,
+        request: SurfacePlanningRequest,
         frame: NavigationFrame,
         *,
         permit: PlanningAttemptPermit,
@@ -793,7 +1230,7 @@ class PlanningCoordinator:
         remaining_damage_budget: TaskDamageBudget,
         _append: bool = False,
     ) -> None:
-        if type(request) not in (PlanningRequest, SurfacePlanningRequest):
+        if type(request) is not SurfacePlanningRequest:
             raise ContractViolation("planning begin requires a typed request")
         if type(frame) is not NavigationFrame:
             raise ContractViolation("planning begin requires a navigation frame")
@@ -811,6 +1248,17 @@ class PlanningCoordinator:
             raise ContractViolation("planning request belongs to another world")
         if len(self._used_permits) >= 4096:
             raise ContractViolation("planning permit ledger is full")
+        if self.request is None and self._route_costs is None and self._cost_recipe is None:
+            self._route_costs = request.route_costs
+            self._latest_route_costs = request.route_costs
+            self._cost_recipe = request.cost_recipe
+        request = replace(request, route_costs=self._route_costs, cost_recipe=self._cost_recipe)
+        # Retries advance request_id, but still belong to the same goal revision.
+        scope_goal = (request.world_session, request.goal_id, request.goal_revision)
+        if scope_goal != self._planning_scope_goal:
+            self._planning_scope_goal = scope_goal
+            self._planning_scope_expanded = False
+            self._planning_scope_failure_reason = None
         if not _append:
             self._deferred_failure = None
             self._terminal_failure_origin = None
@@ -820,7 +1268,9 @@ class PlanningCoordinator:
         if len(self._works) >= 2:
             # Accepted transport identities keep their slots until a real
             # receipt. Keep only the ledger's latest request while waiting.
-            self._request_ledger.accept(request)
+            # The incoming request can inherit an old producer identity through
+            # a goal revision. Waiting for capacity has not started that work.
+            self._request_ledger.accept(replace(request, work_identity=None))
             self._used_permits.add(permit.permit_id)
             self._terminal_update = None
             return
@@ -832,6 +1282,8 @@ class PlanningCoordinator:
             self._attempt_sequence + 1,
         )
         started_ns = self._clock()
+        if request.cost_recipe is not None:
+            request = replace(request, preparation_started_ns=started_ns)
         window = AsyncWorkWindow(
             self._movement_tick(frame),
             started_ns,
@@ -847,12 +1299,12 @@ class PlanningCoordinator:
         self._selected.lifecycle.begin(identity, window)
         self._selected.attempt_id = identity.key
         request = replace(request, work_identity=self._work_identity)
-        if type(request) is SurfacePlanningRequest:
-            request = replace(request, damage_budget=remaining_damage_budget)
+        request = replace(request, damage_budget=remaining_damage_budget)
         self._selected.basis = PlanningCalculationBasis(
             request, permit, self._bounds(request), identity, self.capabilities,
         )
-        self._request_ledger.accept(request)
+        if not request.build_costs_only or self.request is None:
+            self._request_ledger.accept(request)
         self._terminal_update = None
         self._required_interaction = None
         self._confirmed_interaction_id = None
@@ -883,14 +1335,22 @@ class PlanningCoordinator:
 
     def expire_at_observation(
         self, frame: NavigationFrame, *, remaining_damage_budget: TaskDamageBudget,
+        table_only: bool = False,
     ) -> PlanningUpdate | None:
         """Retire expired planning before the newly observed frame is reported."""
         if (not self._selected.active or self._boundary_update(frame) is not None
                 or not self._attempt_expired(frame)):
             return None
+        producer = self._submitted_request or self._calculation_request
+        table_only = table_only or producer.build_costs_only
         update = self._retry_or_fail(
             frame, RetryCause.PLANNING, "planning_timeout", remaining_damage_budget,
+            table_only=table_only,
         )
+        if table_only:
+            update = self._cost_update(update, producer)
+            if update.kind is not PlanningUpdateKind.RUNNING:
+                self._terminal_update = update
         if update.kind is PlanningUpdateKind.RUNNING:
             # Starting a retry is this observation's result. Do not advance
             # the new job again when propose consumes the same boundary.
@@ -1141,7 +1601,7 @@ class PlanningCoordinator:
         if self._pending_information_progress is None:
             raise ContractViolation("planning has no acquired information permit")
         blocker_key, observation_sequence = self._pending_information_progress
-        request = self._replacement_request(frame, remaining_damage_budget)
+        request, _ = self._replacement_request(frame, remaining_damage_budget)
         if request is None:
             return self._finish_failure("current_surface_unavailable")
         source = self._blocker_id(blocker_key)
@@ -1184,8 +1644,29 @@ class PlanningCoordinator:
         self._selected = selected
         self._prune_work()
 
+    def submit_route_comparison(self, snapshot, request) -> bool:
+        if self._route_comparison_id is not None:
+            return False
+        if not self._planner.submit_surface_snapshot(
+                snapshot, self.capabilities.ground, self.capabilities.action_profiles, request):
+            return False
+        self._route_comparison_id = request.request_id
+        return True
+
+    def take_route_comparison(self):
+        if self._route_comparison_id is None:
+            return None
+        self._poll_results()
+        result = self._route_comparison
+        if result is not None:
+            self._route_comparison_id = self._route_comparison = None
+        return result
+
     def _poll_results(self) -> None:
         for candidate in self._planner.poll_available():
+            if candidate.work_identity is None and candidate.request_id == self._route_comparison_id:
+                self._route_comparison = candidate
+                continue
             work = next((item for item in self._works
                 if candidate.work_identity is not None
                 and candidate.work_identity in (
@@ -1211,6 +1692,9 @@ class PlanningCoordinator:
 
     def _ensure_latest_work(self, frame, state_anchor, remaining_damage_budget) -> None:
         request = self.request
+        if any(work.active and work.basis is not None
+               and work.basis.request.build_costs_only for work in self._works):
+            return
         failure = self._current_deferred_failure()
         if failure is not None:
             return
@@ -1248,15 +1732,24 @@ class PlanningCoordinator:
         self, frame: NavigationFrame, *, current_scope: AsyncComputationScope,
         state_anchor: StateAnchor | None, edge_probe: LandingEdgeProbe | None,
         remaining_damage_budget: TaskDamageBudget,
+        connection_fallback_allowed: bool = False,
     ) -> PlanningUpdate:
         if type(current_scope) is not AsyncComputationScope:
             raise ContractViolation("planning advance requires current computation scope")
         if type(remaining_damage_budget) is not TaskDamageBudget:
             raise ContractViolation("planning advance requires a damage budget")
+        if any(work.active and work.basis is not None
+               and work.basis.request.build_costs_only for work in self._works):
+            return self.advance_costs_only(frame, current_scope=current_scope,
+                state_anchor=state_anchor, edge_probe=edge_probe,
+                remaining_damage_budget=remaining_damage_budget)
+        if self._cost_replan_requested and not self.has_owned_work:
+            self._poll_results()
+        self._start_cost_replan(frame, state_anchor, remaining_damage_budget)
         boundary = self._boundary_update(frame)
         if boundary is not None:
             return boundary
-        if self.request is None or self._selected.attempt_id is None:
+        if self.request is None:
             raise ContractViolation("planning advance has no active attempt")
         self._remaining_accesses = self._snapshot_cells_per_step
         self._discarded_result = False
@@ -1294,7 +1787,8 @@ class PlanningCoordinator:
             self._selected = work
             update = self._advance_work(frame, current_scope=current_scope,
                 state_anchor=state_anchor, edge_probe=edge_probe,
-                remaining_damage_budget=remaining_damage_budget)
+                remaining_damage_budget=remaining_damage_budget,
+                connection_fallback_allowed=connection_fallback_allowed)
             if update.kind is not PlanningUpdateKind.RUNNING:
                 return update
             if (self._selected is not work and self._selected.basis is not None
@@ -1331,6 +1825,8 @@ class PlanningCoordinator:
         state_anchor: StateAnchor | None,
         edge_probe: LandingEdgeProbe | None,
         remaining_damage_budget: TaskDamageBudget,
+        table_only: bool = False,
+        connection_fallback_allowed: bool = False,
     ) -> PlanningUpdate:
         request = self._calculation_request
         if request is None or self._selected.attempt_id is None:
@@ -1348,6 +1844,7 @@ class PlanningCoordinator:
             return self._retry_or_fail(
                 frame, RetryCause.PLANNING, "planning_timeout",
                 remaining_damage_budget,
+                table_only=table_only,
             )
 
         builder = self._selected.pipeline.builder
@@ -1373,6 +1870,7 @@ class PlanningCoordinator:
                     if progress.snapshot is None:
                         return self._finish_calculation_failure(
                             frame, "snapshot_missing_after_completion", remaining_damage_budget,
+                            table_only=table_only,
                         )
                     # Continue below and submit the completed snapshot.
                 else:
@@ -1391,6 +1889,7 @@ class PlanningCoordinator:
                             RetryCause.DEPENDENCY,
                             "snapshot_dependency_changed",
                             remaining_damage_budget,
+                            table_only=table_only,
                         )
                     self._selected.pipeline.builder = KnownMapSnapshotBuilder(
                         frame.world, self._selected.basis.bounds,
@@ -1403,39 +1902,53 @@ class PlanningCoordinator:
                 return self._update(PlanningUpdateKind.RUNNING, "snapshot_building")
             if progress.snapshot is None:
                 return self._finish_calculation_failure(
-                    frame, "snapshot_missing_after_completion", remaining_damage_budget)
-            if type(request) is PlanningRequest and progress.missing_cells:
-                return self._finish_calculation_failure(
-                    frame, "legacy_requires_complete_snapshot", remaining_damage_budget)
+                    frame, "snapshot_missing_after_completion", remaining_damage_budget,
+                    table_only=table_only)
             self._selected.pipeline.snapshot = progress.snapshot
             self._selected.pipeline.snapshot_request_id = request.request_id
             self._selected.pipeline.builder = None
+            if self._attempt_expired(frame):
+                return self._retry_or_fail(frame, RetryCause.PLANNING, "planning_timeout",
+                    remaining_damage_budget, table_only=table_only)
             submitted = self._submit(request, progress.snapshot, frame, state_anchor)
             if submitted is PlanningSubmissionStatus.BUSY:
                 return self._update(PlanningUpdateKind.RUNNING, "planner_capacity_wait")
             if not submitted:
+                if self._attempt_expired(frame):
+                    return self._retry_or_fail(frame, RetryCause.PLANNING, "planning_timeout",
+                        remaining_damage_budget, table_only=table_only)
                 return self._finish_calculation_failure(
-                    frame, "planner_submission_rejected", remaining_damage_budget)
+                    frame, "planner_submission_rejected", remaining_damage_budget,
+                    table_only=table_only)
 
         if (self._selected.pipeline.builder is None
                 and self._selected.pipeline.snapshot is not None
                 and self._selected.basis.submitted_request is None):
+            if self._attempt_expired(frame):
+                return self._retry_or_fail(frame, RetryCause.PLANNING, "planning_timeout",
+                    remaining_damage_budget, table_only=table_only)
             submitted = self._submit(request, self._selected.pipeline.snapshot, frame, state_anchor)
             if submitted is PlanningSubmissionStatus.BUSY:
                 return self._update(PlanningUpdateKind.RUNNING, "planner_capacity_wait")
             if not submitted:
+                if self._attempt_expired(frame):
+                    return self._retry_or_fail(frame, RetryCause.PLANNING, "planning_timeout",
+                        remaining_damage_budget, table_only=table_only)
                 return self._finish_calculation_failure(
-                    frame, "planner_submission_rejected", remaining_damage_budget)
+                    frame, "planner_submission_rejected", remaining_damage_budget,
+                    table_only=table_only)
         candidate = self._selected.candidate
         if candidate is None and not self._planner.is_alive():
             return self._retry_or_fail(
                 frame, RetryCause.PLANNING, "planner_worker_died",
                 remaining_damage_budget,
+                table_only=table_only,
             )
         if self._submission_expired(frame):
             return self._retry_or_fail(
                 frame, RetryCause.PLANNING, "planning_timeout",
                 remaining_damage_budget,
+                table_only=table_only,
             )
         if candidate is None:
             return self._update(PlanningUpdateKind.RUNNING,
@@ -1450,7 +1963,8 @@ class PlanningCoordinator:
                 or candidate.request_id != submitted_request.request_id
                 or candidate.goal_id != submitted_request.goal_id
                 or candidate.goal_revision != submitted_request.goal_revision
-                or candidate.world_session != submitted_request.world_session):
+                or candidate.world_session != submitted_request.world_session
+                or not candidate_costs_match(candidate, submitted_request)):
             if candidate.work_identity is None:
                 self._unidentified_results += 1
             else:
@@ -1474,6 +1988,12 @@ class PlanningCoordinator:
                 facts_valid=False,
                 identity_matched=True,
             )
+            if table_only or self._active_permit.kind is PlanningAttemptPermitKind.COST_UPDATE:
+                if not table_only and self._has_revised_request():
+                    return self._start_revised_request(frame, remaining_damage_budget)
+                return self._finish_failure(
+                    "planning_world_progressed" if basis_change is _BasisChange.PROGRESS
+                    else "route_dependencies_changed", candidate=candidate)
             if basis_change is _BasisChange.PROGRESS:
                 reason = (
                     "planning_information_updated"
@@ -1495,9 +2015,23 @@ class PlanningCoordinator:
             )
         # This candidate's actual fact basis has been checked against this view.
         candidate = replace(candidate, geometry_revision=frame.world.geometry_revision)
+        if candidate.route_costs is not None:
+            self._latest_route_costs = candidate.route_costs
+
+        if table_only or submitted_request.build_costs_only:
+            if (candidate.route_costs is not None and (table_only
+                    or candidate.status is SurfacePlanningStatus.COSTS_READY)):
+                if not self._record_admission(AsyncAdmissionDisposition.APPLIED,
+                        facts_valid=True, identity_matched=True):
+                    return self._finish_failure("planning_timeout", candidate=candidate)
+                self._terminal_update = self._update(PlanningUpdateKind.COSTS_READY,
+                    "costs_built", candidate=candidate)
+                self._complete_active_work("cost_table_result_transferred")
+                return self._terminal_update
+            return self._finish_failure(f"planning_{candidate.status.value}", candidate=candidate)
 
         if self._has_revised_request() and (
-                candidate.status not in {SurfacePlanningStatus.COMPLETE, PlanningStatus.COMPLETE}
+                candidate.status not in {SurfacePlanningStatus.COMPLETE}
                 or self._interaction_approach_pending):
             # Only a complete positive route may be checked for the current
             # goal. Old negative conclusions retain their original scope.
@@ -1505,9 +2039,55 @@ class PlanningCoordinator:
                                    facts_valid=True, identity_matched=True)
             return self._start_revised_request(frame, remaining_damage_budget)
 
-        if (type(candidate) is SurfaceRouteCandidate
-                and candidate.status is SurfacePlanningStatus.NO_KNOWN_ROUTE
-                and candidate.information_need is not None):
+        if (self._active_permit.kind is PlanningAttemptPermitKind.COST_UPDATE
+                and candidate.status is not SurfacePlanningStatus.COMPLETE):
+            # A comparison request produces a candidate, never information
+            # acquisition, world interactions or a failure-recovery chain.
+            self._record_admission(AsyncAdmissionDisposition.TERMINATED,
+                facts_valid=True, identity_matched=True)
+            return self._finish_failure(f"planning_{candidate.status.value}", candidate=candidate)
+
+        needs_information = (
+            type(candidate) is SurfaceRouteCandidate
+            and candidate.status in {SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                                     SurfacePlanningStatus.SCOPE_TOO_SMALL}
+            and candidate.information_need is not None
+        )
+        no_route = (
+            candidate.status in {
+                SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
+            }
+        )
+        terrain_change_ready = (
+            self._terrain_change_policy is not None
+            and (
+                self._planning_scope_expanded
+                or candidate.status is SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE
+            )
+            and candidate.status in {
+                SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
+                SurfacePlanningStatus.SCOPE_TOO_SMALL,
+            }
+        )
+        legacy_bridge_ready = no_route and self._bridge_policy is not None
+        if ((terrain_change_ready or legacy_bridge_ready)
+                and not self._interaction_approach_pending
+                and (not needs_information or self._effective_mining_budget() > 0)
+                and self._terrain_budget_available()
+                and type(request) is SurfacePlanningRequest
+                and type(candidate) is SurfaceRouteCandidate
+                and self._selected.pipeline.snapshot is not None
+                and self._selected.pipeline.snapshot_request_id == request.request_id):
+            interaction = self._plan_terrain_change(
+                request, self._selected.pipeline.snapshot, frame,
+            )
+            if interaction is not None:
+                return self._begin_interaction_plan(
+                    request, frame, state_anchor, interaction,
+                )
+        if needs_information:
             self._information_need = candidate.information_need
             self._information_offset = 0
             self._information_unavailable.clear()
@@ -1525,102 +2105,23 @@ class PlanningCoordinator:
             self._begin_information_work(frame, need)
             self._terminal_update = self._information_update(need)
             return self._terminal_update
-
-        no_route = (
-            candidate.status in {
-                SurfacePlanningStatus.NO_KNOWN_ROUTE,
-                SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
-            }
-            if type(candidate) is SurfaceRouteCandidate
-            else candidate.status in {
-                PlanningStatus.NO_KNOWN_ROUTE,
-                PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
-            }
-        )
         if no_route and self._interaction_approach_pending:
             return self._finish_failure("interaction_work_route_unavailable")
-        if (no_route
-                and self._bridge_policy is not None
-                and self._bridge_remaining > 0
-                and type(request) is SurfacePlanningRequest
-                and type(candidate) is SurfaceRouteCandidate
-                and self._selected.pipeline.snapshot is not None
-                and self._selected.pipeline.snapshot_request_id == request.request_id):
-            interaction = plan_next_bridge_interaction(
-                self._selected.pipeline.snapshot,
-                request,
-                replace(
-                    self._bridge_policy,
-                    maximum_blocks=min(
-                        self._bridge_policy.maximum_blocks,
-                        self._bridge_remaining,
-                    ),
-                ),
-            )
-            if interaction is not None:
-                self._required_interaction = interaction
-                if interaction.work_node == request.start:
-                    if not self._record_admission(
-                        AsyncAdmissionDisposition.APPLIED,
-                        facts_valid=True,
-                        identity_matched=True,
-                    ):
-                        return self._finish_failure("planning_timeout")
-                    self._terminal_update = PlanningUpdate(
-                        PlanningUpdateKind.REQUIRES_INTERACTION,
-                        request.world_session,
-                        self._selected.attempt_id,
-                        request.request_id,
-                        request.goal_revision,
-                        "world_interaction_required",
-                        request=request,
-                        interaction=interaction,
-                    )
-                    self._complete_active_work("interaction_result_transferred")
-                    return self._terminal_update
-                approach = replace(
-                    request,
-                    goal=interaction.work_node,
-                    goal_state=None,
-                    entry_physics_state=(
-                        state_anchor.physics_state
-                        if state_anchor is not None
-                        and state_anchor.session == frame.session
-                        else None
-                    ),
-                )
-                if not self._record_admission(
-                    AsyncAdmissionDisposition.APPLIED,
-                    facts_valid=True,
-                    identity_matched=True,
-                ):
-                    return self._finish_failure("planning_timeout")
-                approach = self._begin_bridge_approach_work(approach)
-                submission = self._submit(
-                    approach, self._selected.pipeline.snapshot, frame, state_anchor,
-                    poll_result=False,
-                )
-                if submission is PlanningSubmissionStatus.BUSY:
-                    self._interaction_approach_pending = True
-                    return self._update(PlanningUpdateKind.RUNNING, "planner_capacity_wait")
-                if not submission:
-                    return self._finish_failure(
-                        "interaction_work_submission_rejected"
-                    )
-                self._interaction_approach_pending = True
-                return self._update(
-                    PlanningUpdateKind.RUNNING,
-                    "interaction_work_route_submitted",
-                )
 
         status = candidate.status
-        complete = (
-            status is SurfacePlanningStatus.COMPLETE
-            if type(candidate) is SurfaceRouteCandidate
-            else status is PlanningStatus.COMPLETE
-        )
+        if status is SurfacePlanningStatus.NO_GRAPH_SEARCH_NEEDED:
+            if not self._record_admission(AsyncAdmissionDisposition.APPLIED,
+                    facts_valid=True, identity_matched=True):
+                return self._finish_failure("planning_timeout")
+            self._terminal_update = self._update(
+                PlanningUpdateKind.SAME_SUPPORT_GOAL, "same_support_local_goal",
+                candidate=candidate,
+            )
+            self._complete_active_work("local_goal_result_transferred")
+            return self._terminal_update
+        complete = status is SurfacePlanningStatus.COMPLETE
         if not complete:
-            if (status in {SurfacePlanningStatus.INTERNAL_ERROR, PlanningStatus.INTERNAL_ERROR}
+            if (status in {SurfacePlanningStatus.INTERNAL_ERROR}
                     and not self._planner.is_alive()):
                 self._record_admission(AsyncAdmissionDisposition.TERMINATED,
                     facts_valid=True, identity_matched=True)
@@ -1635,13 +2136,63 @@ class PlanningCoordinator:
                 status.value
                 if status in {
                     SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
-                    PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
                 }
                 else f"planning_{status.value}"
             )
+            if (not self._planning_scope_expanded
+                    and not self._interaction_approach_pending
+                    and status in {
+                        SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                        SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
+                        SurfacePlanningStatus.UNSUPPORTED,
+                        SurfacePlanningStatus.SCOPE_TOO_SMALL,
+                    }):
+                self._planning_scope_expanded = True
+                self._planning_scope_failure_reason = failure_reason
+                return self._retry_or_fail(
+                    frame, RetryCause.PLANNING, failure_reason,
+                    remaining_damage_budget,
+                )
+            if (self._planning_scope_expanded
+                    and self._planning_scope_failure_reason != "planning_scope_too_small"
+                    and status in {
+                        SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                        SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE,
+                        SurfacePlanningStatus.UNSUPPORTED,
+                    }):
+                assert self._planning_scope_failure_reason is not None
+                failure_reason = self._planning_scope_failure_reason
             return self._finish_failure(failure_reason)
         basis = self._selected.basis
         assert basis is not None and self.request is not None
+        if (not self._interaction_approach_pending
+                and self._terrain_change_policy is not None
+                and self._terrain_change_policy.allow_shortcut_over_detour
+                and self._terrain_budget_available()
+                and not self._has_revised_request()
+                and self._active_permit.kind is PlanningAttemptPermitKind.TASK_UPDATE
+                and type(request) is SurfacePlanningRequest
+                and type(candidate) is SurfaceRouteCandidate
+                and candidate.total_cost_ticks is not None
+                and self._selected.pipeline.snapshot is not None
+                and self._selected.pipeline.snapshot_request_id == request.request_id):
+            shortcut = self._plan_terrain_change(
+                request,
+                self._selected.pipeline.snapshot,
+                frame,
+                max_cost_ticks=float(candidate.total_cost_ticks),
+            )
+            if shortcut is not None:
+                return self._begin_interaction_plan(
+                    request, frame, state_anchor, shortcut,
+                )
+        from mc2p.motion_nav.flat_sprint import annotate_sprint_candidate
+        candidate = annotate_sprint_candidate(
+            candidate, submitted_request, frame, self.capabilities.ground_modes,
+            physics_state=(None if state_anchor is None else state_anchor.physics_state),
+        )
+        candidate = rescore_surface_candidate(candidate,
+            candidate.route_costs if submitted_request.cost_recipe is not None else submitted_request.route_costs)
         if not self._candidate_capabilities_current(candidate, state_anchor):
             self._record_admission(AsyncAdmissionDisposition.RECOMPUTE,
                 facts_valid=False, identity_matched=True)
@@ -1655,12 +2206,28 @@ class PlanningCoordinator:
             remaining_damage_budget=remaining_damage_budget,
             changed_cells=tuple(sorted(self._selected.pipeline.changed_cells)),
             edge_probe=edge_probe,
+            connection_fallback_allowed=(connection_fallback_allowed
+                and basis.permit.kind is PlanningAttemptPermitKind.TASK_UPDATE
+                and submitted_request.cost_recipe is None
+                and submitted_request.route_costs is None),
         )
         if admitted.status is not AdmissionStatus.ACCEPTED or admitted.route is None:
             if self._has_revised_request():
                 self._record_admission(AsyncAdmissionDisposition.RECOMPUTE,
                     facts_valid=False, identity_matched=True)
                 return self._start_revised_request(frame, remaining_damage_budget)
+            if self._active_permit.kind is PlanningAttemptPermitKind.COST_UPDATE:
+                self._record_admission(AsyncAdmissionDisposition.TERMINATED,
+                    facts_valid=False, identity_matched=True)
+                return self._finish_failure(admitted.reason.value, candidate=candidate,
+                                            admission_reason=admitted.reason)
+            if (self._planning_scope_expanded
+                    and admitted.status is AdmissionStatus.NEEDS_INFORMATION
+                    and not admitted.missing_cells):
+                self._record_admission(AsyncAdmissionDisposition.TERMINATED,
+                    facts_valid=False, identity_matched=True)
+                assert self._planning_scope_failure_reason is not None
+                return self._finish_failure(self._planning_scope_failure_reason)
             if (type(request) is SurfacePlanningRequest
                     and request.damage_budget != remaining_damage_budget
                     and admitted.reason in {
@@ -1671,18 +2238,22 @@ class PlanningCoordinator:
                     facts_valid=False, identity_matched=True)
                 return self._retry_or_fail(frame, RetryCause.PLANNING,
                     "damage_budget_changed_before_admission", remaining_damage_budget)
-            if admitted.reason is AdmissionReason.LANDING_VISUAL_EVIDENCE_MISSING:
+            if (admitted.missing_cells and (
+                    admitted.status is AdmissionStatus.NEEDS_INFORMATION
+                    or admitted.reason is AdmissionReason.LANDING_VISUAL_EVIDENCE_MISSING)):
                 snapshot = self._selected.pipeline.snapshot
                 assert snapshot is not None
+                landing = admitted.reason is AdmissionReason.LANDING_VISUAL_EVIDENCE_MISSING
                 blockers = tuple(
                     PlanningBlocker(
                         position,
                         PlanningBlockerKind.ACTION_PRECONDITION,
-                        "landing-visual-evidence",
+                        "landing-visual-evidence" if landing else "route-admission-knowledge",
                         PlanningFrontierKind.ACTION,
-                        f"landing:{request.request_id}",
+                        f"{'landing' if landing else 'admission'}:{request.request_id}",
                         PlanningFactRequirement(
-                            PlanningFactRequirementKind.LANDING_VISUAL_EVIDENCE,
+                            (PlanningFactRequirementKind.LANDING_VISUAL_EVIDENCE if landing
+                             else PlanningFactRequirementKind.CELL_KNOWLEDGE),
                             position,
                         ),
                     )
@@ -1714,10 +2285,10 @@ class PlanningCoordinator:
                 self._begin_information_work(frame, need)
                 self._terminal_update = self._update(
                     PlanningUpdateKind.NEEDS_INFORMATION,
-                    admitted.reason.value,
+                    admitted.reason.value if landing else "no_known_route_requires_information",
                     information_need=need,
                     landing_probe_cell=(admitted.missing_cells[0]
-                                        if len(admitted.missing_cells) == 1 else None),
+                                        if landing and len(admitted.missing_cells) == 1 else None),
                 )
                 return self._terminal_update
             if admitted.reason is AdmissionReason.ROUTE_DEPENDENCIES_CHANGED:
@@ -1737,7 +2308,7 @@ class PlanningCoordinator:
                 facts_valid=False,
                 identity_matched=True,
             )
-            return self._finish_failure(admitted.reason.value)
+            return self._finish_failure(admitted.reason.value, admission_reason=admitted.reason)
         if self._attempt_expired(frame):
             return self._retry_or_fail(frame, RetryCause.PLANNING, "planning_timeout", remaining_damage_budget)
         if not self._record_admission(
@@ -1752,6 +2323,7 @@ class PlanningCoordinator:
              if self._interaction_approach_pending else "route_admitted"),
             route=admitted.route,
             interaction=self._required_interaction,
+            candidate=candidate,
         )
         self._complete_active_work("route_result_transferred")
         return self._terminal_update
@@ -1761,8 +2333,7 @@ class PlanningCoordinator:
         assert basis is not None
         if basis.capabilities != self.capabilities:
             return False
-        profiles = (self.capabilities.ground, self.capabilities.step,
-                    self.capabilities.jump_up, *self.capabilities.air)
+        profiles = (self.capabilities.ground, *self.capabilities.action_profiles.all_profiles())
         if self.capabilities.ground_modes is not None:
             profiles += tuple(profile.motion for profile in self.capabilities.ground_modes.modes.values())
         available = {(profile.environment_id, profile.profile_id) for profile in profiles}
@@ -1910,40 +2481,32 @@ class PlanningCoordinator:
     def _submit(self, request, snapshot, frame, state_anchor, *, poll_result=True):
         assert self._selected.basis is not None
         capabilities = self._selected.basis.capabilities
-        if type(request) is SurfacePlanningRequest:
-            planning_request = replace(
-                request,
-                entry_physics_state=(
-                    state_anchor.physics_state
-                    if state_anchor is not None and state_anchor.session == frame.session
-                    else None
-                ),
-            )
-            mode = (
-                None if capabilities.ground_modes is None
-                else capabilities.ground_modes.require(MovementMode.WALK)
-            )
-            submitted = self._planner.submit_surface_snapshot(
-                snapshot,
-                capabilities.ground,
-                capabilities.step,
-                planning_request,
-                capabilities.jump_up,
-                air_profiles=capabilities.air,
-                ground_mode_profile=mode,
-            )
-        else:
-            submitted = self._planner.submit_snapshot(
-                snapshot,
-                capabilities.ground,
-                request,
-                capabilities.jump_up,
-            )
+        planning_seconds = request.maximum_planning_seconds
+        if request.cost_recipe is None:
+            assert self._work_window is not None
+            planning_seconds = min(planning_seconds,
+                (self._work_window.deadline_monotonic_ns - self._clock()) / 1e9)
+            if planning_seconds <= 0:
+                return False
+        planning_request = replace(
+            request,
+            maximum_planning_seconds=planning_seconds,
+            entry_physics_state=(
+                state_anchor.physics_state
+                if state_anchor is not None and state_anchor.session == frame.session
+                else None
+            ),
+        )
+        mode = (
+            None if capabilities.ground_modes is None
+            else capabilities.ground_modes.require(MovementMode.WALK)
+        )
+        submitted = self._planner.submit_surface_snapshot(snapshot, capabilities.ground, capabilities.action_profiles, planning_request, ground_mode_profile=mode)
         if submitted:
             self._selected.receipt_identity = request.work_identity
             self._selected.basis = replace(
                 self._selected.basis,
-                submitted_request=(planning_request if type(request) is SurfacePlanningRequest else request),
+                submitted_request=planning_request,
             )
             now = self._clock()
             self._selected.pipeline.submitted_request_id = request.request_id
@@ -2037,7 +2600,7 @@ class PlanningCoordinator:
             return None
         if snapshot.world.geometry_revision == frame.world.geometry_revision:
             return None
-        complete = candidate.status in {SurfacePlanningStatus.COMPLETE, PlanningStatus.COMPLETE}
+        complete = candidate.status in {SurfacePlanningStatus.COMPLETE}
         if self._selected.basis_scan_revision != frame.world.geometry_revision:
             changes = frame.world.changes_since(snapshot.world.geometry_revision)
             dependencies = set(candidate.dependencies) if complete else set()
@@ -2130,7 +2693,7 @@ class PlanningCoordinator:
         if not progressed:
             return self._finish_failure("planning_progress_not_fresh")
         self._local_attempts.reset()
-        request = self._replacement_request(frame, remaining_damage_budget)
+        request, _ = self._replacement_request(frame, remaining_damage_budget)
         if request is None:
             return self._finish_failure("current_surface_unavailable")
         self.begin(
@@ -2149,48 +2712,71 @@ class PlanningCoordinator:
         return self._update(PlanningUpdateKind.RUNNING, reason)
 
     def _bounds(self, request) -> KnownMapBounds:
-        if type(request) is SurfacePlanningRequest:
-            start_x, start_z, start_y = (
-                request.start.column_x,
-                request.start.column_z,
-                request.start.vertical_band,
-            )
-            goal_x, goal_z, goal_y = (
-                request.goal.column_x,
-                request.goal.column_z,
-                request.goal.vertical_band,
-            )
-        else:
-            start_x, start_y, start_z = request.start
-            goal_x, goal_y, goal_z = request.goal
+        bounds = self._route_bounds(request)
+        if request.cost_recipe is None:
+            return bounds
+        x0, x1, y0, y1, z0, z1 = request.cost_recipe.geometry_coverage
+        return replace(bounds, min_x=min(bounds.min_x, x0), max_x=max(bounds.max_x, x1),
+            min_feet_y=min(bounds.min_feet_y, y0), max_feet_y=max(bounds.max_feet_y, y1),
+            min_z=min(bounds.min_z, z0), max_z=max(bounds.max_z, z1))
+
+    def _route_bounds(self, request) -> KnownMapBounds:
+        start_x, start_z, start_y = (
+            request.start.column_x,
+            request.start.column_z,
+            request.start.vertical_band,
+        )
+        goal_x, goal_z, goal_y = (
+            request.goal.column_x,
+            request.goal.column_z,
+            request.goal.vertical_band,
+        )
+        min_x, max_x = min(start_x, goal_x), max(start_x, goal_x)
+        min_z, max_z = min(start_z, goal_z), max(start_z, goal_z)
+        if request.scope_columns is not None:
+            hint_min_x, hint_max_x, hint_min_z, hint_max_z = request.scope_columns
+            min_x, max_x = min(min_x, hint_min_x), max(max_x, hint_max_x)
+            min_z, max_z = min(min_z, hint_min_z), max(max_z, hint_max_z)
         extra_top = max((
             math.ceil(max(
                 (point[1] for point in profile.reference_positions),
                 default=0.0,
             ))
-            for profile in self.capabilities.air
+            for profile in self.capabilities.action_profiles.all_profiles() if type(profile) is AirMotionProfile
         ), default=0)
+        if self._planning_scope_expanded:
+            return KnownMapBounds(
+                min_x - _EXPANDED_PLANNING_MARGIN_CELLS,
+                max_x + _EXPANDED_PLANNING_MARGIN_CELLS,
+                min(start_y, goal_y) - _EXPANDED_PLANNING_VERTICAL_MARGIN_CELLS,
+                max(start_y, goal_y) + _EXPANDED_PLANNING_VERTICAL_MARGIN_CELLS,
+                min_z - _EXPANDED_PLANNING_MARGIN_CELLS,
+                max_z + _EXPANDED_PLANNING_MARGIN_CELLS,
+                True,
+                max(0, extra_top),
+            )
         margin = self._planning_margin
         return KnownMapBounds(
-            min(start_x, goal_x) - margin,
-            max(start_x, goal_x) + margin,
+            min_x - margin,
+            max_x + margin,
             min(start_y, goal_y),
             max(start_y, goal_y),
-            min(start_z, goal_z) - margin,
-            max(start_z, goal_z) + margin,
+            min_z - margin,
+            max_z + margin,
             True,
             max(0, extra_top),
         )
 
     def _update(
         self, kind, reason, *, route=None, information_need=None,
-        interaction=None, landing_probe_cell=None,
+        interaction=None, landing_probe_cell=None, candidate=None,
     ):
-        assert self.request is not None and self._selected.attempt_id is not None
+        assert self.request is not None
         return PlanningUpdate(
             kind,
             self.request.world_session,
-            self._selected.attempt_id,
+            (None if kind is PlanningUpdateKind.RUNNING
+                and reason == "planning_capacity_wait" else self._selected.attempt_id),
             self.request.request_id,
             self.request.goal_revision,
             reason,
@@ -2199,11 +2785,14 @@ class PlanningCoordinator:
             information_need=information_need,
             interaction=interaction,
             landing_probe_cell=landing_probe_cell,
+            candidate=candidate,
+            cost_snapshot_current=self._candidate_cost_current(candidate),
             information_identity=(self._work_identity
                                   if kind is PlanningUpdateKind.NEEDS_INFORMATION else None),
         )
 
-    def _failure_update(self, failure_reason: str, reason: str | None):
+    def _failure_update(self, failure_reason: str, reason: str | None, *, candidate=None,
+                        admission_reason: AdmissionReason | None = None):
         assert self.request is not None and self._selected.attempt_id is not None
         return PlanningUpdate(
             PlanningUpdateKind.FAILED,
@@ -2215,7 +2804,9 @@ class PlanningCoordinator:
             request=self.request,
             failure=PlanningFailure(failure_reason, self.request.world_session,
                                     self._selected.attempt_id, self.request.request_id,
-                                    self.request.goal_revision),
+                                    self.request.goal_revision, admission_reason),
+            candidate=candidate,
+            cost_snapshot_current=self._candidate_cost_current(candidate),
         )
     def _current_deferred_failure(self) -> PlanningUpdate | None:
         deferred = self._deferred_failure
@@ -2230,25 +2821,30 @@ class PlanningCoordinator:
             return None
         return update
 
-    def _finish_failure(self, failure_reason: str, *, reason: str | None = None):
+    def _finish_failure(self, failure_reason: str, *, reason: str | None = None, candidate=None,
+                        admission_reason: AdmissionReason | None = None):
         if self._work_identity is not None and any(
                 work is not self._selected and work.active
                 and work.lifecycle.identity.scope == self._request_ledger.current_computation_scope
                 and not work.lifecycle.window.expired(self._clock())
                 for work in self._works):
             self._deferred_failure = (self._selected.basis or self._work_identity,
-                self._failure_update(failure_reason, reason))
+                self._failure_update(failure_reason, reason, candidate=candidate,
+                                     admission_reason=admission_reason))
             self._retire_active_identity("planning_work_failed_waiting_for_alternative")
             self._terminal_update = None
             return self._update(PlanningUpdateKind.RUNNING, "planning_waits_for_other_work")
-        return self._finish_task_failure(failure_reason, reason=reason)
+        return self._finish_task_failure(failure_reason, reason=reason, candidate=candidate,
+                                         admission_reason=admission_reason)
 
-    def _finish_task_failure(self, failure_reason: str, *, reason: str | None = None):
+    def _finish_task_failure(self, failure_reason: str, *, reason: str | None = None, candidate=None,
+                            admission_reason: AdmissionReason | None = None):
         self._selected.pipeline.clear()
         self._terminal_failure_origin = (self._selected.basis or self._work_identity
             or next((identity for identity in self._known_work_windows
                 if identity.key == self._selected.attempt_id), None))
-        self._terminal_update = self._failure_update(failure_reason, reason)
+        self._terminal_update = self._failure_update(failure_reason, reason, candidate=candidate,
+                                                     admission_reason=admission_reason)
         self._complete_active_work("planning_failed")
         return self._terminal_update
 
@@ -2258,8 +2854,12 @@ class PlanningCoordinator:
         cause: RetryCause,
         failure_reason: str,
         remaining_damage_budget: TaskDamageBudget,
+        table_only: bool = False,
     ) -> PlanningUpdate:
         assert self._selected.attempt_id is not None and self.request is not None
+        if table_only or (self._active_permit is not None
+                and self._active_permit.kind is PlanningAttemptPermitKind.COST_UPDATE):
+            return self._finish_failure(failure_reason)
         if cause is RetryCause.DEPENDENCY:
             self._request_ledger.invalidate_computation(ComputationInvalidationCause.BASIS_INVALIDATED)
         if self._has_revised_request():
@@ -2276,9 +2876,11 @@ class PlanningCoordinator:
             return self._finish_failure(
                 f"{failure_reason}_retry_exhausted",
             )
-        request = self._replacement_request(frame, remaining_damage_budget)
+        previous_basis = self._selected.basis
+        snapshot = (self._selected.pipeline.snapshot
+            if cause is RetryCause.PLANNING and failure_reason == "planning_timeout" else None)
+        request, missing = self._replacement_request(frame, remaining_damage_budget)
         if request is None:
-            _, missing = self._surface_for_body(frame)
             return self._finish_failure(
                 "current_surface_requires_information"
                 if missing else "current_surface_unavailable"
@@ -2292,10 +2894,26 @@ class PlanningCoordinator:
                 request.goal_revision,
                 failed_attempt,
                 PlanningAttemptPermitKind.RETRY,
+                # Local retries still belong to the recovery that already
+                # paid for this successor, even if its candidate is refused.
+                recovery_identity=(None if self._active_permit is None else
+                                   self._active_permit.recovery_identity),
             ),
             state_anchor=None,
             remaining_damage_budget=remaining_damage_budget,
         )
+        basis = self._selected.basis
+        if (snapshot is not None and previous_basis is not None and basis is not None
+                and basis.request.request_id == request.request_id
+                and (previous_basis.request.goal_id, previous_basis.request.goal_revision)
+                    == (request.goal_id, request.goal_revision)
+                and snapshot.world.session == frame.session
+                and snapshot.world.geometry_revision == frame.world.geometry_revision
+                and previous_basis.bounds == basis.bounds):
+            # Transfer this attempt's immutable facts, not its result or identity.
+            self._selected.pipeline.builder = None
+            self._selected.pipeline.snapshot = snapshot
+            self._selected.pipeline.snapshot_request_id = request.request_id
         return self._update(
             PlanningUpdateKind.RUNNING,
             f"{failure_reason}_retry_started",
@@ -2305,8 +2923,8 @@ class PlanningCoordinator:
         return (self._selected.basis is not None and self.request is not None
                 and self.request.request_id != self._selected.basis.request.request_id)
 
-    def _finish_calculation_failure(self, frame, reason, remaining_damage_budget):
-        if self._has_revised_request():
+    def _finish_calculation_failure(self, frame, reason, remaining_damage_budget, *, table_only=False):
+        if not table_only and self._has_revised_request():
             return self._start_revised_request(frame, remaining_damage_budget)
         return self._finish_failure(reason)
 
@@ -2321,23 +2939,19 @@ class PlanningCoordinator:
         self,
         frame: NavigationFrame,
         remaining_damage_budget: TaskDamageBudget,
-    ) -> PlanningRequest | SurfacePlanningRequest | None:
+    ) -> tuple[SurfacePlanningRequest | None, tuple[tuple[int, int, int], ...]]:
         assert self.request is not None
-        request = self.request
-        if type(request) is SurfacePlanningRequest:
-            start, _ = self._surface_for_body(frame)
-            if start is None:
-                return None
-            return self._request_ledger.advance(
-                self._request_id_prefix,
-                start=start,
-                damage_budget=remaining_damage_budget,
-            )
-        x, y, z = frame.body.position
-        return self._request_ledger.advance(
+        start, missing = self._surface_for_body(frame)
+        if start is None:
+            return None, tuple(missing)
+        request = self._request_ledger.advance(
             self._request_id_prefix,
-            start=(math.floor(x), math.floor(y), math.floor(z)),
+            start=start,
+            damage_budget=remaining_damage_budget,
+            route_costs=self._route_costs,
+            cost_recipe=self._cost_recipe,
         )
+        return request, ()
 
     def _selected_information_batch(self) -> PlanningInformationNeed:
         assert self._information_need is not None
@@ -2374,38 +2988,9 @@ class PlanningCoordinator:
     def _surface_for_body(
         frame: NavigationFrame,
     ) -> tuple[SurfaceNodeId | None, tuple[tuple[int, int, int], ...]]:
-        x, y, z = frame.body.position
-        body = frame.body.body_box
-        max_x = math.floor(math.nextafter(body.max_x, -math.inf))
-        max_z = math.floor(math.nextafter(body.max_z, -math.inf))
-        candidates = []
-        missing: set[tuple[int, int, int]] = set()
-        for column_x in range(math.floor(body.min_x), max_x + 1):
-            for column_z in range(math.floor(body.min_z), max_z + 1):
-                result = query_support_surfaces(
-                    frame.world, column_x, column_z, y - 1.0, y + 1.0,
-                )
-                missing.update(result.missing_cells)
-                for surface in result.surfaces:
-                    region = surface.region
-                    if (min(body.max_x, region.max_x)
-                            > max(body.min_x, region.min_x) + 1.0e-9
-                            and min(body.max_z, region.max_z)
-                            > max(body.min_z, region.min_z) + 1.0e-9):
-                        candidates.append(surface)
-        if not candidates:
-            return None, tuple(sorted(missing))
-        return min(
-            candidates,
-            key=lambda surface: (
-                abs(surface.position[1] - body.min_y),
-                math.hypot(
-                    surface.position[0] - x,
-                    surface.position[2] - z,
-                ),
-                surface.node_id,
-            ),
-        ).node_id, tuple(sorted(missing))
+        return surface_for_body(
+            frame.world, frame.body, allow_thin_snow=True,
+        )
 
     @staticmethod
     def _movement_tick(frame: NavigationFrame) -> int:

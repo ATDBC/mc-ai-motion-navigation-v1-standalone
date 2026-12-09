@@ -8,7 +8,7 @@ from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
 from mc2p.skills.fixed_melee import CombatTargetV1
 from mc2p.skills.moving_melee_driver import MovingMeleeDriver
 from tests.navigation_session_fixtures import FakeNavigationSession
-from tests.test_fixed_melee_driver import MeleeBackend, TRACK
+from tests.melee_backend_fixtures import MeleeBackend, TRACK
 from tests.test_player_runtime import _RecordingTrace
 
 

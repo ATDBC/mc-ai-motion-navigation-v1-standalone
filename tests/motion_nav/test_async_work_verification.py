@@ -48,15 +48,24 @@ class AsyncWorkVerificationTests(unittest.TestCase):
         self.assertEqual(owner.async_diagnostics, before)
 
     def test_calculator_body_stop_matrix_and_normal_placement(self):
-        from tests.sim.async_work_sequences import run_placement_sequence
-        for mode in ("complete", "failed", "cancelled"):
-            for body in ("inertia", "pending", "air"):
-                for repeats in (1, 3):
-                    with self.subTest(mode=mode, body=body, repeats=repeats):
-                        result = run_placement_sequence(1, mode=mode, body=body, repeated=repeats)
-                        self.assertTrue(result["passed"], {k:v for k,v in result.items() if k != "trace"})
-        normal = run_placement_sequence(1, mode="normal")
-        self.assertTrue(normal["passed"], normal["trace"][-1])
+        from tests.sim import async_work_sequences
+        seed_memory = async_work_sequences.seed_memory
+        def seed_placement_workspace(runtime, scene):
+            # The body/confirmation matrix preloads its complete planning retry
+            # scope while retaining the corridor's physical blocks and floor.
+            (x0, x1), (y0, y1), (z0, z1) = scene.volume
+            return seed_memory(runtime, replace(scene, volume=(
+                (x0-8, x1+8), (y0-4, y1+4), (z0-8, z1+8))))
+        with patch.object(async_work_sequences, 'seed_memory', seed_placement_workspace):
+            for mode in ("complete", "failed", "cancelled"):
+                for body in ("inertia", "pending", "air"):
+                    for repeats in (1, 3):
+                        with self.subTest(mode=mode, body=body, repeats=repeats):
+                            result = async_work_sequences.run_placement_sequence(
+                                1, mode=mode, body=body, repeated=repeats)
+                            self.assertTrue(result["passed"], {k:v for k,v in result.items() if k != "trace"})
+            normal = async_work_sequences.run_placement_sequence(1, mode="normal")
+            self.assertTrue(normal["passed"], normal["trace"][-1])
 
     def test_fixed_fabric_helper_drains_body_after_business_completion(self):
         from tests.sim.async_work_sequences import placement_fixture

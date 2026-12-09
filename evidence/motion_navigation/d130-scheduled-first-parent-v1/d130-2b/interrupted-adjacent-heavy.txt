@@ -1,0 +1,4 @@
+classification=TOOL_RUN_INTERRUPTED
+command=python -m unittest tests.motion_nav.test_d121_handoff_execution tests.motion_nav.test_d122_formal_timing tests.motion_nav.test_route_admission tests.motion_nav.test_d116_semantic_dependency_handoff
+reason=selected historical timing modules exceeded the bounded representative-run budget; stopped without a result
+product_conclusion=none

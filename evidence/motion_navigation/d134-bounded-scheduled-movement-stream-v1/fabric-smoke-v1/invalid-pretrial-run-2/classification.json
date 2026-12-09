@@ -1,0 +1,39 @@
+{
+  "anchor_tick": 26,
+  "artifact_run": "20261023T184903129161Z-da04c190",
+  "call_chain": [
+    "run_d130_fabric_runtime",
+    "FabricScheduledTrial",
+    "run_scheduled_trial.dispatch_and_run",
+    "FabricScheduledTrial._driver_tick",
+    "RuntimeNavigationDriver.prepare_proposals",
+    "NavigationSession.propose",
+    "contract_stop_proposal"
+  ],
+  "counts_as_attempt": false,
+  "observed": {
+    "first_stream_request": null,
+    "negotiated_action_schema": "mc2p.client_action.v3",
+    "runner_terminal": "fixture/parent_not_applied",
+    "runtime_ledger_action_timing_v3": true,
+    "session_reason_at_first_stream_opportunity": "navigation_internal_contract_failure"
+  },
+  "repair": {
+    "constant": "FORMAL_SCHEDULED_STREAM_WINDOW_NS",
+    "movement_or_proof_changed": false,
+    "owner_deadline_ns": 3000000000,
+    "production_runtime_changed": false,
+    "targeted_tests": "21/21"
+  },
+  "root_cause": {
+    "before_owner_deadline_ns": 1000000000,
+    "component_reference_window_ns": 3000000000,
+    "file": "scripts/d130_scheduled_trial.py",
+    "required_stream_shape": "26 main ticks plus 9 safe-default ticks (1.75 s owner budget)",
+    "scope": "FabricScheduledTrial fixture only"
+  },
+  "scheduled_tick": 38,
+  "schema": "mc2p.d134-invalid-pretrial.v1",
+  "status": "INVALID_PRETRIAL_RUN",
+  "subtype": "fixture/owner-deadline-window"
+}

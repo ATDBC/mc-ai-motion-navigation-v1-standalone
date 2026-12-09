@@ -25,6 +25,7 @@ _GROUP_SOURCES = frozenset(
         "client_screen_handler",
         "client_perception_filtered",
         "client_registered_entity",
+        "server_attack_target",
     }
 )
 _GAME_MODES = frozenset({"survival", "creative", "adventure", "spectator"})
@@ -123,6 +124,7 @@ class ItemStackV2:
     max_damage: int
     damageable: bool
     custom_name: str | None
+    charged_projectile_count: int = field(default=0, metadata={"omit_trace_default": True})
 
     def __post_init__(self) -> None:
         _require_bool(self.empty, "item empty")
@@ -133,6 +135,9 @@ class ItemStackV2:
             ("item max damage", self.max_damage),
         ):
             require_nonnegative_int(value, name)
+        require_nonnegative_int(self.charged_projectile_count, "charged projectile count")
+        if self.charged_projectile_count and (self.empty or self.item_id != "minecraft:crossbow"):
+            raise ContractViolation("charged projectiles require a crossbow")
         if self.empty:
             if (
                 self.item_id is not None
@@ -587,8 +592,34 @@ class VisibleItemV2:
             require_identifier(self.item_id, "visible item id")
 
 
+def _validate_entity_use_and_swell(entity_type: str, using_item: bool,
+        active_hand: str | None, direction: int | None, progress: float | None,
+        charged: bool | None) -> None:
+    _require_bool(using_item, "entity using item")
+    if (active_hand is not None
+            and (type(active_hand) is not str or active_hand not in ("main_hand", "off_hand"))
+            or using_item != (active_hand is not None)):
+        raise ContractViolation("entity active hand must identify the item in use")
+    if entity_type != "minecraft:creeper" and any(
+            value is not None for value in (direction, progress, charged)):
+        raise ContractViolation("only creepers carry swell and charge state")
+    if direction is not None and (type(direction) is not int or direction not in (-1, 1)):
+        raise ContractViolation("creeper swell direction must be -1 or +1")
+    if progress is not None:
+        require_finite(progress, "creeper swell progress")
+        if progress < 0:
+            raise ContractViolation("creeper swell progress must be nonnegative")
+    if charged is not None:
+        _require_bool(charged, "creeper charged")
+
+
 @dataclass(frozen=True, slots=True)
 class VisibleEntityV2:
+    """Visible client entity facts.
+
+    Creeper swell progress is the renderer's local interpolation at tick delta
+    1.0, nominally 0..1. It can lag the server and can exceed 1 near full swell.
+    """
     track_id: str
     entity_type: str
     display_name: str | None
@@ -601,6 +632,11 @@ class VisibleEntityV2:
     is_on_ground: bool
     equipment: tuple[tuple[str, VisibleItemV2], ...]
     hurt_animation_ticks: int | None = None
+    using_item: bool = field(default=False, metadata={"omit_trace_default": True})
+    active_hand: str | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_swell_direction: int | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_swell_progress: float | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_charged: bool | None = field(default=None, metadata={"omit_trace_default": True})
 
     def __post_init__(self) -> None:
         require_identifier(self.track_id, "entity track id")
@@ -615,6 +651,10 @@ class VisibleEntityV2:
         if self.pose not in _POSES:
             raise ContractViolation("entity pose is invalid")
         _require_bool(self.is_on_ground, "entity on ground")
+        _validate_entity_use_and_swell(
+            self.entity_type, self.using_item, self.active_hand, self.creeper_swell_direction,
+            self.creeper_swell_progress, self.creeper_charged,
+        )
         if self.hurt_animation_ticks is not None:
             if (type(self.hurt_animation_ticks) is not int
                     or not 0 <= self.hurt_animation_ticks <= 20):

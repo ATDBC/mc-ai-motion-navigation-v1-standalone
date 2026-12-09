@@ -1,4 +1,6 @@
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from mc2p.motion_nav.async_work import AsyncComputationScope
 from dataclasses import replace
 import math
@@ -119,13 +121,13 @@ class ContinuousDescentTests(unittest.TestCase):
                 keep_moving=False):
         from mc2p.motion_nav.motion_solver import (
             AirTransitionSolveRequest, DEFAULT_AIR_TRANSITION_POLICIES,
-            LandingRegion, MotionSolveKind,
+            LandingRegion,
         )
 
         target_z = math.floor(anchor.physics_state.position[2]) + 1
         target_y = anchor.physics_state.position[1] - height
         return AirTransitionSolveRequest(
-            MotionSolveKind.CONTROLLED_DROP,
+            'controlled_drop',
             (0, 1),
             LandingRegion(.3, .7, target_z + .3, target_z + .7, target_y),
             CandidateExecutionWindow(
@@ -138,7 +140,7 @@ class ContinuousDescentTests(unittest.TestCase):
             exit_direction=(0, 1) if keep_moving else None,
             exit_motion_ticks=1 if keep_moving else 0,
             policy=DEFAULT_AIR_TRANSITION_POLICIES[
-                MotionSolveKind.CONTROLLED_DROP
+                'controlled_drop'
             ],
         )
 
@@ -156,7 +158,7 @@ class ContinuousDescentTests(unittest.TestCase):
                 self.assertTrue(result.proof.landing.contains(
                     result.proof.exit_state
                 ))
-                self.assertEqual(result.proof.kind.value, "controlled_drop")
+                self.assertEqual(result.proof.kind, "controlled_drop")
                 self.assertLess(len(result.proof.commands), 80)
 
     def test_direct_drop_can_start_from_a_confirmed_sneak_edge_probe(self):
@@ -271,11 +273,7 @@ class ContinuousDescentTests(unittest.TestCase):
         bounds = KnownMapBounds(0, 0, 50, 65, 0, 1, True)
 
         def edges(budget):
-            expander = _SurfaceExpander(
-                world, bounds, ordinary_profile(), step_profile(),
-                air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-                damage_budget=budget,
-            )
+            expander = _SurfaceExpander(world, bounds, ordinary_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), damage_budget=budget)
             start = max(expander.column(0, 0), key=lambda node: node.position[1])
             end = min(expander.column(0, 1), key=lambda node: node.position[1])
             return expander._build_edges(start, end)
@@ -317,10 +315,7 @@ class ContinuousDescentTests(unittest.TestCase):
             damage_budget=TaskDamageBudget("allow-direct-fall", 3.0),
         )
 
-        candidate = plan_known_surface_snapshot(
-            progress.snapshot, ordinary_profile(), step_profile(), request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        candidate = plan_known_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
 
         self.assertIs(
             candidate.status, SurfacePlanningStatus.COMPLETE,
@@ -364,10 +359,7 @@ class ContinuousDescentTests(unittest.TestCase):
             SurfaceNodeId(0, 1, 58, 0),
             damage_budget=TaskDamageBudget("allow-direct-fall", 3.0),
         )
-        candidate = plan_known_surface_snapshot(
-            snapshot, ordinary_profile(), step_profile(), request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        candidate = plan_known_surface_snapshot(snapshot, ordinary_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
         initial = frame(owner, 2, (.5, 64., .5), (0., 0., 1.5), on_ground=True)
 
         admitted = RouteAdmitter().admit_surface(
@@ -380,6 +372,7 @@ class ContinuousDescentTests(unittest.TestCase):
         self.assertIsNotNone(admitted.route)
         missing = check_action_precondition(
             admitted.route, 0, initial, task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             missing.status, ActionPreconditionStatus.NEEDS_ACQUISITION,
@@ -399,6 +392,7 @@ class ContinuousDescentTests(unittest.TestCase):
             admitted.route, 0,
             frame(owner, 3, (.5, 64., .5), (0., 0., 1.5), on_ground=True),
             task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             still_missing.status, ActionPreconditionStatus.NEEDS_ACQUISITION,
@@ -415,6 +409,7 @@ class ContinuousDescentTests(unittest.TestCase):
         )
         upper_only_at_edge = check_action_precondition(
             admitted.route, 0, edge_frame, task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             upper_only_at_edge.status,
@@ -443,6 +438,7 @@ class ContinuousDescentTests(unittest.TestCase):
             admitted.route, 0,
             unowned_edge_frame,
             task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             unowned_edge_evidence.status,
@@ -464,6 +460,7 @@ class ContinuousDescentTests(unittest.TestCase):
             unowned_edge_frame,
             edge_probe=edge_probe,
             task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             edge_not_ready.status,
@@ -500,6 +497,7 @@ class ContinuousDescentTests(unittest.TestCase):
             standing_entry,
             edge_probe=edge_probe,
             task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(
             owned_edge_evidence.status, ActionPreconditionStatus.READY,
@@ -518,6 +516,7 @@ class ContinuousDescentTests(unittest.TestCase):
             admitted.route, 0,
             frame(owner, 5, (.5, 64., .5), (0., 0., 1.5), on_ground=True),
             task_id="drop-evidence-task",
+            require_landing_sight=True,
         )
         self.assertIs(bottom_ready.status, ActionPreconditionStatus.READY)
 
@@ -537,7 +536,7 @@ class ContinuousDescentTests(unittest.TestCase):
         from tests.motion_nav.test_b09_air_transitions import air_profile, frame
         from tests.motion_nav.test_jump_up import jump_profile
 
-        _, physics_world = world_and_anchor(
+        anchor, physics_world = world_and_anchor(
             direct_height=6, material="minecraft:stone",
         )
         view = physics_world._world
@@ -563,10 +562,7 @@ class ContinuousDescentTests(unittest.TestCase):
             damage_budget=budget,
         )
         profile = air_profile(MovementMode.CONTROLLED_DROP)
-        candidate = plan_known_surface_snapshot(
-            snapshot, ordinary_profile(), step_profile(), request,
-            air_profiles=(profile,),
-        )
+        candidate = plan_known_surface_snapshot(snapshot, ordinary_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (profile,)}}), request)
         start_frame = frame(
             owner, 2, (.5, 64.0, .5), (0.0, 0.0, 0.0), on_ground=True,
         )
@@ -578,14 +574,18 @@ class ContinuousDescentTests(unittest.TestCase):
             changed_cells=(),
         )
         self.assertIsNotNone(admitted.route)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-            air_profiles=(profile,),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (profile,)}}))
+        from mc2p.motion_nav.motion_coordination import prepare_planned_air_transition
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
+        current_world = PhysicsWorldView(fresh_view, JAVA_1_21_RULESET)
+        solved = solve_air_transition(anchor, current_world, self.request(anchor, 6, budget=budget))
+        self.assertIs(solved.status, SolveStatus.SOLVED)
+        prepared = prepare_planned_air_transition(admitted.route, 0, anchor, current_world,
+            candidate_revision=1, intended_start_tick=11, damage_budget=budget, precomputed=solved)
         executor.start(
             admitted.route.action_route, start_frame,
             damage_budget=budget,
-            require_verified_gap_motion=False,
+            verified_motion=(prepared.candidate,),
         )
 
         executor.decide(frame(
@@ -689,7 +689,7 @@ class ContinuousDescentTests(unittest.TestCase):
         )
 
         self.assertIs(prepared.status, GapPreparationStatus.READY)
-        self.assertEqual(prepared.candidate.proof.kind.value, "controlled_drop")
+        self.assertEqual(prepared.candidate.proof.kind, "controlled_drop")
         self.assertEqual(
             prepared.candidate.proof.maximum_expected_damage_points, damage,
         )
@@ -768,10 +768,7 @@ class ContinuousDescentTests(unittest.TestCase):
         )
         self.assertIs(first.status, GapPreparationStatus.READY)
 
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}))
         initial_frame = VerifiedMotionRouteIntegrationTests.frame(
             world._world, anchor.physics_state, 1,
         )

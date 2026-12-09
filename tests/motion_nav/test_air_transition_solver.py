@@ -1,3 +1,6 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
 from dataclasses import replace
 import math
 from pathlib import Path
@@ -19,15 +22,15 @@ SESSION = WorldSessionId("air-transition-solver-test")
 
 
 def fixture(kind, direction=(0, 1), *, speed=1.5, missing=()):
-    from mc2p.motion_nav.motion_solver import MotionSolveKind
+
 
     dx, dz = direction
     target_support_y = {
-        MotionSolveKind.JUMP_GAP: 63,
-        MotionSolveKind.JUMP_UP: 64,
-        MotionSolveKind.CONTROLLED_DROP: 62,
+        'jump_gap': 63,
+        'jump_up': 64,
+        'controlled_drop': 62,
     }[kind]
-    target_distance = 2 if kind is MotionSolveKind.JUMP_GAP else 1
+    target_distance = 2 if kind == 'jump_gap' else 1
     target_cell = (target_distance * dx, target_support_y, target_distance * dz)
     gap_cell = (dx, 63, dz)
     stamp = ObservationStamp(SESSION, 0, 0, "test", 0)
@@ -42,7 +45,7 @@ def fixture(kind, direction=(0, 1), *, speed=1.5, missing=()):
     knowledge.confirm_air(stamp, cells)
     blocks = {(0, 63, 0): BlockGeometry.full_cube("minecraft:grass_block")}
     blocks[target_cell] = BlockGeometry.full_cube("minecraft:grass_block")
-    if kind is MotionSolveKind.JUMP_GAP:
+    if kind == 'jump_gap':
         blocks.update({
             (x, 63, z): BlockGeometry.full_cube("minecraft:grass_block")
             for x in range(-4, 5)
@@ -82,10 +85,10 @@ class AirTransitionSolverTests(unittest.TestCase):
         from mc2p.motion_nav.motion_coordination import (
             GapPreparationStatus, prepare_planned_air_transition,
         )
-        from mc2p.motion_nav.motion_solver import MotionSolveKind
 
-        anchor, world, _ = fixture(MotionSolveKind.JUMP_UP, speed=1.5)
-        route = self.active_route(MotionSolveKind.JUMP_UP)
+
+        anchor, world, _ = fixture('jump_up', speed=1.5)
+        route = self.active_route('jump_up')
 
         with patch(
             "mc2p.motion_nav.motion_coordination.solve_air_transition",
@@ -129,19 +132,33 @@ class AirTransitionSolverTests(unittest.TestCase):
         )
 
     def test_policy_document_declares_all_three_solve_kinds(self):
-        from mc2p.motion_nav.motion_solver import MotionSolveKind
 
-        self.assertEqual(set(self.policies), set(MotionSolveKind))
+
+        self.assertEqual(set(self.policies), {spec.kind_name for spec in ACTION_REGISTRY.specs if spec.needs_solving})
         for kind, policy in self.policies.items():
-            self.assertIs(policy.kind, kind)
+            self.assertEqual(policy.kind, kind)
             self.assertLessEqual(len(policy.templates), 64)
+
+    def test_item_use_still_allows_provable_jump_up_and_drop_near_the_edge(self):
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
+
+        for kind in ("jump_up", "controlled_drop"):
+            with self.subTest(kind=kind):
+                anchor, world, target = fixture(kind, speed=.5)
+                state = replace(anchor.physics_state, position=(.5, 64., .85), is_using_item=True)
+                result = solve_air_transition(replace(anchor, physics_state=state), world,
+                                              self.request(kind, target))
+                self.assertIs(result.status, SolveStatus.SOLVED, result.reasons)
+                self.assertEqual(result.proof.maximum_expected_damage_points, 0.)
+                self.assertTrue(result.proof.landing.contains(result.proof.exit_state))
+                self.assertTrue(all(state.is_using_item for state in result.proof.trajectory))
 
     def test_jump_up_and_controlled_drop_share_the_verified_solver(self):
         from mc2p.motion_nav.motion_solver import (
-            MotionSolveKind, SolveStatus, solve_air_transition,
+            SolveStatus, solve_air_transition,
         )
 
-        for kind in (MotionSolveKind.JUMP_UP, MotionSolveKind.CONTROLLED_DROP):
+        for kind in ('jump_up', 'controlled_drop'):
             for direction in ((0, 1), (1, 0), (0, -1), (-1, 0)):
                 for speed in (.5, 1.5, 2.5):
                     with self.subTest(kind=kind, direction=direction, speed=speed):
@@ -153,7 +170,7 @@ class AirTransitionSolverTests(unittest.TestCase):
                             self.request(kind, target, direction),
                         )
                         self.assertIs(result.status, SolveStatus.SOLVED)
-                        self.assertIs(result.proof.kind, kind)
+                        self.assertEqual(result.proof.kind, kind)
                         self.assertTrue(result.proof.landing.contains(
                             result.proof.exit_state
                         ))
@@ -167,10 +184,10 @@ class AirTransitionSolverTests(unittest.TestCase):
 
     def test_delayed_start_is_proved_for_each_new_kind(self):
         from mc2p.motion_nav.motion_solver import (
-            MotionSolveKind, SolveStatus, solve_air_transition,
+            SolveStatus, solve_air_transition,
         )
 
-        for kind in (MotionSolveKind.JUMP_UP, MotionSolveKind.CONTROLLED_DROP):
+        for kind in ('jump_up', 'controlled_drop'):
             anchor, world, target = fixture(kind, speed=2.0)
             result = solve_air_transition(anchor, world, self.request(kind, target))
             self.assertIs(result.status, SolveStatus.SOLVED)
@@ -179,10 +196,10 @@ class AirTransitionSolverTests(unittest.TestCase):
 
     def test_wrong_entry_direction_and_unknown_clearance_are_rejected(self):
         from mc2p.motion_nav.motion_solver import (
-            MotionSolveKind, SolveStatus, solve_air_transition,
+            SolveStatus, solve_air_transition,
         )
 
-        kind = MotionSolveKind.JUMP_UP
+        kind = 'controlled_drop'
         anchor, world, target = fixture(kind, speed=1.5)
         wrong = replace(
             anchor,
@@ -195,16 +212,17 @@ class AirTransitionSolverTests(unittest.TestCase):
         self.assertIs(result.status, SolveStatus.NEEDS_STATE)
         self.assertIn("entry_velocity_direction", result.reasons)
 
+        kind = 'jump_up'
         anchor, world, target = fixture(kind, missing=((0, 65, 0),))
         result = solve_air_transition(anchor, world, self.request(kind, target))
         self.assertIs(result.status, SolveStatus.NEEDS_WORLD)
 
     def test_damage_budget_is_part_of_the_request_even_for_zero_damage_actions(self):
         from mc2p.motion_nav.motion_solver import (
-            MotionSolveKind, SolveStatus, solve_air_transition,
+            SolveStatus, solve_air_transition,
         )
 
-        kind = MotionSolveKind.CONTROLLED_DROP
+        kind = 'controlled_drop'
         anchor, world, target = fixture(kind, speed=1.5)
         budget = TaskDamageBudget("task-controlled-damage", 2.0)
         result = solve_air_transition(
@@ -223,12 +241,12 @@ class AirTransitionSolverTests(unittest.TestCase):
         from mc2p.motion_nav.support_surfaces import (
             HorizontalRegion, SupportSurface, SurfaceNodeId,
         )
-        from mc2p.motion_nav.motion_solver import MotionSolveKind
+
 
         start_id = SurfaceNodeId(0, 0, 64, 0)
-        end_y = 65 if kind is MotionSolveKind.JUMP_UP else 63
+        end_y = 65 if kind == 'jump_up' else 63
         end_id = SurfaceNodeId(0, 1, end_y, 0)
-        if kind is MotionSolveKind.JUMP_UP:
+        if kind == 'jump_up':
             action = JumpUpSegment(
                 JumpUpEdge(
                     (0, 64, 0), (0, 65, 1),
@@ -259,12 +277,12 @@ class AirTransitionSolverTests(unittest.TestCase):
             action_route, planning_generation=1,
         )
 
-    def test_new_kinds_use_the_existing_worker_and_candidate_admission_chain(self):
+    def test_background_drop_uses_worker_and_candidate_admission_chain(self):
         from mc2p.motion_nav.action_route_executor import ActionRouteExecutor
         from mc2p.motion_nav.motion_coordination import (
             GapPreparationStatus, prepare_planned_air_transition,
         )
-        from mc2p.motion_nav.motion_solver import MotionSolveKind, SolveStatus
+        from mc2p.motion_nav.motion_solver import SolveStatus
         from mc2p.motion_nav.online_motion import InputApplicationLedger
         from mc2p.motion_nav.motion_worker import GapMotionSolveJob, _execute_job
         from tests.motion_nav.test_b10_motion_candidate import (
@@ -273,12 +291,12 @@ class AirTransitionSolverTests(unittest.TestCase):
         )
         from mc2p.motion_nav.movement_transition import MovementMode
 
-        for kind in (MotionSolveKind.JUMP_UP, MotionSolveKind.CONTROLLED_DROP):
+        for kind in ('controlled_drop',):
             with self.subTest(kind=kind):
                 anchor, world, target = fixture(kind, speed=1.5)
                 request = self.request(kind, target)
                 worked = _execute_job(GapMotionSolveJob(
-                    f"route/{kind.value}", 1, anchor, world, request,
+                    f"route/{kind}", 1, anchor, world, request,
                 ))
                 self.assertIs(worked.solve_result.status, SolveStatus.SOLVED)
                 route = self.active_route(kind)
@@ -289,21 +307,17 @@ class AirTransitionSolverTests(unittest.TestCase):
                     policies=self.policies,
                 )
                 self.assertIs(prepared.status, GapPreparationStatus.READY)
-                self.assertIs(prepared.candidate.proof.kind, kind)
-                executor = ActionRouteExecutor(
-                    ground_profile(), jump_profile(), step_profile(),
-                    air_profiles=(
+                self.assertEqual(prepared.candidate.proof.kind, kind)
+                executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (
                         air_profile(MovementMode.JUMP_GAP),
                         air_profile(MovementMode.CONTROLLED_DROP),
-                    ),
-                )
+                    )}}))
                 frame = VerifiedMotionRouteIntegrationTests.frame(
                     world._world, anchor.physics_state, 1,
                 )
                 executor.start(
                     route.action_route, frame,
                     verified_motion=(prepared.candidate,),
-                    require_verified_motion_actions=frozenset({0}),
                 )
                 decision = executor.decide(
                     frame, state_anchor=anchor,

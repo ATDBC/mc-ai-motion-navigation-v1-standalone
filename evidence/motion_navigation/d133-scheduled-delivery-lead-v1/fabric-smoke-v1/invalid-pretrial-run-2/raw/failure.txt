@@ -1,0 +1,20 @@
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 1792, in run_worker
+    stages, rows, episode_checks = _run_d130_scheduled_probe(
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 1135, in _run_d130_scheduled_probe
+    result = runner(
+             ^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d123_fabric_transport.py", line 544, in run_d130_fabric_runtime
+    return run_scheduled_trial(
+           ^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 240, in run_scheduled_trial
+    result = _run_scheduled_trial_open(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 193, in _run_scheduled_trial_open
+    outcome = phases.dispatch_and_run(scheduled, admission)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 688, in dispatch_and_run
+    self.realtime.before_step = lambda: setattr(
+    ^^^^^^^^^^^^^
+AttributeError: 'FabricScheduledTrial' object has no attribute 'realtime'

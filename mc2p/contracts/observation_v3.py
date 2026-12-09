@@ -2,25 +2,33 @@
 
 These types validate representation and internal coherence, not the truth of a
 client's visibility claim. The shared collector must enforce lawful discovery.
-V2 value grammars for self, inventory, GUI and entities remain unchanged.
+V3 shares the V2 value grammars for self, inventory, GUI and visible entities.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
+from typing import Literal
 
 from mc2p.contracts.common import (
     ContractViolation, FieldStatusV0, FieldValueV0, require_field_name,
     require_finite, require_identifier, require_nonnegative_int,
 )
 from mc2p.contracts.observation import Vec3V0
+from mc2p.contracts.server_aggro import ServerAggroObservationV1, validate_server_aggro_group
 from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.contracts.observation_v2 import (
     ClientSampleTimingV2, GuiStateV2, InventoryStateV2, ObservationGroupV2,
-    SelfStateV2, VisibleEntityV2, _POSES,
+    SelfStateV2, VisibleEntityV2, _POSES, _validate_entity_use_and_swell,
 )
 
 
+# A 16-block view fits inside a 34-cell cube, plus explicit air requests.
+MAX_FULL_VIEW_AIR_V3 = 34 ** 3 + 128
 MAX_BLOCKS_V3 = 25000 + 512 + 512 + 1
+MAX_HEARD_SOUNDS_V3 = 32
+# Controls only the simulation sensor; formal messages declare full_view_air.
+SIM_FULL_VIEW_AIR = False
 # ``first_hit_ray`` remains decodable only for sealed historical profile-3
 # evidence. Formal backends and navigation evidence reject it before use.
 _SOURCES = ("air_query", "body_contact", "current_target", "first_hit_ray", "surface_depth")
@@ -162,6 +170,12 @@ class TargetingStateV3:
 
 @dataclass(frozen=True, slots=True)
 class TrackedEntityStateV3:
+    """State of a living entity registered through client vision.
+
+    Creeper swell progress is the renderer's local interpolation at tick delta
+    1.0, nominally 0..1. It can lag the server and can exceed 1 near full swell.
+    """
+
     track_id: str
     entity_type: str
     relative_position: Vec3V0
@@ -175,10 +189,19 @@ class TrackedEntityStateV3:
     is_dead: bool
     health_points: float
     max_health_points: float
+    using_item: bool = field(default=False, metadata={"omit_trace_default": True})
+    active_hand: str | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_swell_direction: int | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_swell_progress: float | None = field(default=None, metadata={"omit_trace_default": True})
+    creeper_charged: bool | None = field(default=None, metadata={"omit_trace_default": True})
 
     def __post_init__(self) -> None:
         require_identifier(self.track_id, "entity track id")
         require_identifier(self.entity_type, "entity type")
+        _validate_entity_use_and_swell(
+            self.entity_type, self.using_item, self.active_hand, self.creeper_swell_direction,
+            self.creeper_swell_progress, self.creeper_charged,
+        )
         for name in ("relative_position", "relative_velocity", "bounding_box_size"):
             if type(getattr(self, name)) is not Vec3V0:
                 raise ContractViolation(f"tracked entity {name} is invalid")
@@ -195,6 +218,66 @@ class TrackedEntityStateV3:
         _finite(self.max_health_points, "tracked entity max health")
         if self.max_health_points <= 0 or not 0 <= self.health_points <= self.max_health_points:
             raise ContractViolation("tracked entity health is outside its valid range")
+
+
+@dataclass(frozen=True, slots=True)
+class SelfBlockEventV3:
+    """One client shield-block status for self, with the latest movement sample if available."""
+
+    event_sequence_id: int
+    movement_tick_id: int | None
+
+    def __post_init__(self) -> None:
+        require_nonnegative_int(self.event_sequence_id, "self block event sequence")
+        if self.event_sequence_id == 0:
+            raise ContractViolation("self block event sequence must be positive")
+        if self.movement_tick_id is not None:
+            require_nonnegative_int(self.movement_tick_id, "self block event movement tick")
+
+
+def validate_self_block_events(events: tuple[SelfBlockEventV3, ...]) -> None:
+    if (type(events) is not tuple or len(events) > 64
+            or any(type(event) is not SelfBlockEventV3 for event in events)):
+        raise ContractViolation("self block events must be a bounded typed tuple")
+    event_ids = tuple(event.event_sequence_id for event in events)
+    if event_ids != tuple(sorted(set(event_ids))):
+        raise ContractViolation("self block events must be ordered and unique")
+
+
+@dataclass(frozen=True, slots=True)
+class HeardSoundV3:
+    """Subtitle-level sound heard at the given local movement tick."""
+
+    subtitle_key: str
+    direction: Literal["front", "left", "right"]
+    loudness: Literal["loud", "medium", "faint"]
+    heard_movement_tick: int
+    listener_yaw: float
+    count: int
+
+    def __post_init__(self) -> None:
+        if type(self.subtitle_key) is not str or not self.subtitle_key.strip():
+            raise ContractViolation("sound subtitle key must be non-empty text")
+        if self.subtitle_key.startswith("subtitles."):
+            raise ContractViolation("sound subtitle key must omit subtitles. prefix")
+        if self.direction not in ("front", "left", "right"):
+            raise ContractViolation("invalid sound direction")
+        if self.loudness not in ("loud", "medium", "faint"):
+            raise ContractViolation("invalid sound loudness")
+        require_nonnegative_int(self.heard_movement_tick, "heard movement tick")
+        _finite(self.listener_yaw, "sound listener yaw")
+        require_nonnegative_int(self.count, "sound count")
+        if self.count == 0:
+            raise ContractViolation("sound count must be positive")
+
+
+def validate_heard_sounds(events: tuple[HeardSoundV3, ...], dropped: int) -> None:
+    if (type(events) is not tuple or len(events) > MAX_HEARD_SOUNDS_V3
+            or any(type(event) is not HeardSoundV3 for event in events)):
+        raise ContractViolation("heard sounds must be a bounded typed tuple")
+    if len({(event.subtitle_key, event.direction, event.loudness) for event in events}) != len(events):
+        raise ContractViolation("heard sounds must be merged within an observation")
+    require_nonnegative_int(dropped, "dropped heard sound count")
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,6 +332,40 @@ class DamageEventV3:
 
 
 @dataclass(frozen=True, slots=True)
+class VisibleAirCellsV3:
+    """Automatic surface air, relative to the sampled body's floor position."""
+
+    origin: tuple[int, int, int]
+    offsets: tuple[tuple[int, int, int], ...]
+
+    def __post_init__(self) -> None:
+        _grid(self.origin)
+        if type(self.offsets) is not tuple or len(self.offsets) > MAX_FULL_VIEW_AIR_V3:
+            raise ContractViolation("invalid compact visible-air offsets")
+        for offset in self.offsets:
+            _grid(offset)
+        if self.offsets != tuple(sorted(set(self.offsets))):
+            raise ContractViolation("compact visible-air offsets must be sorted and unique")
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerNameplateV3:
+    track_id: str
+    entity_type: str
+    display_name: str
+    relative_position: Vec3V0
+
+    def __post_init__(self) -> None:
+        require_identifier(self.track_id, "nameplate track id")
+        if type(self.entity_type) is not str or self.entity_type != "minecraft:player":
+            raise ContractViolation("nameplate entity must be a player")
+        if type(self.display_name) is not str or not self.display_name:
+            raise ContractViolation("nameplate display name must be a non-empty string")
+        if type(self.relative_position) is not Vec3V0:
+            raise ContractViolation("nameplate relative position is invalid")
+
+
+@dataclass(frozen=True, slots=True)
 class PerceptionStateV3:
     horizontal_fov_degrees: float
     vertical_fov_degrees: float
@@ -271,11 +388,19 @@ class PerceptionStateV3:
     visibility_rules_id: str = "surface_visibility_1_21_v1"
     entity_visibility_near_model: str = "surface_bbox_exact_16"
     entity_visibility_far_model: str = "surface_rules_five_point_16_32"
+    full_view_air: bool = False
+    visible_air_cells: VisibleAirCellsV3 | None = None
+    visible_player_nameplates: tuple[PlayerNameplateV3, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.sensor_profile_revision) is not int or self.sensor_profile_revision not in (3, 4):
             raise ContractViolation("invalid V3 sensor profile")
         surface = self.sensor_profile_revision == 4
+        if type(self.full_view_air) is not bool or (self.full_view_air and not surface):
+            raise ContractViolation("full-view air requires a surface profile and boolean capability")
+        if self.visible_air_cells is not None and (
+                not self.full_view_air or type(self.visible_air_cells) is not VisibleAirCellsV3):
+            raise ContractViolation("compact visible air requires the formal full-view capability")
         for name, expected in (("ray_columns", 0 if surface else 159), ("ray_rows", 0 if surface else 9)):
             if type(getattr(self, name)) is not int or getattr(self, name) != expected:
                 raise ContractViolation("invalid V3 sensor grid/profile")
@@ -300,18 +425,20 @@ class PerceptionStateV3:
         )
         if (self.entity_visibility_near_model, self.entity_visibility_far_model) != expected_entity_models:
             raise ContractViolation("invalid V3 entity visibility models")
-        if (type(self.blocks) is not tuple or len(self.blocks) > (MAX_BLOCKS_V3 if surface else 2456)
+        air_limit = 512
+        block_limit = 25000 + air_limit + 512 + 1 if surface else 2456
+        if (type(self.blocks) is not tuple or len(self.blocks) > block_limit
                 or any(type(b) is not ObservedBlockV3 for b in self.blocks)):
             raise ContractViolation("invalid or excessive V3 blocks")
         positions = tuple(b.position for b in self.blocks)
         if positions != tuple(sorted(set(positions))):
             raise ContractViolation("block positions must be sorted and unique")
         for source, limit in (("first_hit_ray", 0 if surface else 1431), ("surface_depth", 25000 if surface else 0),
-                              ("air_query", 512), ("body_contact", 512), ("current_target", 1)):
+                              ("air_query", air_limit), ("body_contact", 512), ("current_target", 1)):
             if sum(source in b.sources for b in self.blocks) > limit:
                 raise ContractViolation("block source budget exceeded")
         if (type(self.air_query_results) is not tuple
-                or len(self.air_query_results) > 512
+                or len(self.air_query_results) > air_limit
                 or any(type(result) is not AirQueryResultV3
                        for result in self.air_query_results)):
             raise ContractViolation("invalid visual-air query results")
@@ -350,6 +477,12 @@ class PerceptionStateV3:
         require_nonnegative_int(self.truncated_entity_count, "truncated entity count")
         if type(self.entities_truncated) is not bool or self.entities_truncated != (self.truncated_entity_count > 0):
             raise ContractViolation("invalid entity truncation metadata")
+        plates = self.visible_player_nameplates
+        if (type(plates) is not tuple or len(plates) > 64
+                or any(type(plate) is not PlayerNameplateV3 for plate in plates)):
+            raise ContractViolation("invalid or excessive visible player nameplates")
+        if len({plate.track_id for plate in plates}) != len(plates):
+            raise ContractViolation("player nameplate references must be unique")
 
 
 def validate_v3_groups(tick: int, field_profile: str, self_state: ObservationGroupV2[SelfStateV2],
@@ -376,6 +509,11 @@ def validate_v3_groups(tick: int, field_profile: str, self_state: ObservationGro
           or targeting.reason_code == "not_requested"):
         raise ContractViolation("interaction targeting must report current query availability")
     blocks = () if perception.value is None else perception.value.blocks
+    cells = None if perception.value is None else perception.value.visible_air_cells
+    if cells is not None and self_state.value is not None:
+        position = self_state.value.position
+        if cells.origin != tuple(math.floor(value) for value in (position.x, position.y, position.z)):
+            raise ContractViolation("compact visible-air origin must match the sampled body")
     target_blocks = tuple(b.position for b in blocks if "current_target" in b.sources)
     target = targeting.value
     if target is not None and target.hit_kind == "block":
@@ -418,6 +556,17 @@ class ObservationSnapshotV3:
     damage_events_dropped: int = 0
     server_state_age_ns: FieldValueV0[int] = field(default_factory=lambda: FieldValueV0.missing("server_state_age_unknown"))
     privileged_fields_present: tuple[str, ...] = ()
+    observation_revision: int = 0
+    server_aggro: ServerAggroObservationV1 = field(default_factory=ServerAggroObservationV1.unsupported)
+    self_block_events: tuple[SelfBlockEventV3, ...] = field(
+        default=(), metadata={"omit_trace_default": True},
+    )
+    heard_sounds: tuple[HeardSoundV3, ...] = field(
+        default=(), metadata={"omit_trace_default": True},
+    )
+    heard_sounds_dropped: int = field(
+        default=0, metadata={"omit_trace_default": True},
+    )
     schema_version: str = field(default="mc2p.observation.v3", init=False)
 
     def __post_init__(self) -> None:
@@ -433,6 +582,7 @@ class ObservationSnapshotV3:
             raise ContractViolation("received time precedes request start")
         if type(self.client_sample) is not ClientSampleTimingV2:
             raise ContractViolation("client sample must carry typed JVM-local timing")
+        validate_server_aggro_group(self.observation_revision, self.server_aggro, self.client_sample)
         if self.client_sample.clock_id == self.controller_clock_id:
             raise ContractViolation("controller and JVM clock identities must be independent")
         if self.server_state_age_ns != FieldValueV0.missing("server_state_age_unknown"):
@@ -453,6 +603,8 @@ class ObservationSnapshotV3:
         require_nonnegative_int(
             self.damage_events_dropped, "dropped damage event count",
         )
+        validate_self_block_events(self.self_block_events)
+        validate_heard_sounds(self.heard_sounds, self.heard_sounds_dropped)
         own = self.self_state.value
         for name, expected_type in (("position", Vec3V0), ("yaw_degrees", (int, float)),
                 ("pitch_degrees", (int, float)), ("is_on_ground", bool), ("is_dead", bool),

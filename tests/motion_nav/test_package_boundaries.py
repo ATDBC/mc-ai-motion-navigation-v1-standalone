@@ -84,10 +84,6 @@ class MotionNavigationPackageBoundaryTests(unittest.TestCase):
         from mc2p.motion_nav import known_map_planner
         from mc2p.motion_nav import planning_reference
 
-        self.assertIs(planning_reference.build_walk_graph,
-                      known_map_planner.build_walk_graph)
-        self.assertIs(planning_reference.astar_plan,
-                      known_map_planner.astar_plan)
         self.assertIs(planning_reference.build_surface_graph,
                       known_map_planner.build_surface_graph)
         self.assertIs(planning_reference.dijkstra_surface_reference,

@@ -417,6 +417,72 @@ class RetryLedgerTests(unittest.TestCase):
         self.assertEqual(ledger.recovery_starts_in_window, 0)
         self.assertEqual(ledger.recovery_starts_at_limit_decision, 1)
 
+    def test_rate_limit_reopens_only_when_the_window_has_room(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "rate-window-reopen",
+            policy=RecoveryBudgetPolicy.persistent(maximum_recoveries=2),
+            clock_ns=clock,
+        )
+        for index in range(2):
+            identity = RecoveryIdentity(index)
+            ledger.begin_recovery(identity, RetryCause.EXECUTION)
+            ledger.finish_recovery(
+                identity, RecoveryFinishEvidence(RecoveryFinishKind.SAFE_RELEASE),
+            )
+            clock.advance_seconds(1)
+        self.assertIs(
+            ledger.begin_recovery(RecoveryIdentity(2), RetryCause.EXECUTION).status,
+            RecoveryLimitStatus.PERSISTENT_RATE_EXHAUSTED,
+        )
+
+        clock.advance_seconds(57)
+        self.assertFalse(ledger.reopen_persistent_after_limit(demand_changed=True))
+        self.assertEqual(ledger.recovery_starts_in_window, 2)
+        clock.advance_seconds(1)
+        self.assertTrue(ledger.reopen_persistent_after_limit(demand_changed=False))
+        self.assertIs(ledger.recovery_limit_status, RecoveryLimitStatus.ALLOWED)
+        self.assertEqual(ledger.recovery_starts_in_window, 1)
+        self.assertEqual(ledger.recovery_starts_at_limit_decision, 2)
+        self.assertEqual(ledger.total_recovery_starts, 2)
+
+    def test_no_progress_limit_reopens_only_on_changed_demand_and_restarts_clock(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "progress-reopen", policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        clock.advance_seconds(30)
+        self.assertIs(ledger.finalize_task_activity(), RecoveryLimitStatus.NO_PROGRESS_EXHAUSTED)
+        with self.assertRaises(ContractViolation):
+            ledger.reopen_persistent_after_limit(demand_changed=1)
+        self.assertFalse(ledger.reopen_persistent_after_limit(demand_changed=False))
+        self.assertEqual(ledger.last_true_progress_ns, 0)
+        self.assertTrue(ledger.reopen_persistent_after_limit(demand_changed=True))
+        self.assertEqual(ledger.last_true_progress_ns, clock.now_ns)
+        clock.advance_seconds(29)
+        self.assertIs(ledger.finalize_task_activity(), RecoveryLimitStatus.ALLOWED)
+        clock.advance_seconds(1)
+        self.assertIs(ledger.finalize_task_activity(), RecoveryLimitStatus.NO_PROGRESS_EXHAUSTED)
+
+    def test_single_recovery_limit_reopen_resets_terminal_cleanup_elapsed(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "cleanup-reopen", policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        identity = RecoveryIdentity(0)
+        ledger.begin_recovery(identity, RetryCause.EXECUTION)
+        clock.advance_seconds(2)
+        ledger.record_task_activity(TaskDemandState.TERMINAL_CLEANUP)
+        clock.advance_seconds(8)
+        self.assertFalse(ledger.reopen_persistent_after_limit(demand_changed=True))
+        ledger.finish_recovery(identity, RecoveryFinishEvidence(RecoveryFinishKind.SAFE_RELEASE))
+        self.assertIs(ledger.recovery_limit_status, RecoveryLimitStatus.SINGLE_RECOVERY_EXHAUSTED)
+        self.assertFalse(ledger.reopen_persistent_after_limit(demand_changed=False))
+        self.assertTrue(ledger.reopen_persistent_after_limit(demand_changed=True))
+        self.assertTrue(ledger.resume_same_task_continuation())
+        self.assertEqual(ledger.last_true_progress_ns, clock.now_ns)
+        self.assertEqual(ledger.recovery_starts_in_window, 1)
+
     def test_persistent_deadlines_and_finite_policy_scope(self):
         clock = FakeTaskClock()
         short = RecoveryBudgetPolicy.persistent(
@@ -559,6 +625,99 @@ class RetryLedgerTests(unittest.TestCase):
             ledger.observe_task_activity_status(TaskDemandState.UNMET),
             RecoveryLimitStatus.NO_PROGRESS_EXHAUSTED,
         )
+
+    def test_fast_persistent_oscillation_preserves_progress_time_and_version(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "task", initial_support=(0, 64, 0),
+            policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        corridor = ((0, 64, 0), (1, 64, 0))
+        self.assertTrue(ledger.record_progress(ProgressEvidence(
+            ProgressKind.ROUTE_FRONTIER, 1, support=corridor[1],
+            valid_corridor=corridor,
+        )))
+        version = ledger.progress_version
+        progress_ns = ledger.last_true_progress_ns
+        for sequence in range(2, 42):
+            clock.advance_seconds(0.1)
+            self.assertFalse(ledger.record_progress(ProgressEvidence(
+                ProgressKind.ROUTE_FRONTIER, sequence,
+                support=corridor[sequence % 2], valid_corridor=corridor,
+            )))
+            self.assertEqual(ledger.progress_version, version)
+            self.assertEqual(ledger.last_true_progress_ns, progress_ns)
+
+    def test_persistent_oscillation_across_thirty_seconds_is_not_new_progress(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "task", initial_support=(0, 64, 0),
+            policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        corridor = ((0, 64, 0), (1, 64, 0))
+        self.assertTrue(ledger.record_progress(ProgressEvidence(
+            ProgressKind.ROUTE_FRONTIER, 1, support=corridor[1],
+            valid_corridor=corridor,
+        )))
+        version = ledger.progress_version
+        progress_ns = ledger.last_true_progress_ns
+        # Exercise the progress-recording API across the expiry boundary;
+        # the formal task test separately checks terminal deadline handling.
+        for sequence in range(2, 64):
+            clock.advance_seconds(1)
+            with self.subTest(sequence=sequence):
+                self.assertFalse(ledger.record_progress(ProgressEvidence(
+                    ProgressKind.ROUTE_FRONTIER, sequence,
+                    support=corridor[sequence % 2], valid_corridor=corridor,
+                )))
+                self.assertEqual(ledger.progress_version, version)
+                self.assertEqual(ledger.last_true_progress_ns, progress_ns)
+        self.assertIs(
+            ledger.finalize_task_activity(), RecoveryLimitStatus.NO_PROGRESS_EXHAUSTED,
+        )
+
+    def test_persistent_new_supports_continue_to_refresh_progress(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "task", initial_support=(0, 64, 0),
+            policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        for sequence in range(1, 8):
+            clock.advance_seconds(10)
+            support = (sequence, 64, 0)
+            self.assertTrue(ledger.observe_task_activity(
+                TaskDemandState.UNMET,
+                ProgressEvidence(ProgressKind.ROUTE_FRONTIER, sequence,
+                                 support=support, valid_corridor=(support,)),
+            ))
+            self.assertEqual(ledger.progress_version, sequence)
+            self.assertEqual(ledger.last_true_progress_ns, clock.now_ns)
+            self.assertIs(ledger.recovery_limit_status, RecoveryLimitStatus.ALLOWED)
+
+    def test_persistent_support_return_after_thirty_seconds_is_new_progress(self):
+        clock = FakeTaskClock()
+        ledger = RetryLedger(
+            "task", initial_support=(0, 64, 0),
+            policy=RecoveryBudgetPolicy.persistent(), clock_ns=clock,
+        )
+        # New supports keep this unmet task alive while the initial cell is absent.
+        for sequence in range(1, 4):
+            clock.advance_seconds(10)
+            support = (sequence, 64, 0)
+            self.assertTrue(ledger.observe_task_activity(
+                TaskDemandState.UNMET,
+                ProgressEvidence(ProgressKind.ROUTE_FRONTIER, sequence,
+                                 support=support, valid_corridor=(support,)),
+            ))
+        clock.advance_seconds(1)
+        self.assertTrue(ledger.observe_task_activity(
+            TaskDemandState.UNMET,
+            ProgressEvidence(ProgressKind.ROUTE_FRONTIER, 4,
+                             support=(0, 64, 0), valid_corridor=((0, 64, 0),)),
+        ))
+        self.assertEqual(ledger.progress_version, 4)
+        self.assertEqual(ledger.last_true_progress_ns, clock.now_ns)
+        self.assertIs(ledger.recovery_limit_status, RecoveryLimitStatus.ALLOWED)
 
     def test_owner_checked_wait_end_rejects_another_owner(self):
         ledger = RetryLedger("task")

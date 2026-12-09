@@ -16,6 +16,7 @@ dependencies {
 java { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
 def repositoryRoot = projectDir.toPath().resolve('../..').normalize().toFile()
 sourceSets.main.java.srcDirs += [
+    new File(repositoryRoot, 'deployment/fabric-aggro-protocol/src/main/java'),
     new File(repositoryRoot, 'mc2p/backends/runtime_overlays/mc121_actions'),
     new File(repositoryRoot, 'mc2p/backends/runtime_overlays/mc121_observation'),
     new File(repositoryRoot, 'mc2p/backends/runtime_overlays/mc121_surface'),

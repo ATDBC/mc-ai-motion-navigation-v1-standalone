@@ -24,6 +24,9 @@ from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 
 
 class FakeNavigationSession:
+    planning_in_progress = False
+    goal_stably_satisfied = False
+
     def __init__(self, *, cancel_steps=0):
         self.observation_adapter = None
         self.source = None
@@ -66,6 +69,12 @@ class FakeNavigationSession:
         self.observation_adapter = adapter
 
     @property
+    def has_owned_body_control(self) -> bool:
+        # This fake admits its route synchronously in start_goal and retains
+        # that route's body ownership until its input source is unbound.
+        return self.source is not None and bool(self.starts)
+
+    @property
     def report(self):
         return NavigationSessionReport(
             "fake-session", self.state, self.reason,
@@ -103,9 +112,13 @@ class FakeNavigationSession:
     def ingest(self, snapshot):
         frame = type("Frame", (), {
             "body": type("Body", (), {"sequence_id": snapshot.sequence_id})(),
+            "world": None,
         })()
         self.frames.append(snapshot.sequence_id)
         return frame
+
+    def goal_surface_status(self, goal):
+        return "needs_information"
 
     def motion_residual(self, snapshot, ledger):
         """Deterministic test double; real sessions replay the Fabric input ledger."""
@@ -214,6 +227,7 @@ class FakeNavigationSession:
         self, frame, anchor, deadline_ns, *, input_ledger=None,
         conditioned_yaw_delta_degrees=None,
         conditioned_look_intent_id=None,
+        conditioned_look_priority="required",
     ):
         source = self.source
         self.proposal_anchors.append(anchor)
@@ -273,6 +287,8 @@ class FakeNavigationSession:
         self.verified_submissions.append((proposal, control_sequence))
 
     def cancel(self, reason):
+        if self.report.terminal:
+            return
         self.reason = reason
         if self.cancel_steps:
             self.cancel_remaining = self.cancel_steps
@@ -296,6 +312,11 @@ class FakeNavigationSession:
         if not self.report.terminal or self.source is not None:
             return None
         return self
+
+    def reopen_persistent_continuation(self, *, demand_changed=False):
+        if not demand_changed:
+            return None
+        return self.same_task_continuation_evidence()
 
     def rebuild_same_task(self, session_id, evidence):
         if evidence is not self or not self.report.terminal or self.source is not None:

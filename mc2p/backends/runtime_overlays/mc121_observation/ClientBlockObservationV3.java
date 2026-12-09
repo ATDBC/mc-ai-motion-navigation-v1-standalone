@@ -53,16 +53,27 @@ public final class ClientBlockObservationV3 {
     public record SurfaceFrame(
             List<BlockPos> visibleBlocks,
             List<BlockPos> visualAir,
-            List<AirResult> airResults) {
+            List<AirResult> airResults,
+            boolean fullViewAir,
+            List<BlockPos> visibleAirCells) {
         public SurfaceFrame {
-            if (visibleBlocks==null || visualAir==null || airResults==null)
+            if (visibleBlocks==null || visualAir==null || airResults==null || visibleAirCells==null)
                 throw new IllegalArgumentException("missing surface frame result");
             visibleBlocks=List.copyOf(visibleBlocks); visualAir=List.copyOf(visualAir);
-            airResults=List.copyOf(airResults);
+            airResults=List.copyOf(airResults); visibleAirCells=List.copyOf(visibleAirCells);
+            if (!fullViewAir && !visibleAirCells.isEmpty())
+                throw new IllegalArgumentException("compact air requires full-view sensor");
+        }
+        public SurfaceFrame(List<BlockPos> visibleBlocks, List<BlockPos> visualAir,
+                            List<AirResult> airResults) {
+            this(visibleBlocks,visualAir,airResults,false,List.of());
         }
     }
     public interface SurfaceProvider {
         List<BlockPos> visible(MinecraftClient client, Vec3d eye, float yaw, float pitch);
+        default void beginFrame(long generationId) {}
+        default void resolvedFacts(java.util.Set<BlockPos> positions) {}
+        default void reportedAir(java.util.Set<BlockPos> positions) {}
         default SurfaceFrame sample(
                 MinecraftClient client, Vec3d eye, float yaw, float pitch,
                 List<BlockPos> airCandidates) {
@@ -100,9 +111,13 @@ public final class ClientBlockObservationV3 {
         boolean unrequestedVisualAir=!requestedAir.containsAll(surface.visualAir());
         boolean unrequestedResult=!requestedAir.containsAll(surface.airResults().stream().map(AirResult::position).toList());
         boolean incompleteClassification=!classifiedAir.equals(requestedAir);
+        var compactAir=java.util.Set.copyOf(surface.visibleAirCells());
+        boolean invalidCompact=compactAir.size()!=surface.visibleAirCells().size()
+                || !java.util.Collections.disjoint(compactAir,requestedAir)
+                || !java.util.Collections.disjoint(compactAir,surface.visibleBlocks());
         if (duplicateVisible || duplicateVisualAir || duplicateAirResult || duplicateClassification
                 || mismatchedSuccess || visibleAirOverlap || unrequestedVisualAir
-                || unrequestedResult || incompleteClassification)
+                || unrequestedResult || incompleteClassification || invalidCompact)
             throw new IllegalStateException("invalid surface frame result: duplicateVisible="+duplicateVisible
                     +", duplicateVisualAir="+duplicateVisualAir+", duplicateAirResult="+duplicateAirResult
                     +", duplicateClassification="+duplicateClassification+", mismatchedSuccess="+mismatchedSuccess
@@ -225,6 +240,18 @@ public final class ClientBlockObservationV3 {
         JsonArray value = new JsonArray(); value.add(p.getX()); value.add(p.getY()); value.add(p.getZ()); return value;
     }
 
+    /** Lossless integer coordinates; evidence is the same frame's formal sample. */
+    public static JsonObject encodeVisibleAirCells(BlockPos origin, List<BlockPos> positions) {
+        var result=new JsonObject();
+        result.add("origin",grid(origin));
+        var offsets=new JsonArray();
+        positions.stream().distinct().sorted(Comparator.comparingInt(BlockPos::getX)
+                .thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ))
+                .forEach(position -> offsets.add(grid(position.subtract(origin))));
+        result.add("offsets",offsets);
+        return result;
+    }
+
     public static JsonObject targeting(ClientObservationRequestV3 request, HitResult hit, Vec3d camera,
                                        ClientEntityIndex index, long tick) {
         if (!request.needsTargeting()) return ClientObservationCollector.missingGroup(tick,"client_perception_filtered","not_requested");
@@ -261,6 +288,7 @@ public final class ClientBlockObservationV3 {
             throw new IllegalStateException("formal visual-air frame budget exceeded");
         List<BlockPos> airCandidates=request.airPositions().stream()
                 .map(grid -> new BlockPos(grid.x(),grid.y(),grid.z())).toList();
+        surfaceProvider.beginFrame(generationId);
         SurfaceFrame surface=surfaceProvider.sample(client,camera,yaw,pitch,airCandidates);
         validateSurfaceFrame(airCandidates,surface);
         Map<BlockPos,EnumSet<Source>> table=new HashMap<>();
@@ -272,6 +300,7 @@ public final class ClientBlockObservationV3 {
         var entities = ClientObservationCollector.collectVisibleEntities(client,player,camera,generationId,index,hit);
         if (request.needsTargeting() && hit instanceof BlockHitResult b && hit.getType()==HitResult.Type.BLOCK)
             authorize(table,b.getBlockPos(),Source.CURRENT_TARGET);
+        surfaceProvider.resolvedFacts(java.util.Set.copyOf(table.keySet()));
         // Contact, targeting and surface knowledge already resolve a requested
         // cell. Do not publish a second, conflicting air-query classification.
         List<AirResult> unresolvedAir=unresolvedAirResults(surface,table);
@@ -280,6 +309,10 @@ public final class ClientBlockObservationV3 {
         JsonObject perception = ClientObservationCollector.perceptionMetadata();
         perception.addProperty("sensor_profile_revision",4);perception.addProperty("ray_columns",0);perception.addProperty("ray_rows",0);
         perception.addProperty("knowledge_model","block_state_v1");
+        perception.addProperty("full_view_air",surface.fullViewAir());
+        var compactAir=surface.visibleAirCells().stream().filter(position -> !table.containsKey(position)).toList();
+        if (surface.fullViewAir()) perception.add("visible_air_cells",encodeVisibleAirCells(
+                BlockPos.ofFloored(player.getX(),player.getY(),player.getZ()),compactAir));
         perception.add("blocks",readBlocks(world,ShapeContext.of(player),table));
         JsonArray airQueryResults = new JsonArray();
         for (AirResult result : unresolvedAir) {
@@ -294,12 +327,17 @@ public final class ClientBlockObservationV3 {
         }
         perception.add("air_query_results",airQueryResults);
         perception.add("visible_entities",entities.values());
+        perception.add("visible_player_nameplates",
+                ClientObservationCollector.collectVisiblePlayerNameplates(client,player,camera,index));
         perception.addProperty("entities_truncated",entities.truncatedCount()>0);
         perception.addProperty("truncated_entity_count",entities.truncatedCount());
         long tick = world.getTime();
         JsonObject result = new JsonObject();
         result.add("perception",ClientObservationCollector.validGroup(tick,"client_perception_filtered",perception));
         result.add("targeting",targeting(request,hit,camera,index,tick));
+        var reportedAir=new java.util.HashSet<>(compactAir);
+        for(AirResult air:unresolvedAir) if(air.status()==AirStatus.VISIBLE) reportedAir.add(air.position());
+        surfaceProvider.reportedAir(reportedAir);
         return result;
     }
 }

@@ -1,0 +1,43 @@
+test_parent_identity_and_close_report_are_preserved (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_parent_identity_and_close_report_are_preserved) ... ERROR
+test_post_anchor_work_that_reaches_start_is_local_miss (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_post_anchor_work_that_reaches_start_is_local_miss) ... ok
+test_post_anchor_work_within_reservation_completes (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_post_anchor_work_within_reservation_completes) ... ok
+test_pre_anchor_work_does_not_consume_the_reserved_window (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_pre_anchor_work_does_not_consume_the_reserved_window) ... ok
+test_static_route_and_snapshot_exist_before_live_anchor (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_static_route_and_snapshot_exist_before_live_anchor) ... ERROR
+test_local_boundary_at_or_after_start_is_typed_miss (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_local_boundary_at_or_after_start_is_typed_miss) ... ok
+test_remote_window_miss_and_protocol_rejection_stay_distinct (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_remote_window_miss_and_protocol_rejection_stay_distinct) ... ok
+test_runner_does_not_accept_a_changed_or_widened_schedule (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_runner_does_not_accept_a_changed_or_widened_schedule) ... ok
+test_timely_trial_uses_one_exact_reserved_tick (tests.motion_nav.test_d130_shared_trial_runner.ScheduledTrialPhaseTests.test_timely_trial_uses_one_exact_reserved_tick) ... ok
+test_component_and_fabric_wrappers_call_the_same_runner (tests.motion_nav.test_d130_shared_trial_runner.SharedWrapperTests.test_component_and_fabric_wrappers_call_the_same_runner) ... ok
+test_formal_d130_fabric_launcher_builds_phases_and_calls_shared_runner (tests.motion_nav.test_d130_shared_trial_runner.SharedWrapperTests.test_formal_d130_fabric_launcher_builds_phases_and_calls_shared_runner) ... ERROR
+
+======================================================================
+ERROR: test_parent_identity_and_close_report_are_preserved (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_parent_identity_and_close_report_are_preserved)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 100, in test_parent_identity_and_close_report_are_preserved
+    self.assertEqual(result.payload["parent_request_sequence_id"], 9)
+                     ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'parent_request_sequence_id'
+
+======================================================================
+ERROR: test_static_route_and_snapshot_exist_before_live_anchor (tests.motion_nav.test_d130_shared_trial_runner.FormalCalculatorTrialTests.test_static_route_and_snapshot_exist_before_live_anchor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 113, in test_static_route_and_snapshot_exist_before_live_anchor
+    self.assertIsNotNone(phases.route)
+                         ^^^^^^^^^^^^
+AttributeError: 'CalculatorScheduledTrial' object has no attribute 'route'
+
+======================================================================
+ERROR: test_formal_d130_fabric_launcher_builds_phases_and_calls_shared_runner (tests.motion_nav.test_d130_shared_trial_runner.SharedWrapperTests.test_formal_d130_fabric_launcher_builds_phases_and_calls_shared_runner)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 177, in test_formal_d130_fabric_launcher_builds_phases_and_calls_shared_runner
+    result = d123.run_d130_fabric_runtime(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'scripts.d123_fabric_transport' has no attribute 'run_d130_fabric_runtime'
+
+----------------------------------------------------------------------
+Ran 11 tests in 11.291s
+
+FAILED (errors=3)

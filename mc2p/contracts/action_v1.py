@@ -159,6 +159,32 @@ class MineBlockV1(InteractBlockV1):
 
 
 @dataclass(frozen=True, slots=True)
+class UseItemV1:
+    """Start or renew use of one hand with the snapshot's 1–20 tick lease and deadline.
+
+    A same-hand renewal transfers cancellation ownership to the renewing request
+    without restarting use. A different-hand request is rejected and leaves the
+    incumbent hold intact. Other snapshots do not refresh or replace the hold.
+    Use ends on release, cancellation of its owning request, or lease expiry.
+    Attack requests are rejected with item_use_in_progress during active use.
+    """
+
+    hand: str
+    kind: str = field(default="use_item", init=False)
+
+    def __post_init__(self) -> None:
+        if type(self.hand) is not str or self.hand not in ("main_hand", "off_hand"):
+            raise ContractViolation("use hand must be main_hand or off_hand")
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseUseItemV1:
+    """Immediately release any robot-owned item hold. Releasing an idle hand is a no-op."""
+
+    kind: str = field(default="release_use_item", init=False)
+
+
+@dataclass(frozen=True, slots=True)
 class AttackEntityV1:
     entity_ref: str
     minimum_cooldown_progress: float = 1.0
@@ -177,11 +203,11 @@ class AttackEntityV1:
 
 BehaviorOperationV1: TypeAlias = (
     OpenInventoryV1 | CloseScreenV1 | SelectHotbarV1 | ClickSlotV1
-    | InteractBlockV1 | MineBlockV1 | AttackEntityV1
+    | InteractBlockV1 | MineBlockV1 | AttackEntityV1 | UseItemV1 | ReleaseUseItemV1
 )
 _OPERATION_TYPES = (
     OpenInventoryV1, CloseScreenV1, SelectHotbarV1, ClickSlotV1,
-    InteractBlockV1, MineBlockV1, AttackEntityV1,
+    InteractBlockV1, MineBlockV1, AttackEntityV1, UseItemV1, ReleaseUseItemV1,
 )
 
 
@@ -233,8 +259,8 @@ class ActionIntentV1:
             raise ContractViolation("valid_for_ticks must be 1 through 20")
         if type(self.movement_requires_look) is not bool:
             raise ContractViolation("movement_requires_look must be bool")
-        if self.movement_requires_look and (self.movement is None or self.look is None or self.valid_for_ticks != 1):
-            raise ContractViolation("heading-bound movement requires both controls and one tick")
+        if self.movement_requires_look and (self.movement is None or self.look is None or self.valid_for_ticks not in (1, 2)):
+            raise ContractViolation("heading-bound movement requires both controls and one or two ticks")
         require_finite(
             self.movement_look_tolerance_degrees,
             "movement look tolerance",
@@ -253,9 +279,9 @@ class ActionIntentV1:
                     "movement observed yaw limit must be in [0,5] degrees"
                 )
             if (self.movement is None or self.movement == MovementV1()
-                    or self.valid_for_ticks != 1):
+                    or self.valid_for_ticks not in (1, 2)):
                 raise ContractViolation(
-                    "observed-yaw-bound movement requires nonneutral one-tick movement"
+                    "observed-yaw-bound movement requires nonneutral one- or two-tick movement"
                 )
         if self.movement_conditioned_look_intent_id is not None:
             require_identifier(
@@ -265,10 +291,10 @@ class ActionIntentV1:
             if len(self.movement_conditioned_look_intent_id) > 128:
                 raise ContractViolation("conditioned look intent id exceeds 128 characters")
             if (self.movement is None or self.movement == MovementV1()
-                    or self.look is not None or self.valid_for_ticks != 1):
+                    or self.look is not None or self.valid_for_ticks not in (1, 2)):
                 raise ContractViolation(
                     "look-conditioned movement requires external look, "
-                    "nonneutral movement and one tick"
+                    "nonneutral movement and one or two ticks"
                 )
             if (self.movement_requires_look
                     or self.movement_observed_yaw_limit_degrees is not None):

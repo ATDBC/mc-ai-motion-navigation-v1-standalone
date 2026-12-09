@@ -8,9 +8,13 @@ import math
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation
-from mc2p.motion_nav.fixed_route import FixedRoute, FixedRouteConfig, RoutePoint
+from mc2p.motion_nav.fixed_route import (
+    FixedRoute, FixedRouteConfig, RoutePoint, _RouteGeometry,
+    inside_ground_traversal_corridor, inside_ground_traversal_envelope,
+)
 from mc2p.motion_nav.geometry import QueryStatus, query_support
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
+from mc2p.motion_nav.motion_risk import landing_damage_points
 from mc2p.motion_nav.movement_transition import MovementMode
 from mc2p.motion_nav.online_motion import ProjectionStatus, project_movement_command
 from mc2p.motion_nav.physics_1_21 import step
@@ -18,9 +22,51 @@ from mc2p.motion_nav.physics_adapter import PhysicsWorldView
 from mc2p.motion_nav.physics_types import (
     CalculationStatus, JAVA_1_21_RULESET, PhysicsState, TickInput,
 )
+from mc2p.motion_nav.safety import nominal_ground_material_step
 from mc2p.motion_nav.segment_entry import MotionContinuationRequirement, SegmentEntryWindow
-from mc2p.motion_nav.support_surfaces import SurfaceNodeId
-from mc2p.motion_nav.world_model import Aabb, BlockPos
+from mc2p.motion_nav.support_surfaces import HorizontalRegion, SurfaceNodeId
+from mc2p.motion_nav.thin_snow import (
+    ThinSnowFoundation, matches_nominal_snow_floor, thin_snow_foundations_along, thin_snow_ground_view,
+)
+from mc2p.motion_nav.world_model import Aabb, BlockGeometry, BlockPos, CellKnowledge, WorldView
+
+
+MAXIMUM_CONTINUOUS_DROP_BLOCKS = 3.0
+
+
+def ground_traversal_entry_route(
+    state: PhysicsState,
+    points: tuple[RoutePoint, ...],
+    node_path: tuple[SurfaceNodeId, ...],
+    route_id: str,
+) -> tuple[FixedRoute, tuple[SurfaceNodeId, ...]]:
+    """Start a proof on the current body's projection onto its first lane.
+
+    A body may still be supported by the first surface while its center
+    overhangs that surface's cell.  Starting the proof at the cell center then
+    puts the real entry outside the proof corridor.  Preserve the route's
+    cardinal lane and bind the projected point to the same support node.
+    """
+    if len(points) < 2:
+        return FixedRoute(route_id, points), node_path
+    first, second = points[:2]
+    dx, dz = second.x - first.x, second.z - first.z
+    if abs(dx) > 1.0e-9 and abs(dz) > 1.0e-9:
+        return FixedRoute(route_id, points), node_path
+    if abs(dx) > 1.0e-9:
+        projected = RoutePoint(state.position[0], first.y, first.z)
+        progress = (projected.x - first.x) * math.copysign(1.0, dx)
+    else:
+        projected = RoutePoint(first.x, first.y, state.position[2])
+        progress = (projected.z - first.z) * math.copysign(1.0, dz)
+    if math.hypot(projected.x - first.x, projected.z - first.z) <= 1.0e-9:
+        return FixedRoute(route_id, points), node_path
+    if progress > 0.0:
+        return FixedRoute(route_id, (projected, *points[1:])), node_path
+    return (
+        FixedRoute(route_id, (projected, *points)),
+        (node_path[0], *node_path),
+    )
 
 
 class GroundTraversalStatus(StrEnum):
@@ -49,6 +95,8 @@ class GroundTraversalPlan:
     surface_node_path: tuple[SurfaceNodeId, ...] = ()
     continuation: MotionContinuationRequirement | None = None
     neutral_stop_trajectory: tuple[PhysicsState, ...] = ()
+    drop_landing: tuple[tuple[int, HorizontalRegion], ...] = ()
+    thin_snow_foundations: tuple[ThinSnowFoundation, ...] = ()
 
     def __post_init__(self) -> None:
         if (type(self.route) is not FixedRoute
@@ -65,6 +113,13 @@ class GroundTraversalPlan:
             raise ContractViolation("ground traversal corridor must be explicit")
         if type(self.dependencies) is not tuple:
             raise ContractViolation("ground traversal dependencies must be immutable")
+        if (type(self.thin_snow_foundations) is not tuple
+                or any(type(source) is not ThinSnowFoundation for source in self.thin_snow_foundations)
+                or self.thin_snow_foundations and (
+                    self.continuation is not None or self.drop_landing
+                    or not all(cell in self.dependencies for source in self.thin_snow_foundations
+                               for cell in source.dependencies))):
+            raise ContractViolation("ordinary traversal snow foundations need their original dependencies")
         if type(self.estimated_ticks) is not int or self.estimated_ticks != len(self.inputs):
             raise ContractViolation("ground traversal tick estimate must match its proof")
         if (type(self.surface_node_path) is not tuple
@@ -88,6 +143,37 @@ class GroundTraversalPlan:
                 raise ContractViolation("ground continuation must retain its proved exit and complete stop tail")
         elif self.neutral_stop_trajectory:
             raise ContractViolation("ground stop tail must belong to a continuation proof")
+
+    def preserves_snow_foundation(self, world: WorldView, position: BlockPos) -> bool:
+        """Retain this nominal geometry only for an equivalent observed foundation."""
+        if world.session != self.trajectory[0].session:
+            return False
+        source = next((source for source in self.thin_snow_foundations
+                       if source.floor_cell == position), None)
+        if source is None:
+            return False
+        if not matches_nominal_snow_floor(world.cell(position)):
+            return False
+        cover = world.cell(source.snow_cell)
+        expected = (BlockGeometry.empty("minecraft:snow") if source.layers == 1 else
+                    BlockGeometry("minecraft:snow", "boxes",
+                                  (Aabb(0, 0, 0, 1, (source.layers - 1) / 8, 1),)))
+        return cover.knowledge is CellKnowledge.BLOCK and cover.block == expected
+
+    def matches_drop_landing(self, state: PhysicsState, route_index: int) -> bool:
+        return _matches_drop_landing(state, self.route.points[route_index], self.corridor)
+
+    def preserves_drop_landing(self, before: PhysicsState, after: PhysicsState) -> bool:
+        if not self.drop_landing or before.on_ground or not after.on_ground:
+            return True
+        departure_y = before.position[1] + before.fall_distance_blocks
+        matching_departure = False
+        for index, _ in self.drop_landing:
+            if abs(departure_y - self.route.points[index - 1].y) <= .10:
+                matching_departure = True
+                if self.matches_drop_landing(after, index):
+                    return True
+        return not matching_departure
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,10 +226,7 @@ def _direction(first, second) -> tuple[float, float] | None:
     length = math.hypot(dx, dz)
     if length <= 1.0e-9:
         return None
-    direction = (dx / length, dz / length)
-    if min(abs(direction[0]), abs(direction[1])) > 1.0e-6:
-        return None
-    return direction
+    return dx / length, dz / length
 
 
 def _entry_window(
@@ -200,14 +283,11 @@ def _corridor(route: FixedRoute, radius: float) -> tuple[Aabb, ...]:
     return tuple(boxes)
 
 
-def _inside_corridor(state: PhysicsState, corridor: tuple[Aabb, ...]) -> bool:
-    x, y, z = state.position
-    return any(
-        box.min_x <= x <= box.max_x
-        and box.min_y <= y <= box.max_y
-        and box.min_z <= z <= box.max_z
-        for box in corridor
-    )
+def _matches_drop_landing(
+    state: PhysicsState, target: RoutePoint, corridor: tuple[Aabb, ...],
+) -> bool:
+    return (abs(state.position[1] - target.y) <= .10
+            and inside_ground_traversal_corridor(state, corridor))
 
 
 def _continuation_corridor(requirement: MotionContinuationRequirement, radius: float) -> Aabb:
@@ -242,7 +322,7 @@ def verify_ground_continuation_stop_tail(
             return GroundTraversalStatus.UNSUPPORTED, (), tuple(sorted(dependencies)), ()
         if (support.status is not QueryStatus.FEASIBLE
                 or support.support_fraction < config.minimum_support_fraction
-                or not state.on_ground or not _inside_corridor(state, corridor)
+                or not state.on_ground or not inside_ground_traversal_corridor(state, corridor)
                 or not requirement.entry_window.minimum_feet_y <= state.position[1]
                            <= requirement.entry_window.maximum_feet_y):
             return GroundTraversalStatus.BLOCKED, (), tuple(sorted(dependencies)), ()
@@ -276,6 +356,7 @@ def verify_ground_traversal(
     maximum_ticks: int,
     surface_node_path: tuple[SurfaceNodeId, ...] = (),
     continuation: MotionContinuationRequirement | None = None,
+    drop_landing: tuple[tuple[int, HorizontalRegion], ...] = (),
 ) -> GroundTraversalResult:
     if (type(entry_state) is not PhysicsState or type(route) is not FixedRoute
             or type(world) is not PhysicsWorldView
@@ -290,6 +371,17 @@ def verify_ground_traversal(
         raise ContractViolation("ground traversal world belongs to another session")
     if continuation is not None and type(continuation) is not MotionContinuationRequirement:
         raise ContractViolation("ground continuation requirement must be typed")
+    if type(drop_landing) is not tuple:
+        raise ContractViolation("ground traversal drop landings must be immutable")
+    last_landing_index = 0
+    for landing in drop_landing:
+        if (type(landing) is not tuple or len(landing) != 2
+                or type(landing[0]) is not int
+                or not last_landing_index < landing[0] < len(route.points)
+                or type(landing[1]) is not HorizontalRegion):
+            raise ContractViolation("ground traversal drop landings must name ordered route waypoints and regions")
+        last_landing_index = landing[0]
+    landing_indices = {index for index, _ in drop_landing}
     if (entry_state.ruleset_id != JAVA_1_21_RULESET.ruleset_id
             or entry_state.pose != "standing" or entry_state.sprinting
             or entry_state.sneaking):
@@ -315,36 +407,67 @@ def verify_ground_traversal(
         _direction(first, second)
         for first, second in zip(route.points, route.points[1:])
     )
-    if any(direction is None for direction in directions):
+    if any(direction is None or (not drop_landing and
+            min(abs(direction[0]), abs(direction[1])) > 1.0e-6) for direction in directions):
         return GroundTraversalResult(
             GroundTraversalStatus.UNSUPPORTED,
             reasons=("ground_traversal_requires_cardinal_segments",),
         )
-    height_changes = tuple(
+    sampled_cover = not drop_landing and any(
+        math.floor(point.y - .500001) < math.floor(point.y - 1.e-9)
+        for point in route.points)
+    height_changes = (
         second.y - first.y
         for first, second in zip(route.points, route.points[1:])
     )
     if any(
         delta_y > entry_state.step_height_blocks + 1.0e-9
-        or delta_y < -1.0 - 1.0e-9
-        for delta_y in height_changes
+        or delta_y < -(MAXIMUM_CONTINUOUS_DROP_BLOCKS if index in landing_indices else 1.0) - 1.0e-9
+        for index, delta_y in enumerate(height_changes, 1)
     ):
         return GroundTraversalResult(
             GroundTraversalStatus.UNSUPPORTED,
             reasons=("support_height_change_exceeds_step_rule",),
         )
 
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+    from mc2p.motion_nav.action_route import WalkSegment
     if continuation is not None and (
-            continuation.mode is not MovementMode.WALK
+            not ACTION_REGISTRY.for_type(WalkSegment).accepts_ground_continuation(continuation)
             or "standing" not in continuation.entry_window.allowed_poses
             or abs(continuation.entry_window.reference_point[1] - route.points[-1].y) > .10):
         return GroundTraversalResult(GroundTraversalStatus.UNSUPPORTED,
             reasons=("ordinary_same_height_ground_continuation_required",))
 
-    radius = 0.45
+    config = FixedRouteConfig()
+    radius = config.maximum_cross_track_blocks
     corridor = _corridor(route, radius)
     if continuation is not None:
         corridor += (_continuation_corridor(continuation, radius),)
+    foundations = {}
+    nominal_world = world
+    if not drop_landing and continuation is None and profile.motion_catalog is not None:
+        for before, after in zip(route.points, route.points[1:]):
+            for source in thin_snow_foundations_along(
+                    world._world, (before.x, before.y, before.z), (after.x, after.y, after.z),
+                    half_width=radius + entry_state.body_width / 2.):
+                foundations[source.floor_cell] = source
+        if foundations:
+            # This route estimate is checked again against real observations
+            # when each walk input and its stop tail are authorized.
+            projected = thin_snow_ground_view(world._world, tuple(foundations.values()))
+            nominal_world = PhysicsWorldView(projected, world.ruleset)
+    geometry = _RouteGeometry(route)
+    x, _, z = entry_state.position
+    projection = geometry.project(x, z, 0.0, 0, radius)
+    projection = geometry.continuation_projection(
+        projection, x, z, continuation, 0.0, 0, config.endpoint_tolerance_blocks,
+    )
+    if not inside_ground_traversal_envelope(entry_state, corridor, projection, radius):
+        return GroundTraversalResult(
+            GroundTraversalStatus.BLOCKED,
+            reasons=("ground_traversal_entry_outside_envelope",),
+        )
     trajectory = [entry_state]
     inputs = []
     events = []
@@ -352,14 +475,15 @@ def verify_ground_traversal(
     target_index = 1
     state = entry_state
     braking = False
+    reached_landing_index = 0
     for _ in range(maximum_ticks):
         target = route.points[target_index]
         dx = target.x - state.position[0]
         dz = target.z - state.position[2]
         distance = math.hypot(dx, dz)
-        if (distance <= 0.40
-                and abs(state.position[1] - target.y) <= 0.15
-                and target_index < len(route.points) - 1):
+        reached_waypoint = (target_index <= reached_landing_index if target_index in landing_indices else
+                            distance <= 0.40 and abs(state.position[1] - target.y) <= 0.15)
+        if reached_waypoint and target_index < len(route.points) - 1:
             target_index += 1
             target = route.points[target_index]
             dx = target.x - state.position[0]
@@ -375,7 +499,7 @@ def verify_ground_traversal(
             )
             dx, dz = target.x - state.position[0], target.z - state.position[2]
             distance = math.hypot(dx, dz)
-            if continuation.accepts(state):
+            if continuation.accepts(state) and reached_landing_index == last_landing_index:
                 status, stop_tail, stop_dependencies, missing = verify_ground_continuation_stop_tail(
                     state, world, corridor, continuation,
                 )
@@ -388,7 +512,7 @@ def verify_ground_traversal(
                     continuation.entry_window, tuple(trajectory), tuple(inputs), tuple(events), corridor,
                     tuple(sorted(dependencies)), len(inputs), JAVA_1_21_RULESET.ruleset_id,
                     "mc2p.input-projection.v1", profile.profile_id, radius, surface_node_path,
-                    continuation, stop_tail,
+                    continuation, stop_tail, drop_landing,
                 )
                 return GroundTraversalResult(GroundTraversalStatus.VERIFIED, plan,
                                               dependencies=plan.dependencies)
@@ -415,7 +539,10 @@ def verify_ground_traversal(
         ) * 20.0
         if continuation is None and (reached_terminal or approaching_terminal_descent):
             braking = True
-        if braking and horizontal_speed <= 0.10:
+        if braking and horizontal_speed <= 0.10 and (not drop_landing or state.on_ground):
+            if drop_landing and not (reached_terminal and reached_landing_index == last_landing_index):
+                return GroundTraversalResult(GroundTraversalStatus.BLOCKED,
+                    dependencies=tuple(sorted(dependencies)), reasons=("ground_traversal_stopped_short",))
             plan = GroundTraversalPlan(
                 route, _entry_window(route, profile, trajectory[0], exit=False),
                 _entry_window(route, profile, trajectory[-1], exit=True),
@@ -424,7 +551,9 @@ def verify_ground_traversal(
                 tuple(sorted(dependencies)), len(inputs),
                 JAVA_1_21_RULESET.ruleset_id,
                 "mc2p.input-projection.v1", profile.profile_id, radius,
-                surface_node_path,
+                surface_node_path, drop_landing=drop_landing,
+                thin_snow_foundations=tuple(
+                    foundations[position] for position in sorted(dependencies) if position in foundations),
             )
             return GroundTraversalResult(
                 GroundTraversalStatus.VERIFIED, plan,
@@ -451,8 +580,10 @@ def verify_ground_traversal(
             )
         tick_input = projected.tick_input
         assert tick_input is not None
-        calculated = step(state, tick_input, world, JAVA_1_21_RULESET)
+        calculated = (nominal_ground_material_step(state, tick_input, nominal_world) if sampled_cover
+                      else step(state, tick_input, nominal_world, JAVA_1_21_RULESET))
         dependencies.update(calculated.dependencies)
+        dependencies.update(foundations[p].snow_cell for p in calculated.dependencies if p in foundations)
         if calculated.status is CalculationStatus.NEEDS_WORLD:
             return GroundTraversalResult(
                 GroundTraversalStatus.NEEDS_WORLD,
@@ -473,13 +604,32 @@ def verify_ground_traversal(
                 reasons=calculated.invalid_reasons or ("physics_step_failed",),
             )
         assert calculated.next_state is not None
+        if drop_landing and landing_damage_points(state, calculated.next_state) > 0.:
+            return GroundTraversalResult(GroundTraversalStatus.BLOCKED,
+                dependencies=tuple(sorted(dependencies)), reasons=("ground_traversal_landing_damage",))
+        on_ground = state.on_ground
         state = calculated.next_state
-        if not _inside_corridor(state, corridor):
+        if not inside_ground_traversal_corridor(state, corridor):
             return GroundTraversalResult(
                 GroundTraversalStatus.BLOCKED,
                 dependencies=tuple(sorted(dependencies)),
                 reasons=("ground_traversal_left_corridor",),
             )
+        if (target_index in landing_indices and reached_landing_index < target_index
+                and not on_ground and state.on_ground):
+            if not _matches_drop_landing(state, target, corridor):
+                return GroundTraversalResult(GroundTraversalStatus.BLOCKED,
+                    dependencies=tuple(sorted(dependencies)), reasons=("ground_traversal_missed_landing",))
+            support = query_support(state.body_box, world._world)
+            dependencies.update(support.dependencies)
+            if support.missing_cells:
+                return GroundTraversalResult(GroundTraversalStatus.NEEDS_WORLD,
+                    dependencies=tuple(sorted(dependencies)), missing_cells=support.missing_cells)
+            if (support.status is not QueryStatus.FEASIBLE
+                    or support.support_fraction < FixedRouteConfig().minimum_support_fraction):
+                return GroundTraversalResult(GroundTraversalStatus.BLOCKED,
+                    dependencies=tuple(sorted(dependencies)), reasons=("ground_traversal_landing_unsupported",))
+            reached_landing_index = target_index
         inputs.append(tick_input)
         events.append(calculated.events)
         trajectory.append(state)

@@ -5,21 +5,23 @@ from dataclasses import dataclass
 import math
 
 from mc2p.contracts.action_v1 import MovementV1
+from mc2p.contracts.action_receipt import ClientInputApplicationV1
+from mc2p.motion_nav.online_motion import InputApplicationRecord
 from mc2p.motion_nav.body_control import (
     BodyControlProgress, BodyControlActivity, HandoffDisposition, HandoffEvidence,
 )
 from mc2p.motion_nav.goal_observation import ObservedGoalStatus
 from mc2p.motion_nav.goal_reach_policy import GoalReachPolicy
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
-from mc2p.motion_nav.motion_candidate import VerifiedMotionExecutorState
 from mc2p.motion_nav.motion_risk import RiskActionRecord, RiskActionState
 from mc2p.motion_nav.navigation_lifecycle import NavigationSessionState
 from mc2p.motion_nav.retry_ledger import (
     ProgressEvidence, ProgressKind, RecoveryBudgetKind, RecoveryLimitStatus,
     WaitVerdict,
+    TaskDemandState,
 )
 from tests.sim.async_monitor import (
-    AsyncInvariantMonitor, PreparedHandoffActivity, VerificationAssessment,
+    AsyncInvariantMonitor, VerificationAssessment,
     VerificationGap, VerificationStatus,
 )
 
@@ -92,9 +94,45 @@ class TickEvidence:
     body_control_activities: tuple[BodyControlActivity, ...] = ()
     recovery_wait_status: WaitVerdict | None = None
     session_state: NavigationSessionState = NavigationSessionState.EXECUTING
-    prepared_successor_required: bool = False
-    pending_action_boundary_index: int | None = None
-    prepared_controller_state: VerifiedMotionExecutorState | None = None
+    applied_input_sample: ClientInputApplicationV1 | None = None
+    applied_input_record: InputApplicationRecord | None = None
+    task_demand_state: TaskDemandState | None = None
+    goal_motion_active: bool = False
+
+
+def _movement_values(movement):
+    return (movement.forward, movement.strafe, movement.jump, movement.sneak, movement.sprint)
+
+
+def _has_sampled_default_parent(e: TickEvidence) -> bool:
+    """A real default sample needs its issued parent and actual parent sampling."""
+    sample, record = e.applied_input_sample, e.applied_input_record
+    if sample is None or record is None:
+        return False
+    action = record.action
+    default = action.safe_default
+    if (default is None or sample.state != "default_active"
+            or sample.episode_id != action.episode_id
+            or sample.request_sequence_id != action.request_sequence_id
+            or e.applied_request != action.request_sequence_id
+            or sample.movement_tick_id != e.tick
+            or not default.activation_tick <= e.tick < default.activation_tick + default.valid_for_ticks
+            or _movement_values(sample) != _movement_values(default.movement)
+            or e.applied_movement != default.movement):
+        return False
+    issued = [command for command in e.issued_commands if command[0] == action.request_sequence_id]
+    if not issued or issued[-1][1] != action.movement:
+        return False
+    parent_start = default.activation_tick - action.valid_for_ticks
+    return any(
+        parent.state in {"leased", "neutral"}
+        and parent.episode_id == action.episode_id
+        and parent.request_sequence_id == action.request_sequence_id
+        and parent_start <= parent.movement_tick_id < default.activation_tick
+        and issued[-1][2] <= parent.movement_tick_id
+        and _movement_values(parent) == _movement_values(action.movement)
+        for parent in record.samples
+    )
 
 
 class InvariantMonitor:
@@ -127,8 +165,6 @@ class InvariantMonitor:
         self.async_monitor = AsyncInvariantMonitor()
         self._async_records_missing = False
 
-    _PREPARED_BOUNDARY_LIMIT_TICKS = 20
-    _PREPARED_RECOVERY_LIMIT_TICKS = 20
 
     def _record(self, tick: int, code: str, detail: str) -> None:
         if not any(item[1] == code for item in self.violations):
@@ -155,16 +191,6 @@ class InvariantMonitor:
             self.coverage_gaps.add("I18-I22: actual asynchronous records unavailable")
         else:
             self.async_monitor.check(e.async_work_diagnostics, e.active_motion_mailboxes)
-            self.async_monitor.check_prepared_liveness(
-                PreparedHandoffActivity(
-                    movement_tick=e.tick,
-                    prepared_successor_required=e.prepared_successor_required,
-                    pending_action_boundary_index=e.pending_action_boundary_index,
-                    controller_state=e.prepared_controller_state,
-                ),
-                boundary_limit_ticks=self._PREPARED_BOUNDARY_LIMIT_TICKS,
-                recovery_limit_ticks=self._PREPARED_RECOVERY_LIMIT_TICKS,
-            )
             for code, detail in self.async_monitor.violations:
                 self._record(e.tick, code, detail)
         if (e.goal_state.allowed_modes != frozenset({MovementMode.WALK})
@@ -254,13 +280,19 @@ class InvariantMonitor:
                 "information need is foreign or lacks search-frontier identity",
             )
         normal_satisfied_hold = (
-            e.session_state is NavigationSessionState.EXECUTING
+            not e.goal_motion_active
+            and e.session_state is NavigationSessionState.EXECUTING
             and e.reach_policy is GoalReachPolicy.KEEP_ACTIVE_ON_REACH
             and e.observed_goal_status is ObservedGoalStatus.SATISFIED
             and not e.active_waits
             and e.recovery_wait_status is None
             and e.wait_frames == 0
             and not e.body_control_activities
+        ) or (
+            e.task_demand_state is TaskDemandState.STABLE_SATISFIED
+            and not e.active_waits
+            and e.recovery_wait_status is None
+            and e.wait_frames == 0
         )
         if self._last_position is not None:
             moved = math.dist(e.position, self._last_position)
@@ -309,7 +341,7 @@ class InvariantMonitor:
                 and body_progress.action_index
                     > self._body_progress_action_index
             )
-            if (new_owner or revision_advanced or body_action_advanced
+            if (normal_satisfied_hold or new_owner or revision_advanced or body_action_advanced
                     or route_progressed or action_progressed):
                 self._body_progress_stalled_ticks = 0
             else:
@@ -415,7 +447,10 @@ class InvariantMonitor:
             self._retries_without_progress.add(e.retry_attempt_id)
             if len(self._retries_without_progress) > 6:
                 self._record(e.tick, "I5", "more than six failed attempts without progress")
-        if e.applied_request is not None:
+        if e.applied_input_sample is not None and e.applied_input_sample.state == "default_active":
+            if not _has_sampled_default_parent(e):
+                self._record(e.tick, "I6", "default sample has no matching issued and sampled parent")
+        elif e.applied_request is not None:
             matching = [c for c in e.issued_commands if c[0] == e.applied_request]
             if (not matching or matching[-1][1] != e.applied_movement
                     or not matching[-1][2] <= e.tick or e.now_ns >= matching[-1][3]):

@@ -10,7 +10,7 @@ from mc2p.motion_nav.external_motion import ExternalMotionEventV1, ExternalMotio
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
 from mc2p.skills.external_motion_recovery_driver import ExternalMotionRecoveryDriver
 from tests.follow_v3_fixtures import follow_snapshot, observed_block
-from tests.test_follow_driver import FollowBackend
+from tests.follow_backend_fixture import FollowBackend
 from tests.test_player_runtime import _RecordingTrace
 
 

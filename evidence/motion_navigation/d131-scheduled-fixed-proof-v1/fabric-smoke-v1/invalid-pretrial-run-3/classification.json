@@ -1,0 +1,11 @@
+{
+  "schema": "mc2p.d131-invalid-pretrial-run.v1",
+  "status": "INVALID_PRETRIAL_RUN",
+  "subtype": "tool",
+  "cause": "the temporary launcher used the D123 local alias instead of the exported D128 helper name",
+  "fabric_started": false,
+  "parent_dispatched": false,
+  "counts_as_valid_attempt": false,
+  "product_conclusion": null,
+  "repair": "call scripts.d128_repository_jdk.resolve_repository_jdk directly"
+}

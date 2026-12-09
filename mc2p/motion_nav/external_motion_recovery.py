@@ -76,6 +76,7 @@ class ExternalMotionRecoveryController:
         self._generation = 0
         self._last_sequence: int | None = None
         self._last_tick: int | None = None
+        self._last_event_tick: int | None = None
         self._stable_ticks = 0
         self._ground_hold_started = False
         self._active = False
@@ -106,6 +107,7 @@ class ExternalMotionRecoveryController:
         self._generation = event.generation
         self._last_sequence = event.observation_sequence_id
         self._last_tick = event.movement_tick_id
+        self._last_event_tick = event.movement_tick_id
         self._stable_ticks = 0
         self._ground_hold_started = False
         self._active = True
@@ -126,12 +128,13 @@ class ExternalMotionRecoveryController:
             return False
         if event.generation < self._generation:
             raise ContractViolation("external recovery event generation moved backward")
-        if event.movement_tick_id < self._last_tick:
+        if event.movement_tick_id < self._last_event_tick:
             raise ContractViolation("external recovery event movement tick moved backward")
         self._event_count += 1
         self._generation = event.generation
+        self._last_event_tick = event.movement_tick_id
         self._last_sequence = max(self._last_sequence, event.observation_sequence_id)
-        self._last_tick = event.movement_tick_id
+        self._last_tick = max(self._last_tick, event.movement_tick_id)
         self._stable_ticks = 0
         if self._event_count > self.config.maximum_events:
             self._task_limit_reason = "event_budget_exhausted"

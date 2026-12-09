@@ -1,0 +1,68 @@
+{
+  "checks": [
+    {
+      "name": "targeted_regression_after_final_fixture_fix",
+      "result": "50/50 PASS"
+    },
+    {
+      "name": "formal_offline_preflight_after_final_fixture_fix",
+      "result": "PASS; component 3/3 and 36/36; Java/overlay PASS"
+    },
+    {
+      "name": "parent_pending_at_d",
+      "result": "PASS; request 14 pending tick 34"
+    },
+    {
+      "name": "parent_exact_application_at_s",
+      "result": "PASS; request 14 applied tick 38"
+    },
+    {
+      "name": "prestart_to_main",
+      "result": "PASS"
+    },
+    {
+      "name": "committed_suffix_delivery",
+      "result": "FAIL; request 15 pending tick 39, missed tick 40"
+    },
+    {
+      "name": "terminal_and_driver_release",
+      "result": "FAIL; no terminal in 80 frames, driver source retained"
+    },
+    {
+      "name": "safety",
+      "result": "PASS; health 20->20, grounded, zero damage"
+    },
+    {
+      "name": "matrix",
+      "result": "NOT RUN; not authorized"
+    }
+  ],
+  "regression_commands": [
+    {
+      "result": "50/50 PASS",
+      "scope": "D130/D131/D132/D133 adjacent"
+    },
+    {
+      "result": "17/17 PASS",
+      "scope": "D123 Fabric transport"
+    },
+    {
+      "result": "1/1 PASS",
+      "scope": "D133 compact standalone release contract"
+    },
+    {
+      "result": "1/1 PASS",
+      "scope": "frozen production semantic coverage"
+    },
+    {
+      "result": "PASS",
+      "scope": "compact JSON and four manifests"
+    },
+    {
+      "result": "PASS",
+      "scope": "py_compile and git diff --check"
+    }
+  ],
+  "schema": "mc2p.d133-fabric-smoke-verification.v1",
+  "status": "FAILED_STOPPED_ON_PRODUCT_FAILURE"
+}

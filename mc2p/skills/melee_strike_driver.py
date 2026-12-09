@@ -26,13 +26,15 @@ from mc2p.skills.attack_evidence import (
     AttackAttemptPhase,
     AttackAttemptReportV1,
     AttackEvidenceGrade,
+    TARGET_LEFT_REACH_REJECTION_REASONS,
 )
-from mc2p.skills.combat_aim import combat_aim_angles
+from mc2p.skills.combat_aim import PointSightCheck, combat_aim_angles
 from mc2p.skills.fixed_melee import (
     CombatTargetV1, FixedMeleeDecisionV1, FixedMeleePhase,
     MAX_COARSE_ATTACK_DISTANCE_BLOCKS, decide_fixed_melee,
 )
 from mc2p.skills.follow_tracking import project_playground_view
+from mc2p.skills.gaze_arbiter import FAST_STEP_DEGREES
 from mc2p.skills.navigation_look import ObservationGate
 
 
@@ -40,6 +42,12 @@ STEP_LEASE_NS = 250_000_000
 TASK_LIMIT_NS = 30_000_000_000
 CONFIRMATION_NS = 1_000_000_000
 MAX_AIM_ATTEMPTS = 20
+
+
+@dataclass(frozen=True, slots=True)
+class MeleeStrikeYield:
+    """Advance navigation alone while the strike waits for compatible look."""
+    proposals: tuple[ControlFrameProposalV1, ...]
 
 
 class MeleeStrikeOutcome(StrEnum):
@@ -71,7 +79,9 @@ class MeleeStrikeDriver:
     def __init__(self, runtime: PlayerRuntimeV1, *,
                  clock_ns: Callable[[], int] = time.perf_counter_ns,
                  task_deadline_ns: int | None = None,
-                 attempt_sequence: int = 1) -> None:
+                 attempt_sequence: int = 1,
+                 point_sight_clear: PointSightCheck | None = None,
+                 use_surface_reach: bool = False) -> None:
         if type(runtime) is not PlayerRuntimeV1:
             raise ContractViolation("melee strike driver requires formal Runtime")
         if runtime.state is not RuntimeStateV1.READY or type(runtime.observation) is not ObservationSnapshotV3:
@@ -81,9 +91,13 @@ class MeleeStrikeDriver:
         require_nonnegative_int(attempt_sequence, "melee strike attempt sequence")
         if attempt_sequence == 0:
             raise ContractViolation("melee strike attempt sequence must be positive")
+        if point_sight_clear is not None and not callable(point_sight_clear):
+            raise ContractViolation("melee strike point sight check must be callable")
         self.runtime = runtime
         self._clock = clock_ns
         self._fixed_deadline_ns = task_deadline_ns
+        self._point_sight_clear = point_sight_clear
+        self._use_surface_reach = use_surface_reach
         self._target: CombatTargetV1 | None = None
         self._clock_id: str | None = None
         self._task: TaskIntentV0 | None = None
@@ -102,6 +116,7 @@ class MeleeStrikeDriver:
         self._confirmation_deadline_ns: int | None = None
         self._hit_observed = False
         self._aim_attempts = 0
+        self._strike_yield_frames = 0
         self._cancel_after_submit = False
         self._target_revised_after_submit = False
         self._external_motion_observation_only = False
@@ -202,7 +217,12 @@ class MeleeStrikeDriver:
     @staticmethod
     def _explicitly_dead(observation: ObservationSnapshotV3, track_id: str) -> bool:
         entity = observation.tracked_entity.value
-        return entity is not None and entity.track_id == track_id and entity.is_dead
+        if entity is not None and entity.track_id == track_id and (
+            entity.is_dead or entity.pose == "dying"
+        ):
+            return True
+        visible = MeleeStrikeDriver._visible_target(observation, track_id)
+        return visible is not None and visible.pose == "dying"
 
     @staticmethod
     def _tracked_health(
@@ -252,9 +272,7 @@ class MeleeStrikeDriver:
         self._task_deadline_ns = deadline
         self._task = self._make_task(target)
         entity = self._visible_target(observation, target.track_id)
-        distance = None if entity is None else math.hypot(
-            entity.relative_position.x, entity.relative_position.z,
-        )
+        distance = self._coarse_distance(entity)
         if distance is not None and distance > MAX_COARSE_ATTACK_DISTANCE_BLOCKS:
             self._state, self._reason = "needs_approach", "outside_stable_attack_distance"
         else:
@@ -290,6 +308,15 @@ class MeleeStrikeDriver:
         self._task = self._make_task(target)
         self._phase = FixedMeleePhase.ALIGNING
         self._state, self._reason = "acquiring_interaction", "interaction_observation_required"
+
+    def _coarse_distance(self, entity) -> float | None:
+        if entity is None:
+            return None
+        rel = entity.relative_position
+        if self._use_surface_reach:
+            box = entity.bounding_box_size
+            return math.hypot(max(0.0, abs(rel.x) - box.x / 2), max(0.0, abs(rel.z) - box.z / 2))
+        return math.hypot(rel.x, rel.z)
 
     def _ensure_combat_source(self) -> IntentSourceV1:
         if self._combat_source is None:
@@ -456,7 +483,7 @@ class MeleeStrikeDriver:
         additional_proposals: tuple[ControlFrameProposalV1, ...] = (),
         additional_proposal_supplier: (
             Callable[[OrderedIntentV1 | None],
-                     tuple[ControlFrameProposalV1, ...]] | None
+                     tuple[ControlFrameProposalV1, ...] | MeleeStrikeYield] | None
         ) = None,
     ) -> RuntimeStepResultV1:
         assert self._task is not None and self._target is not None
@@ -505,6 +532,10 @@ class MeleeStrikeDriver:
         self._drop_combat_source()
         self._state, self._reason = state, reason
 
+    @property
+    def strike_yield_frames(self) -> int:
+        return self._strike_yield_frames
+
     def interrupt_for_external_motion(
         self, profile: BehaviorProfileV0, reason: str,
     ) -> str:
@@ -547,7 +578,8 @@ class MeleeStrikeDriver:
             self._finish("complete", "target_dead")
             return
         entity = self._visible_target(observation, self._target.track_id)
-        if entity is None:
+        if (entity is None and self._confirmed_hit_evidence(observation)
+                is not AttackEvidenceGrade.SOURCE_CONFIRMED):
             if self._clock() >= self._confirmation_deadline_ns:
                 self._finish_attempt(AttackAttemptOutcome.CONFIRMATION_TIMEOUT)
                 self._finish("failed", "confirmation_deadline_reached")
@@ -576,7 +608,9 @@ class MeleeStrikeDriver:
             item.reason for item in decision.candidates
             if item.candidate_id == selected
         )
-        if selected == "complete":
+        if (selected == "complete" or (self._attack_submitted
+                and self._confirmed_hit_evidence(observation)
+                is AttackEvidenceGrade.SOURCE_CONFIRMED)):
             evidence = self._confirmed_hit_evidence(observation)
             if evidence is None:
                 if self._clock() >= self._confirmation_deadline_ns:
@@ -606,7 +640,7 @@ class MeleeStrikeDriver:
         additional_proposals: tuple[ControlFrameProposalV1, ...] = (),
         additional_proposal_supplier: (
             Callable[[OrderedIntentV1 | None],
-                     tuple[ControlFrameProposalV1, ...]] | None
+                     tuple[ControlFrameProposalV1, ...] | MeleeStrikeYield] | None
         ) = None,
     ) -> RuntimeStepResultV1 | None:
         if type(profile) is not BehaviorProfileV0:
@@ -635,9 +669,7 @@ class MeleeStrikeDriver:
             self._finish("complete", "target_dead")
             return None
         entity = self._visible_target(observation, self._target.track_id)
-        distance = None if entity is None else math.hypot(
-            entity.relative_position.x, entity.relative_position.z,
-        )
+        distance = self._coarse_distance(entity)
         if (not self._attack_submitted and distance is not None
                 and distance > MAX_COARSE_ATTACK_DISTANCE_BLOCKS):
             self._drop_combat_source()
@@ -653,6 +685,7 @@ class MeleeStrikeDriver:
             self._state, self._reason = "aligning", "interaction_observation_acquired"
             return result
 
+        previous_reason = self._reason
         self._generation += 1
         phase = FixedMeleePhase.CONFIRMING_HIT if self._attack_submitted else self._phase
         decision_time_ns = self._clock()
@@ -669,7 +702,9 @@ class MeleeStrikeDriver:
         selected = decision.selected_candidate_id
         self._reason = next(item.reason for item in decision.candidates
                             if item.candidate_id == selected)
-        if selected == "complete":
+        if (selected == "complete" or (self._attack_submitted
+                and self._confirmed_hit_evidence(observation)
+                is AttackEvidenceGrade.SOURCE_CONFIRMED)):
             evidence = self._confirmed_hit_evidence(observation)
             if evidence is None:
                 if self._clock() >= self._confirmation_deadline_ns:
@@ -718,50 +753,107 @@ class MeleeStrikeDriver:
         intent_id = None
         envelope = None
         if selected == "aim":
-            if self._aim_attempts >= MAX_AIM_ATTEMPTS:
-                self._finish("failed", "aim_not_confirmed")
-                return None
-            self._aim_attempts += 1
             entity = self._visible_target(observation, self._target.track_id)
             assert entity is not None
             own = observation.self_state.value
             if own is None or own.eye_height_blocks is None:
                 self._finish("failed", "eye_height_not_observed")
                 return None
-            yaw, pitch = combat_aim_angles(
-                entity.relative_position,
-                entity.bounding_box_size,
-                own.eye_height_blocks,
+            angles = (
+                combat_aim_angles(
+                    entity.relative_position,
+                    entity.bounding_box_size,
+                    own.eye_height_blocks,
+                )
+                if self._point_sight_clear is None
+                else combat_aim_angles(
+                    entity.relative_position,
+                    entity.bounding_box_size,
+                    own.eye_height_blocks,
+                    own_position=own.position,
+                    sight_clear=self._point_sight_clear,
+                )
             )
+            if angles is None:
+                self._drop_combat_source()
+                self._state, self._reason = "needs_approach", "aim_line_of_sight_blocked"
+                return None
+            if self._aim_attempts >= MAX_AIM_ATTEMPTS:
+                self._finish("failed", "aim_not_confirmed")
+                return None
+            yaw, pitch = angles
             view = project_playground_view(observation, self._clock(), self._clock_id)
-            look = self._gate.request(view, yaw, pitch, self._clock(),
-                                      yaw_tolerance=.5, pitch_tolerance=.5)
+            aim_gate = ObservationGate()
+            look = aim_gate.request(view, yaw, pitch, self._clock(),
+                                   yaw_tolerance=.5, pitch_tolerance=.5, yaw_cap=FAST_STEP_DEGREES)
             intent_id, envelope = self._submit(look=look)
-            self._phase = FixedMeleePhase.ALIGNING
         elif selected == "attack":
             entity = self._visible_target(observation, self._target.track_id)
             assert entity is not None
-            self._attack_observation_sequence_id = observation.sequence_id
-            self._attack_world_tick = observation.world_time_ticks.value
-            self._pre_attack_damage_event_sequence = max(
-                (event.event_sequence_id for event in observation.damage_events),
-                default=0,
+            own = observation.self_state.value
+            if own is None or own.eye_height_blocks is None:
+                self._finish("failed", "eye_height_not_observed")
+                return None
+            angles = (
+                combat_aim_angles(
+                    entity.relative_position,
+                    entity.bounding_box_size,
+                    own.eye_height_blocks,
+                )
+                if self._point_sight_clear is None
+                else combat_aim_angles(
+                    entity.relative_position,
+                    entity.bounding_box_size,
+                    own.eye_height_blocks,
+                    own_position=own.position,
+                    sight_clear=self._point_sight_clear,
+                )
             )
-            self._pre_attack_hurt = entity.hurt_animation_ticks
-            self._pre_attack_health = self._tracked_health(
-                observation, self._target.track_id,
+            if angles is None:
+                self._drop_combat_source()
+                self._state, self._reason = "needs_approach", "aim_line_of_sight_blocked"
+                return None
+            yaw, pitch = angles
+            look = LookV1(
+                yaw_delta_degrees=(yaw - own.yaw_degrees + 180.) % 360. - 180.,
+                pitch_delta_degrees=pitch - own.pitch_degrees,
             )
-            self._confirmation_deadline_ns = self._clock() + CONFIRMATION_NS
             intent_id, envelope = self._submit(
+                look=look,
                 operation=AttackEntityV1(self._target.track_id),
             )
-            self._attempt_phase = AttackAttemptPhase.PROPOSED
-            self._attempt_intent_id = intent_id
         elif selected == "wait_hurt_clear":
             self._phase = FixedMeleePhase.WAITING_HURT_CLEAR
         elif selected == "wait_cooldown":
             self._phase = FixedMeleePhase.WAITING_COOLDOWN
 
+        if envelope is not None and additional_proposal_supplier is not None:
+            if additional_proposals:
+                raise ContractViolation("control proposal supplier is invalid")
+            supplied = additional_proposal_supplier(envelope)
+            if type(supplied) is MeleeStrikeYield:
+                self._drop_combat_source()
+                self._strike_yield_frames += 1
+                self._generation -= 1
+                self._reason = previous_reason
+                return self._runtime_step(profile, owner_deadline_ns,
+                                          additional_proposals=supplied.proposals)
+            additional_proposals = supplied
+            additional_proposal_supplier = None
+        if selected == "aim":
+            self._aim_attempts += 1
+            self._gate = aim_gate
+            self._phase = FixedMeleePhase.ALIGNING
+        elif selected == "attack":
+            self._attack_observation_sequence_id = observation.sequence_id
+            self._attack_world_tick = observation.world_time_ticks.value
+            self._pre_attack_damage_event_sequence = max(
+                (event.event_sequence_id for event in observation.damage_events), default=0)
+            self._pre_attack_hurt = entity.hurt_animation_ticks
+            self._pre_attack_health = self._tracked_health(observation, self._target.track_id)
+            self._confirmation_deadline_ns = self._clock() + CONFIRMATION_NS
+            self._attempt_phase = AttackAttemptPhase.PROPOSED
+            self._attempt_intent_id = intent_id
         result = self._runtime_step(
             profile, owner_deadline_ns, envelope,
             additional_proposals=additional_proposals,
@@ -802,6 +894,13 @@ class MeleeStrikeDriver:
             self._attack_submissions += 1
             self._attempt_receipt_status = None if receipt is None else receipt.status
             if receipt is not None and receipt.status == "operation_rejected":
+                if receipt.reason in TARGET_LEFT_REACH_REJECTION_REASONS:
+                    self._finish_attempt(AttackAttemptOutcome.TARGET_LEFT_REACH)
+                    self._finish(
+                        "needs_approach",
+                        "client_rejected/" + receipt.reason,
+                    )
+                    return result
                 self._finish_attempt(AttackAttemptOutcome.GATE_REJECTED)
                 self._finish(
                     "operation_rejected",
@@ -850,10 +949,11 @@ class MeleeStrikeDriver:
             self._hit_observed = bool(entity is not None
                                       and entity.hurt_animation_ticks is not None
                                       and entity.hurt_animation_ticks > 0)
-        self._event(
-            "combat_cancel", "mc2p.combat-cancel.v1",
-            cancel_reason=reason,
-        )
+        if self.runtime.state is RuntimeStateV1.READY:
+            self._event(
+                "combat_cancel", "mc2p.combat-cancel.v1",
+                cancel_reason=reason,
+            )
         evidence = (
             self._confirmed_hit_evidence(observation)
             if type(observation) is ObservationSnapshotV3 else None

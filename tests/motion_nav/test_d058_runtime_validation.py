@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """D058-B validates admitted Walk proofs before advancing body control."""
 from dataclasses import replace
 import math
@@ -87,7 +89,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
         route = _admit(world, request, candidate, candidate.path[0].position)
         return world, candidate, route
 
-    def _mixed_route(self):
+    def _mixed_candidate(self):
         session = WorldSessionId("d058-runtime-mixed")
         world = WorldKnowledge(session)
         observed = ObservationStamp(session, 1, 1, "test-clock", 50_000_000)
@@ -110,9 +112,73 @@ class D058RuntimeValidationTests(unittest.TestCase):
         request, candidate = _candidate(
             world, (0, 0), (3, 0), request_id="d058-runtime-mixed",
         )
+        return world, request, candidate
+
+    def _mixed_route(self):
+        world, request, candidate = self._mixed_candidate()
         return world, _admit(
             world, request, candidate, candidate.path[0].position,
         )
+
+    def _pending_with_admission_frame_changes(self):
+        world, request, candidate = self._mixed_candidate()
+        position = candidate.path[0].position
+        incumbent = _admit(world, request, candidate, position)
+        strict = next(
+            owner for owner in incumbent.validation_plan.owners
+            if owner.kind is DependencyOwnerKind.STRICT_ACTION
+        )
+        cell = next(
+            cell for cell in incumbent.validation_plan.dependencies_for_owner(
+                strict.owner_id,
+            )
+            if cell[1] >= 1 and world.view().cell(cell).knowledge is CellKnowledge.AIR
+        )
+        frame = replace(make_frame(world, 3, position), changed_cells=(cell,))
+        decision = RouteAdmitter().admit_surface(
+            candidate, frame, expected_request_id=request.request_id,
+            goal_id=request.goal_id, goal_revision=request.goal_revision,
+            changed_cells=(),
+        )
+        self.assertIsNotNone(decision.route, decision)
+        pending = decision.route
+        supervisor = ExecutionSupervisor()
+        ledger = InputApplicationLedger()
+        earlier = make_frame(world, 2, position)
+        self.assertTrue(supervisor.offer_route(
+            RouteControl(incumbent, _FrameExecutor(incumbent.action_route)),
+            earlier, ledger, _ground_anchor(earlier),
+        ))
+        self.assertTrue(supervisor.offer_route(
+            RouteControl(pending, _FrameExecutor(pending.action_route)),
+            frame, ledger, _ground_anchor(frame),
+        ))
+        return supervisor, world, frame, cell
+
+    def test_pending_route_keeps_changes_already_seen_at_admission(self):
+        supervisor, _, frame, _ = self._pending_with_admission_frame_changes()
+
+        validation = supervisor._validate_routes(frame)
+
+        self.assertIs(validation.incumbent.reason,
+                      ActiveRouteValidationReason.STRICT_OWNER_CHANGED)
+        self.assertIs(validation.pending.disposition,
+                      ActiveRouteValidationDisposition.UNAFFECTED)
+        self.assertTrue(supervisor.has_pending_route)
+
+    def test_pending_route_stops_on_later_change_to_admitted_dependency(self):
+        supervisor, world, frame, cell = self._pending_with_admission_frame_changes()
+        world.observe_blocks(
+            ObservationStamp(world.session, 4, 4, "test-clock", 200_000_000),
+            {cell: BlockGeometry.full_cube("minecraft:stone")},
+        )
+        updated = replace(make_frame(world, 4, frame.body.position), changed_cells=(cell,))
+
+        validation = supervisor._validate_routes(updated)
+
+        self.assertIs(validation.pending.reason,
+                      ActiveRouteValidationReason.STRICT_OWNER_CHANGED)
+        self.assertFalse(supervisor.has_pending_route)
 
     def _walk_drop_executor(self):
         world = flat_surface_world(5)
@@ -161,10 +227,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
         ))
         initial = make_frame(world, 80, (.5, 1.0, 1.5))
         boundary = make_frame(world, 81, start.position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-            air_profiles=(drop_profile,),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (drop_profile,)}}))
         executor.start(route, initial)
         active = ActiveRoute(
             route.route_id, 1, "d058-pending-request", "d058-pending-goal", 1,
@@ -182,9 +245,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
         point = route.action_route.actions[0].fixed_route.points[0]
         position = point.x, point.y, point.z
         initial = make_frame(world, 60, position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         control = RouteControl(route, executor)
         supervisor = ExecutionSupervisor()
@@ -673,10 +734,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             active.action_route,
             actions=(actions[0], replace(actions[1], entry_window=None)),
         )
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}))
         executor.start(route_without_window, initial)
 
         entered = executor.enter_upcoming_action_boundary(1, boundary)
@@ -892,9 +950,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
     def test_actual_walk_decision_exports_progress_but_no_controller_does_not(self):
         world, candidate, route = self._route(goal=(2, 1))
         initial = make_frame(world, 2, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         fixed_route_id = route.action_route.actions[0].fixed_route.route_id
         fixed = FixedRouteDecision(
@@ -909,9 +965,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             RouteProgressEvidence(0, fixed_route_id, .25, initial.body.sequence_id),
         )
 
-        idle = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        ).decide(initial)
+        idle = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})).decide(initial)
         self.assertIsNone(idle.route_progress_evidence)
 
         step_world, step_candidate, step_request = B07StepRouteTests().candidate()
@@ -925,18 +979,14 @@ class D058RuntimeValidationTests(unittest.TestCase):
             goal_revision=step_request.goal_revision,
             changed_cells=(),
         ).route
-        strict = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        strict = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         strict.start(step_route.action_route, step_initial)
         self.assertIsNone(strict.decide(step_initial).route_progress_evidence)
 
     def test_failed_ground_decision_does_not_retire_walk_owners(self):
         world, candidate, route = self._route()
         initial = make_frame(world, 2, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         control = RouteControl(route, executor)
         before = control.effective_dependencies
@@ -975,7 +1025,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
 
         # This case exercises the fail-closed owner with no exact initial
         # proof. F2 can now rebind a real first-leg proof to its reference.
-        with patch.object(RouteAdmitter, '_forward_ground_entry', return_value=None):
+        with patch('mc2p.motion_nav.route_docking.select_forward_ground_entry', return_value=None):
             route = _admit(world, request, candidate, (1.5, 1, 1.636))
 
         initial = route.validation_plan.initial_connection
@@ -1013,9 +1063,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
     def test_supervisor_discards_invalid_pending_without_stopping_incumbent(self):
         world, candidate, route = self._route(goal=(2, 1))
         current = make_frame(world, 3, candidate.path[0].position)
-        incumbent_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        incumbent_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         incumbent_executor.start(route.action_route, current)
         incumbent = RouteControl(route, incumbent_executor)
         pending_route = replace(
@@ -1060,9 +1108,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
     def test_incumbent_blocker_stops_before_any_forward_input(self):
         world, candidate, route = self._route(goal=(2, 1))
         initial = make_frame(world, 2, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         control = RouteControl(route, executor)
         supervisor = ExecutionSupervisor()
@@ -1151,7 +1197,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             world, (1, 1), (1, 2), request_id="d058-unmapped-runtime",
             goal_state=goal,
         )
-        with patch.object(RouteAdmitter, '_forward_ground_entry', return_value=None):
+        with patch('mc2p.motion_nav.route_docking.select_forward_ground_entry', return_value=None):
             route = _admit(world, request, candidate, (1.5, 1, 1.636))
         initial = route.validation_plan.initial_connection
         owner = route.validation_plan.owner(initial.owner_ref)
@@ -1194,9 +1240,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             for position in changed_positions
         ))
         initial = make_frame(world, 2, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         control = RouteControl(route, executor)
         supervisor = ExecutionSupervisor()
@@ -1248,9 +1292,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             make_frame(world, 3, (1.5, 1, 1.5)),
             changed_cells=(shared,),
         )
-        incumbent_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        incumbent_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         incumbent_executor.start(route.action_route, current)
         incumbent = RouteControl(route, incumbent_executor)
         successor_route = replace(
@@ -1258,9 +1300,7 @@ class D058RuntimeValidationTests(unittest.TestCase):
             route_id="d058-four-query-pending",
             source_request_id="d058-four-query-request",
         )
-        pending_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        pending_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         pending_executor.start(successor_route.action_route, current)
         pending = RouteControl(successor_route, pending_executor)
         supervisor = ExecutionSupervisor()

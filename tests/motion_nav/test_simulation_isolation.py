@@ -32,7 +32,7 @@ class SimulationIsolationTests(unittest.TestCase):
 
     def test_landing_safety_is_the_same_before_and_after_late_input_task(self):
         safety = interruption_checks.SupervisedInterruptionTests(
-            "test_removed_landing_support_is_rechecked_four_ticks_before_departure",
+            "test_removed_landing_support_is_rejected_before_drop_submission",
         )
         mutator = handoff_checks.RouteHandoffTests(
             "test_ready_probe_waits_for_selected_route_and_keeps_late_input_owner",

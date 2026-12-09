@@ -47,7 +47,8 @@ def _block_value(block: ObservedBlockV3) -> dict:
 def follow_snapshot(*, sequence=0, received=100_000_000, position=(-1, 64, -2),
                     entities=None, blocks=(), truncated=False, yaw=0, pitch=0,
                     episode="episode-1", self_changes=None, gui_changes=None,
-                    profile="navigation_v1", sensor_profile_revision=4):
+                    profile="navigation_v1", sensor_profile_revision=4, full_view_air=False,
+                    visible_air_cells=None):
     """Build a real V3 snapshot while preserving the established follow literals."""
     payload = valid_payload_value(profile)
     payload["generation_id"] = sequence
@@ -71,10 +72,18 @@ def follow_snapshot(*, sequence=0, received=100_000_000, position=(-1, 64, -2),
     payload["gui"]["value"].update(gui_changes or {})
     perception = payload["perception"]["value"]
     if sensor_profile_revision == 3:
-        perception.update(sensor_profile_revision=3, ray_columns=159, ray_rows=9)
+        perception.update(
+            sensor_profile_revision=3, ray_columns=159, ray_rows=9,
+            visibility_rules_id="legacy_ray_visibility_v3",
+            entity_visibility_near_model="legacy_five_point_raycast_0_32",
+            entity_visibility_far_model="legacy_five_point_raycast_0_32",
+        )
     elif sensor_profile_revision != 4:
         raise ValueError("fixture sensor profile must be 3 or 4")
     perception.update(
+        full_view_air=full_view_air,
+        visible_air_cells=(None if visible_air_cells is None else dict(
+            origin=list(visible_air_cells.origin), offsets=[list(row) for row in visible_air_cells.offsets])),
         blocks=[_block_value(block) for block in sorted(blocks, key=lambda item: item.position)],
         visible_entities=[player_value()] if entities is None else list(entities),
         entities_truncated=truncated,

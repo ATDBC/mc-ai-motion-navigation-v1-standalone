@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """Inline simulation budgets are deterministic; production budgets stay real."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -30,7 +32,7 @@ class InlinePlanningClockTests(unittest.TestCase):
             1, "deterministic-budget", "budget-goal", 1, world.session.value,
             SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(4, 4, 1, 0),
         )
-        return snapshot, ordinary_profile(), step_profile(), request
+        return snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request
 
     def inline(self, fixture):
         worker = InlinePlannerWorker()
@@ -50,23 +52,21 @@ class InlinePlanningClockTests(unittest.TestCase):
                 self.assertEqual(changed, reference)
 
     def test_production_entry_and_process_worker_keep_real_time_budget(self):
-        snapshot, ground, step, request = self.fixture()
+        snapshot, ground, profiles, request = self.fixture()
         tiny = replace(request, maximum_planning_seconds=1e-9)
-        candidate = known_map_planner.plan_known_surface_snapshot(
-            snapshot, ground, step, tiny,
-        )
+        candidate = known_map_planner.plan_known_surface_snapshot(snapshot, ground, profiles, tiny)
         self.assertIs(candidate.status, SurfacePlanningStatus.TIMEOUT)
         with PlannerWorker() as worker:
-            worker.submit_surface_snapshot(snapshot, ground, step, tiny)
+            worker.submit_surface_snapshot(snapshot, ground, profiles, tiny)
             # Queue timeout bounds a broken process, not the search verdict.
             candidate = worker._results.get(timeout=10)
         self.assertIs(candidate.status, SurfacePlanningStatus.TIMEOUT)
 
     def test_search_expansion_limit_still_bounds_inline_work(self):
-        snapshot, ground, step, request = self.fixture()
+        snapshot, ground, profiles, request = self.fixture()
         limited = replace(request, maximum_expansions=1)
-        candidate = self.inline((snapshot, ground, step, limited))
-        reference = self.inline((snapshot, ground, step, request))
+        candidate = self.inline((snapshot, ground, profiles, limited))
+        reference = self.inline((snapshot, ground, profiles, request))
         self.assertIs(reference.status, SurfacePlanningStatus.COMPLETE)
         self.assertIs(candidate.status, SurfacePlanningStatus.TIMEOUT)
         # The reported count includes the node where the limit was checked;

@@ -35,6 +35,25 @@ def receipt_v3_value(**overrides):
 
 
 class ActionReceiptTests(unittest.TestCase):
+    def test_v5_preserves_ordinary_input_and_timing_evidence_on_wire(self):
+        from mc2p.backends.client_behavior_payload import decode_behavior_receipt
+        from mc2p.contracts.action_receipt import (
+            ClientBehaviorReceiptV5, ClientTimingStatusV1, behavior_receipt_from_mapping,
+        )
+        raw = receipt_v3_value()
+        raw.update(schema_version="mc2p.client_action_receipt.v5",
+                   dropped_input_samples=0, oldest_retained_input_tick=4,
+                   timing_events=[dict(status="window_applied", movement_tick_id=4,
+                                       episode_id="episode", request_sequence_id=0)])
+        parsed = behavior_receipt_from_mapping(raw)
+        self.assertIs(type(parsed), ClientBehaviorReceiptV5)
+        self.assertEqual(parsed.last_input_sample.movement_tick_id, 4)
+        self.assertIs(parsed.timing_events[0].status, ClientTimingStatusV1.WINDOW_APPLIED)
+        self.assertEqual(decode_behavior_receipt(json.dumps(raw).encode()), raw)
+        for change in ({"extra": []}, {"timing_events": {}}, {"input_applications": {}}):
+            with self.subTest(change=change), self.assertRaises(ContractViolation):
+                decode_behavior_receipt(json.dumps({**raw, **change}).encode())
+
     def test_v3_receipt_preserves_exact_last_input_application(self):
         from mc2p.contracts.action_receipt import (
             ClientBehaviorReceiptV3, ClientInputApplicationV1,

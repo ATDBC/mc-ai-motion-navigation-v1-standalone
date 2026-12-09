@@ -1,0 +1,66 @@
+{
+  "base_commit": "a8cd848010e5a233542dd5ab7f3bed5459b36547",
+  "fabric_smoke": {
+    "product_failures": 1,
+    "valid_completed": 0,
+    "valid_required": 3
+  },
+  "independent_review": "PASS",
+  "invalid_pretrial_runs": [
+    {
+      "classification": "tool-launcher-import",
+      "consumes_attempt": false,
+      "fabric_started": false,
+      "id": "invalid-pretrial-run-1"
+    },
+    {
+      "classification": "fixture-adapter",
+      "consumes_attempt": false,
+      "fabric_started": true,
+      "first_movement_trial_started": false,
+      "id": "invalid-pretrial-run-2"
+    }
+  ],
+  "matrix": {
+    "authorized": false,
+    "run": false
+  },
+  "next_step": "new decision required for committed suffix delivery lead and bounded release after explicit suffix rejection",
+  "offline_preflight": {
+    "component_matrix": {
+      "passed": 36,
+      "total": 36
+    },
+    "component_smoke": {
+      "passed": 3,
+      "total": 3
+    },
+    "java_overlay": "PASS",
+    "status": "PASS"
+  },
+  "platform": "Windows",
+  "product_failure": {
+    "anchor_tick": 26,
+    "damage_events": [],
+    "delivery_lead_ticks": 4,
+    "dispatch_tick": 34,
+    "driver_source_released": false,
+    "final_grounded": true,
+    "health_final": 20.0,
+    "health_start": 20.0,
+    "id": "product-failure-run-1",
+    "next_request_sequence_id": 15,
+    "next_result": "window_missed_at_tick_40",
+    "next_window": [
+      39,
+      39
+    ],
+    "parent_first_application_tick": 38,
+    "parent_request_sequence_id": 14,
+    "reason": "committed_input_rejected",
+    "scheduled_tick": 38,
+    "terminal_reached": false
+  },
+  "schema": "mc2p.d133-fabric-smoke-summary.v1",
+  "status": "PARTIAL_STOPPED"
+}

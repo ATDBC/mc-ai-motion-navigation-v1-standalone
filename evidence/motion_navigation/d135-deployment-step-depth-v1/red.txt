@@ -1,0 +1,3 @@
+Command: .\.venv\python.exe -m unittest tests.test_java_observation_request_v3_protocol.JavaObservationRequestV3ProtocolTests.test_standalone_step_v3_is_strictly_decoded_before_executor_effects -v
+Expected: full D134 stream reaches DeploymentStepV3 and exposes the depth-5 boundary.
+Observed before production repair: FAILED; java.lang.IllegalArgumentException: deployment step nesting at DeploymentStepV3.java:76; DeploymentStepV3Test.java:73.

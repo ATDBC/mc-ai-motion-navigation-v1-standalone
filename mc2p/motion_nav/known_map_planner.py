@@ -1,26 +1,31 @@
 """Known ordinary-ground graph construction and deterministic B04 planning."""
 from __future__ import annotations
 
+from mc2p.motion_nav.body_state import PLANNING_POSES, POSE_HEIGHTS
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import partial
 import heapq
 import math
 import time
 
 from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
 from mc2p.motion_nav.async_work import AsyncWorkIdentity
+from mc2p.motion_nav.route_costs import RouteCostSnapshot, RouteCostRecipe, RouteCostTimings
 from mc2p.motion_nav.goal_reach_policy import GoalReachPolicy
-from mc2p.motion_nav.block_motion_traits import unsupported_motion_cells
-from mc2p.motion_nav.air_motion import AirMotionProfile
+from mc2p.motion_nav.air_motion import AirMotionProfile, register_air_motion_templates
 from mc2p.motion_nav.controlled_drop import ControlledDropEdge, query_controlled_drop
-from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
+from mc2p.motion_nav.geometry import QueryStatus, query_support, shape_owner_is_fully_covered
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
 from mc2p.motion_nav.route_validation import (
-    query_surface_walk_edge,
+    ground_profile_allows_walk_clearance, query_surface_walk_edge,
 )
-from mc2p.motion_nav.ground_modes import GroundModeProfile
+from mc2p.motion_nav.ground_modes import GroundModeProfile, NavigationUrgency
 from mc2p.motion_nav.ground_traversal import (
     GroundTraversalPlan, GroundTraversalProofCache, GroundTraversalStatus,
+    ground_traversal_entry_route,
     verify_ground_traversal,
 )
 from mc2p.motion_nav.fixed_route import FixedRoute, RoutePoint
@@ -34,7 +39,7 @@ from mc2p.motion_nav.movement_transition import (
 )
 from mc2p.motion_nav.world_model import (
     Aabb, BlockPos, COLLISION_OWNER_BELOW_REACH_CELLS, CellFact, CellKnowledge,
-    WORLD_SECTION_SIZE, WorldView,
+    WORLD_SECTION_SIZE, WorldView, WorldQueryCache,
 )
 from mc2p.motion_nav.motion_risk import (
     MOVEMENT_DAMAGE_BUDGET_RESOURCE, TaskDamageBudget,
@@ -46,11 +51,26 @@ from mc2p.motion_nav.support_surfaces import (
     SupportSurface, SurfaceNodeId, query_support_surfaces, surface_overlaps_region,
     standable_point_in_region,
 )
+from mc2p.motion_nav.thin_snow import thin_snow_ground_view
 
 
 WalkNodeId = tuple[int, int, int]
 _DIRECTIONS = ((-1, 0), (0, -1), (0, 1), (1, 0))
 _PLANNING_TICK_SECONDS = 0.05
+
+
+@dataclass(frozen=True, slots=True)
+class SurfacePlannerOptions:
+    first_layer_pricing: bool = True
+    enabled_action_resources: bool = True
+    ordinary_fast_path: bool = True
+    demand_actions: bool = True
+    tight_lower_bound: bool = False
+
+    def __post_init__(self) -> None:
+        if any(type(getattr(self, name)) is not bool
+               for name in self.__dataclass_fields__):
+            raise ContractViolation("surface planner options must be boolean")
 
 
 def seconds_to_planning_ticks(seconds: float) -> int:
@@ -59,11 +79,6 @@ def seconds_to_planning_ticks(seconds: float) -> int:
             or not math.isfinite(float(seconds)) or seconds <= 0):
         raise ContractViolation("planning duration must be positive and finite")
     return max(1, math.ceil(float(seconds) / _PLANNING_TICK_SECONDS - 1.0e-12))
-
-
-def _node_id(value: WalkNodeId, name: str = "walk node") -> None:
-    if type(value) is not tuple or len(value) != 3 or any(type(part) is not int for part in value):
-        raise ContractViolation(f"{name} must be an integer triple")
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,180 +356,31 @@ class KnownMapSnapshotBuilder:
 
 
 @dataclass(frozen=True, slots=True)
-class WalkNode:
-    node_id: WalkNodeId
-    position: tuple[float, float, float]
-    dependencies: tuple[BlockPos, ...]
-
-    def __post_init__(self) -> None:
-        _node_id(self.node_id)
-        if (type(self.position) is not tuple or len(self.position) != 3
-                or any(type(value) not in (int, float) or not math.isfinite(float(value))
-                       for value in self.position)):
-            raise ContractViolation("walk node position must be finite")
-        if type(self.dependencies) is not tuple:
-            raise ContractViolation("walk node dependencies must be immutable")
-
-
-@dataclass(frozen=True, slots=True)
-class WalkEdge:
-    start: WalkNodeId
-    end: WalkNodeId
-    cost_seconds: float
-    dependencies: tuple[BlockPos, ...]
-    transition: MovementTransition | None = None
-
-    def __post_init__(self) -> None:
-        _node_id(self.start, "walk edge start");_node_id(self.end, "walk edge end")
-        if (type(self.cost_seconds) not in (int, float)
-                or not math.isfinite(float(self.cost_seconds)) or self.cost_seconds <= 0):
-            raise ContractViolation("walk edge cost must be positive and finite")
-        if type(self.dependencies) is not tuple:
-            raise ContractViolation("walk edge dependencies must be immutable")
-        if self.transition is not None and type(self.transition) is not MovementTransition:
-            raise ContractViolation("walk edge transition must be typed")
-
-    @property
-    def resource_change(self) -> ResourceChange:
-        return self.transition.resource_change if self.transition is not None else ResourceChange()
-
-
-@dataclass(frozen=True, slots=True)
-class WalkGraph:
-    world_session: str
-    geometry_revision: int
-    bounds: KnownMapBounds
-    nodes: tuple[WalkNode, ...]
-    edges: tuple[WalkEdge | JumpUpEdge, ...]
-    has_unsupported: bool
-
-    def __post_init__(self) -> None:
-        require_identifier(self.world_session, "walk graph world session")
-        require_nonnegative_int(self.geometry_revision, "walk graph geometry revision")
-        if type(self.bounds) is not KnownMapBounds:
-            raise ContractViolation("walk graph requires known bounds")
-        if type(self.nodes) is not tuple or any(type(node) is not WalkNode for node in self.nodes):
-            raise ContractViolation("walk graph nodes must be immutable")
-        if (type(self.edges) is not tuple
-                or any(type(edge) not in (WalkEdge, JumpUpEdge) for edge in self.edges)):
-            raise ContractViolation("navigation graph edges must be immutable")
-        if type(self.has_unsupported) is not bool:
-            raise ContractViolation("walk graph unsupported flag must be explicit")
-        ids=tuple(node.node_id for node in self.nodes)
-        if ids!=tuple(sorted(set(ids))):
-            raise ContractViolation("walk graph nodes must be sorted and unique")
-        known=set(ids)
-        if any(edge.start not in known or edge.end not in known for edge in self.edges):
-            raise ContractViolation("walk edge references a missing node")
-        edge_keys=tuple((edge.start,edge.end) for edge in self.edges)
-        if edge_keys!=tuple(sorted(set(edge_keys))):
-            raise ContractViolation("walk graph edges must be sorted and unique")
-
-    @property
-    def complete_scope(self) -> bool:
-        return self.bounds.complete_scope
-
-
-class PlanningStatus(StrEnum):
-    PENDING = "pending"
-    COMPLETE = "complete"
-    PARTIAL = "partial"
-    NO_KNOWN_ROUTE = "no_known_route"
-    NO_ROUTE_WITHIN_COMPLETE_SCOPE = "no_route_within_complete_scope"
-    TIMEOUT = "timeout"
-    UNSUPPORTED = "unsupported"
-    INTERNAL_ERROR = "internal_error"
-
-
-@dataclass(frozen=True, slots=True)
-class PlanningRequest:
-    sequence: int
-    request_id: str
-    goal_id: str
-    goal_revision: int
-    world_session: str
-    start: WalkNodeId
-    goal: WalkNodeId
-    maximum_expansions: int = 100_000
-    initial_resources: ResourceState = ResourceState()
-    minimum_resources: ResourceState = ResourceState()
-    goal_state: GoalState | None = None
-    maximum_planning_seconds: float = .5
-    work_identity: AsyncWorkIdentity | None = None
-    reach_policy: GoalReachPolicy = GoalReachPolicy.COMPLETE_ON_REACH
-
-    def __post_init__(self) -> None:
-        if type(self.reach_policy) is not GoalReachPolicy:
-            raise ContractViolation("planning goal reach policy must be typed")
-        require_nonnegative_int(self.sequence, "planning request sequence")
-        require_identifier(self.request_id, "planning request id")
-        require_identifier(self.goal_id, "planning goal id")
-        require_nonnegative_int(self.goal_revision, "planning goal revision")
-        require_identifier(self.world_session, "planning world session")
-        _node_id(self.start, "planning start");_node_id(self.goal, "planning goal")
-        if type(self.maximum_expansions) is not int or not 1<=self.maximum_expansions<=1_000_000:
-            raise ContractViolation("planning expansion budget must be within 1..1000000")
-        if (type(self.maximum_planning_seconds) not in (int, float)
-                or not math.isfinite(float(self.maximum_planning_seconds))
-                or not 0 < self.maximum_planning_seconds <= 60):
-            raise ContractViolation("planning wall-clock budget must be within (0, 60] seconds")
-        if (self.work_identity is not None
-                and type(self.work_identity) is not AsyncWorkIdentity):
-            raise ContractViolation("planning work identity must be typed")
-        if (type(self.initial_resources) is not ResourceState
-                or type(self.minimum_resources) is not ResourceState):
-            raise ContractViolation("planning resources must use resource states")
-        if not self.initial_resources.at_least(self.minimum_resources):
-            raise ContractViolation("planning initial resources are below the required minimum")
-        if self.goal_state is not None:
-            if type(self.goal_state) is not GoalState:
-                raise ContractViolation("planning goal state must be typed")
-            if not self.minimum_resources.at_least(self.goal_state.minimum_resources):
-                raise ContractViolation("planning resource minimum omits the goal requirement")
-            position = (self.goal[0] + .5, float(self.goal[1]), self.goal[2] + .5)
-            region = self.goal_state.region
-            spatially_compatible = (
-                region.min_x <= position[0] <= region.max_x
-                and region.min_y <= position[1] <= region.max_y
-                and region.min_z <= position[2] <= region.max_z
-                and self.goal_state.support in {GoalSupport.SOLID, GoalSupport.ANY}
-                and MovementMode.WALK in self.goal_state.allowed_modes
-                and "standing" in self.goal_state.allowed_poses
-            )
-            if not spatially_compatible:
-                raise ContractViolation("planning node does not satisfy the declared goal state")
-
-
-@dataclass(frozen=True, slots=True)
-class RouteCandidate:
-    request_sequence: int
-    request_id: str
-    goal_id: str
-    goal_revision: int
-    world_session: str
-    geometry_revision: int
-    planning_start: WalkNodeId
-    planning_goal: WalkNodeId
-    status: PlanningStatus
-    path: tuple[WalkNode, ...]
-    segments: tuple[WalkEdge | JumpUpEdge, ...]
-    total_cost_seconds: float | None
-    dependencies: tuple[BlockPos, ...]
-    expanded_nodes: int
-    final_resources: ResourceState | None = None
-    goal_state: GoalState | None = None
-    reasons: tuple[str, ...] = ()
-    work_identity: AsyncWorkIdentity | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class _SearchResult:
+    # Physical edge sum (seconds for legacy graphs, ticks for surface graphs).
+    # Selection score alone determines queue order and label dominance.
     path: tuple[WalkNodeId, ...]
-    segments: tuple[WalkEdge | JumpUpEdge, ...]
+    segments: tuple
     cost_seconds: float | None
     final_resources: ResourceState | None
     expanded: int
     timed_out: bool = False
+    selection_score: float | None = None
+    boundary: _ExplorationBoundary | None = None
+    continuation: tuple = ()
+    continuation_facts: tuple = ()
+    blocked_facts: tuple = ()
+    exploration_stats: tuple = ()
+    planned_placement: tuple | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ExplorationBoundary:
+    action: tuple
+    target: tuple[float, float, float]
+    questions: tuple[BlockPos, ...]
+    step_ticks: int
+    assumptions: tuple
 
 
 _PLANNING_PRIORITY_UNITS_PER_SECOND = 1_000_000
@@ -525,44 +391,59 @@ def _planning_priority_units(seconds: float) -> int:
     return int(round(seconds * _PLANNING_PRIORITY_UNITS_PER_SECOND))
 
 
+def _planning_queue_key(start: PlannerStateKey, goal: SurfaceNodeId):
+    start_x, start_z = start.node_id.column_x, start.node_id.column_z
+    dx, dz = goal.column_x - start_x, goal.column_z - start_z
+    span = dx * dx + dz * dz
+
+    def priority(state: PlannerStateKey, cost: float, estimate: float,
+                 serial: int) -> tuple[int, float, float, int]:
+        x = state.node_id.column_x - start_x
+        z = state.node_id.column_z - start_z
+        t = min(1., max(0., (x * dx + z * dz) / span)) if span else 0.
+        distance = math.hypot(x - t * dx, z - t * dz)
+        return _planning_priority_units(cost + estimate), -cost, distance, serial
+
+    return priority
+
+
 def _resource_aware_search(
-    start: WalkNodeId,
-    goal: WalkNodeId,
+    start: PlannerStateKey,
+    goal: SurfaceNodeId,
     initial_resources: ResourceState,
     minimum_resources: ResourceState,
     maximum_expansions: int,
     heuristic,
     outgoing,
-    maximum_planning_seconds: float = .5,
+    maximum_planning_seconds: float = 1.0,
     *,
     goal_test=None,
     next_states=None,
     edge_cost=None,
+    physical_edge_cost=None,
 ) -> _SearchResult:
     """A* over nondominated (node, remaining-resources) labels."""
     deadline_ns = time.perf_counter_ns() + int(maximum_planning_seconds * 1e9)
     serial = 0
-    frontier = [(_planning_priority_units(heuristic(start)), -0.0, serial, 0.0,
+    priority = _planning_queue_key(start, goal)
+    frontier = [(*priority(start, 0.0, heuristic(start), serial), 0.0,
                  start, initial_resources)]
-    labels: dict[WalkNodeId, list[tuple[float, ResourceState]]] = {
+    labels: dict[PlannerStateKey, list[tuple[float, ResourceState]]] = {
         start: [(0.0, initial_resources)],
     }
-    previous: dict[
-        tuple[WalkNodeId, ResourceState],
-        tuple[tuple[WalkNodeId, ResourceState], WalkEdge | JumpUpEdge],
-    ] = {}
+    previous = {}
     expanded = 0
     while frontier:
         if time.perf_counter_ns() >= deadline_ns:
             return _SearchResult((), (), None, None, expanded, True)
-        _, _, _, cost, current, resources = heapq.heappop(frontier)
+        _, _, _, _, cost, current, resources = heapq.heappop(frontier)
         if not any(abs(cost - known_cost) <= 1.0e-12 and resources == known_resources
                    for known_cost, known_resources in labels.get(current, ())):
             continue
         if (goal_test(current) if goal_test is not None else current == goal):
             key = (current, resources)
             path = [current]
-            segments: list[WalkEdge | JumpUpEdge] = []
+            segments = []
             while path[-1] != start:
                 prior, segment = previous[key]
                 segments.append(segment)
@@ -571,7 +452,10 @@ def _resource_aware_search(
             path.reverse()
             segments.reverse()
             return _SearchResult(
-                tuple(path), tuple(segments), cost, resources, expanded,
+                tuple(path), tuple(segments),
+                sum(segment.cost_seconds if physical_edge_cost is None
+                    else physical_edge_cost(segment) for segment in segments),
+                resources, expanded, selection_score=cost,
             )
         expanded += 1
         if expanded > maximum_expansions:
@@ -612,8 +496,8 @@ def _resource_aware_search(
                 serial += 1
                 heapq.heappush(
                     frontier,
-                    (_planning_priority_units(candidate + heuristic(successor)), -candidate,
-                     serial, candidate, successor, updated),
+                    (*priority(successor, candidate, heuristic(successor), serial),
+                     candidate, successor, updated),
                 )
     return _SearchResult((), (), None, None, expanded)
 
@@ -625,23 +509,25 @@ def _plain_search(
     maximum_expansions: int,
     heuristic,
     outgoing,
-    maximum_planning_seconds: float = .5,
+    maximum_planning_seconds: float = 1.0,
     *,
     goal_test=None,
     next_states=None,
     edge_cost=None,
+    physical_edge_cost=None,
 ) -> _SearchResult:
     """A* for paths whose transitions neither require nor change resources."""
     deadline_ns = time.perf_counter_ns() + int(maximum_planning_seconds * 1e9)
     serial = 0
-    frontier = [(_planning_priority_units(heuristic(start)), -0.0, serial, 0.0, start)]
+    priority = _planning_queue_key(start, goal)
+    frontier = [(*priority(start, 0.0, heuristic(start), serial), 0.0, start)]
     costs = {start: 0.0}
     previous = {}
     expanded = 0
     while frontier:
         if time.perf_counter_ns() >= deadline_ns:
             return _SearchResult((), (), None, None, expanded, True)
-        _, _, _, cost, current = heapq.heappop(frontier)
+        _, _, _, _, cost, current = heapq.heappop(frontier)
         if cost > costs.get(current, math.inf) + 1.0e-12:
             continue
         if (goal_test(current) if goal_test is not None else current == goal):
@@ -654,7 +540,10 @@ def _plain_search(
             path.reverse()
             segments.reverse()
             return _SearchResult(
-                tuple(path), tuple(segments), cost, initial_resources, expanded,
+                tuple(path), tuple(segments),
+                sum(segment.cost_seconds if physical_edge_cost is None
+                    else physical_edge_cost(segment) for segment in segments),
+                initial_resources, expanded, selection_score=cost,
             )
         expanded += 1
         if expanded > maximum_expansions:
@@ -675,15 +564,10 @@ def _plain_search(
                 serial += 1
                 heapq.heappush(
                     frontier,
-                    (_planning_priority_units(candidate + heuristic(successor)), -candidate,
-                     serial, candidate, successor),
+                    (*priority(successor, candidate, heuristic(successor), serial),
+                     candidate, successor),
                 )
     return _SearchResult((), (), None, None, expanded)
-
-
-def _body_at(node_id: WalkNodeId) -> Aabb:
-    x,y,z=node_id
-    return Aabb(x+.2,float(y),z+.2,x+.8,float(y)+1.8,z+.8)
 
 
 def _walk_transition(
@@ -737,351 +621,6 @@ def _jump_transition(
     )
 
 
-def _walk_state(world: WorldView, node_id: WalkNodeId,
-                profile: GroundMotionProfile) -> tuple[QueryStatus,tuple[BlockPos,...]]:
-    body=_body_at(node_id)
-    clearance=sweep(body,(0.0,0.0,0.0),world)
-    support=query_support(body,world)
-    dependencies=tuple(sorted(set(clearance.dependencies+support.dependencies)))
-    if clearance.status is QueryStatus.BLOCKED or support.status is QueryStatus.BLOCKED:
-        return QueryStatus.BLOCKED,dependencies
-    if (profile.motion_catalog is not None and profile.ground_model_id is not None
-            and unsupported_motion_cells(
-                profile.motion_catalog, world, dependencies, profile.ground_model_id,
-            )):
-        return QueryStatus.UNSUPPORTED,dependencies
-    if (clearance.status is QueryStatus.UNSUPPORTED
-            or support.status is QueryStatus.UNSUPPORTED):
-        return QueryStatus.UNSUPPORTED,dependencies
-    if (clearance.status is QueryStatus.NEEDS_INFORMATION
-            or support.status is QueryStatus.NEEDS_INFORMATION):
-        return QueryStatus.NEEDS_INFORMATION,dependencies
-    if (profile.support_materials
-            and not set(support.support_materials).issubset(profile.support_materials)):
-        return QueryStatus.UNSUPPORTED,dependencies
-    return QueryStatus.FEASIBLE,dependencies
-
-
-def _walk_edge(world: WorldView, start: WalkNodeId, end: WalkNodeId,
-               profile: GroundMotionProfile) -> tuple[QueryStatus,tuple[BlockPos,...]]:
-    body=_body_at(start);dx=end[0]-start[0];dz=end[2]-start[2]
-    movement=sweep(body,(float(dx),0.0,float(dz)),world)
-    dependencies=set(movement.dependencies)
-    if movement.status is not QueryStatus.FEASIBLE:
-        return movement.status,tuple(sorted(dependencies))
-    if (profile.motion_catalog is not None and profile.ground_model_id is not None
-            and unsupported_motion_cells(
-                profile.motion_catalog, world, movement.dependencies,
-                profile.ground_model_id,
-            )):
-        return QueryStatus.UNSUPPORTED,tuple(sorted(dependencies))
-    unsupported=False
-    missing=False
-    for fraction in (.25,.5,.75,1.0):
-        support=query_support(body.moved(dx*fraction,0.0,dz*fraction),world)
-        dependencies.update(support.dependencies)
-        if support.status is QueryStatus.BLOCKED:
-            return QueryStatus.BLOCKED,tuple(sorted(dependencies))
-        if (profile.motion_catalog is not None and profile.ground_model_id is not None
-                and unsupported_motion_cells(
-                    profile.motion_catalog, world, support.dependencies,
-                    profile.ground_model_id,
-                )):
-            unsupported=True
-        if support.status is QueryStatus.UNSUPPORTED:
-            unsupported=True
-        elif support.status is QueryStatus.NEEDS_INFORMATION:
-            missing=True
-        elif (profile.support_materials
-              and not set(support.support_materials).issubset(profile.support_materials)):
-            unsupported=True
-    if unsupported:
-        return QueryStatus.UNSUPPORTED,tuple(sorted(dependencies))
-    if missing:
-        return QueryStatus.NEEDS_INFORMATION,tuple(sorted(dependencies))
-    return QueryStatus.FEASIBLE,tuple(sorted(dependencies))
-
-
-def build_walk_graph(world: WorldView, bounds: KnownMapBounds,
-                     profile: GroundMotionProfile,
-                     jump_profile: JumpUpProfile | None = None) -> WalkGraph:
-    """Materialize the B04 walk graph for regression and diagnostics only.
-
-    Live planning uses :func:`plan_known_snapshot` and expands only reached
-    nodes. New reference callers should import this function through
-    :mod:`mc2p.motion_nav.planning_reference`.
-    """
-    if type(world) is not WorldView or type(bounds) is not KnownMapBounds:
-        raise ContractViolation("walk graph construction requires a world view and bounds")
-    if type(profile) is not GroundMotionProfile:
-        raise ContractViolation("walk graph construction requires a motion profile")
-    if jump_profile is not None and type(jump_profile) is not JumpUpProfile:
-        raise ContractViolation("navigation graph requires a JumpUp profile or None")
-    nodes=[];complete=bounds.complete_scope;has_unsupported=False
-    for x in range(bounds.min_x,bounds.max_x+1):
-        for y in range(bounds.min_feet_y,bounds.max_feet_y+1):
-            for z in range(bounds.min_z,bounds.max_z+1):
-                node_id=(x,y,z)
-                status,dependencies=_walk_state(world,node_id,profile)
-                complete=complete and status is not QueryStatus.NEEDS_INFORMATION
-                has_unsupported=has_unsupported or status is QueryStatus.UNSUPPORTED
-                if status is QueryStatus.FEASIBLE:
-                    nodes.append(WalkNode(node_id,(x+.5,float(y),z+.5),dependencies))
-    known={node.node_id for node in nodes};edges=[]
-    for start in sorted(known):
-        for dx,dz in _DIRECTIONS:
-            end=(start[0]+dx,start[1],start[2]+dz)
-            if end not in known:continue
-            status,dependencies=_walk_edge(world,start,end,profile)
-            complete=complete and status is not QueryStatus.NEEDS_INFORMATION
-            has_unsupported=has_unsupported or status is QueryStatus.UNSUPPORTED
-            if status is QueryStatus.FEASIBLE:
-                cost = 1.0 / profile.maximum_speed_blocks_per_second
-                edges.append(WalkEdge(
-                    start, end, cost, dependencies,
-                    _walk_transition(profile, cost, dependencies),
-                ))
-        if jump_profile is not None and start[1] < bounds.max_feet_y:
-            for dx,dz in _DIRECTIONS:
-                end=(start[0]+dx,start[1]+1,start[2]+dz)
-                if end not in known:continue
-                result=query_jump_up(world,start,end,jump_profile)
-                complete=complete and result.status is not QueryStatus.NEEDS_INFORMATION
-                has_unsupported=has_unsupported or result.status is QueryStatus.UNSUPPORTED
-                if result.status is QueryStatus.FEASIBLE:
-                    edges.append(JumpUpEdge(
-                        start,end,jump_profile.profile_id,(dx,dz),
-                        jump_profile.cost_seconds,result.dependencies,
-                        _jump_transition(jump_profile, result.dependencies),
-                    ))
-    actual_bounds=KnownMapBounds(bounds.min_x,bounds.max_x,
-                                 bounds.min_feet_y,bounds.max_feet_y,
-                                 bounds.min_z,bounds.max_z,complete,
-                                 bounds.extra_top_clearance_cells)
-    return WalkGraph(world.session.value,world.geometry_revision,actual_bounds,
-                     tuple(nodes),tuple(sorted(edges,key=lambda edge:(edge.start,edge.end))),
-                     has_unsupported)
-
-
-def plan_known_snapshot(snapshot: KnownMapSnapshot, profile: GroundMotionProfile,
-                        request: PlanningRequest,
-                        jump_profile: JumpUpProfile | None = None) -> RouteCandidate:
-    """Run A* while materializing only the known nodes and edges it reaches."""
-    if (type(snapshot) is not KnownMapSnapshot
-            or type(profile) is not GroundMotionProfile
-            or type(request) is not PlanningRequest):
-        raise ContractViolation("snapshot planning requires snapshot, profile and request")
-    world, bounds = snapshot.world, snapshot.bounds
-
-    def result(status: PlanningStatus, path_ids: tuple[WalkNodeId, ...] = (),
-               segments: tuple[WalkEdge | JumpUpEdge, ...] = (), cost: float | None = None,
-               expanded: int = 0,
-               final_resources: ResourceState | None = None) -> RouteCandidate:
-        path = tuple(nodes[node_id] for node_id in path_ids)
-        dependencies = tuple(sorted(
-            {cell for node in path for cell in node.dependencies}
-            | {cell for edge in segments for cell in edge.dependencies}
-        ))
-        return RouteCandidate(
-            request.sequence, request.request_id, request.goal_id,
-            request.goal_revision, request.world_session, world.geometry_revision,
-            request.start, request.goal, status, path, segments, cost,
-            dependencies, expanded, final_resources, request.goal_state,
-            work_identity=request.work_identity,
-        )
-
-    nodes: dict[WalkNodeId, WalkNode] = {}
-    node_state: dict[WalkNodeId, QueryStatus] = {}
-    edges: dict[tuple[WalkNodeId, WalkNodeId], WalkEdge | JumpUpEdge | None] = {}
-    saw_unsupported = False
-
-    if world.session.value != request.world_session:
-        return result(PlanningStatus.UNSUPPORTED)
-
-    def inside(node_id: WalkNodeId) -> bool:
-        return (bounds.min_x <= node_id[0] <= bounds.max_x
-                and bounds.min_feet_y <= node_id[1] <= bounds.max_feet_y
-                and bounds.min_z <= node_id[2] <= bounds.max_z)
-
-    def node(node_id: WalkNodeId) -> WalkNode | None:
-        nonlocal saw_unsupported
-        if not inside(node_id):
-            return None
-        if node_id not in node_state:
-            status, dependencies = _walk_state(world, node_id, profile)
-            node_state[node_id] = status
-            saw_unsupported = saw_unsupported or status is QueryStatus.UNSUPPORTED
-            if status is QueryStatus.FEASIBLE:
-                nodes[node_id] = WalkNode(
-                    node_id,
-                    (node_id[0] + .5, float(node_id[1]), node_id[2] + .5),
-                    dependencies,
-                )
-        return nodes.get(node_id)
-
-    def edge(start: WalkNodeId, end: WalkNodeId) -> WalkEdge | JumpUpEdge | None:
-        nonlocal saw_unsupported
-        key = start, end
-        if key not in edges:
-            if node(start) is None or node(end) is None:
-                edges[key] = None
-            elif end[1] == start[1]:
-                status, dependencies = _walk_edge(world, start, end, profile)
-                saw_unsupported = saw_unsupported or status is QueryStatus.UNSUPPORTED
-                cost = 1.0 / profile.maximum_speed_blocks_per_second
-                edges[key] = (WalkEdge(
-                    start, end, cost, dependencies,
-                    _walk_transition(profile, cost, dependencies),
-                ) if status is QueryStatus.FEASIBLE else None)
-            elif jump_profile is not None and end[1] == start[1] + 1:
-                jump = query_jump_up(world, start, end, jump_profile)
-                saw_unsupported = saw_unsupported or jump.status is QueryStatus.UNSUPPORTED
-                edges[key] = (JumpUpEdge(
-                    start, end, jump_profile.profile_id,
-                    (end[0] - start[0], end[2] - start[2]),
-                    jump_profile.cost_seconds, jump.dependencies,
-                    _jump_transition(jump_profile, jump.dependencies),
-                ) if jump.status is QueryStatus.FEASIBLE else None)
-            else:
-                edges[key] = None
-        return edges[key]
-
-    if node(request.start) is None or node(request.goal) is None:
-        status = (PlanningStatus.UNSUPPORTED if saw_unsupported else
-                  PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE
-                  if bounds.complete_scope else PlanningStatus.NO_KNOWN_ROUTE)
-        return result(status)
-
-    step_cost = 1.0 / profile.maximum_speed_blocks_per_second
-    horizontal_cost_lower_bound = min(
-        step_cost,
-        jump_profile.cost_seconds if jump_profile is not None else math.inf,
-    )
-    def heuristic(node_id: WalkNodeId) -> float:
-        return (abs(node_id[0] - request.goal[0])
-                + abs(node_id[2] - request.goal[2])) * horizontal_cost_lower_bound
-    def outgoing(current: WalkNodeId) -> tuple[WalkEdge | JumpUpEdge, ...]:
-        found = []
-        neighbors=[(current[0]+dx,current[1],current[2]+dz) for dx,dz in _DIRECTIONS]
-        if jump_profile is not None and current[1] < bounds.max_feet_y:
-            neighbors += [(current[0]+dx,current[1]+1,current[2]+dz) for dx,dz in _DIRECTIONS]
-        for other in neighbors:
-            segment = edge(current, other)
-            if segment is not None:
-                found.append(segment)
-        return tuple(found)
-
-    if not request.initial_resources.values and not request.minimum_resources.values:
-        search = _plain_search(
-            request.start, request.goal, request.initial_resources,
-            request.maximum_expansions, heuristic, outgoing,
-            request.maximum_planning_seconds,
-        )
-    else:
-        search = _resource_aware_search(
-            request.start, request.goal,
-            request.initial_resources, request.minimum_resources,
-            request.maximum_expansions, heuristic, outgoing,
-            request.maximum_planning_seconds,
-        )
-    if search.timed_out:
-        return result(PlanningStatus.TIMEOUT, expanded=search.expanded)
-    if search.path:
-        return result(
-            PlanningStatus.COMPLETE, search.path, search.segments,
-            search.cost_seconds, search.expanded, search.final_resources,
-        )
-    status = (PlanningStatus.UNSUPPORTED if saw_unsupported else
-              PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE
-              if bounds.complete_scope else PlanningStatus.NO_KNOWN_ROUTE)
-    return result(status, expanded=search.expanded)
-
-
-def _candidate(request: PlanningRequest, graph: WalkGraph, status: PlanningStatus,
-               path_ids: tuple[WalkNodeId,...], segments: tuple[WalkEdge | JumpUpEdge,...],
-               cost: float | None, expanded: int,
-               final_resources: ResourceState | None = None) -> RouteCandidate:
-    by_id={node.node_id:node for node in graph.nodes}
-    path=tuple(by_id[node_id] for node_id in path_ids)
-    dependencies=tuple(sorted({cell for node in path for cell in node.dependencies}
-                              | {cell for edge in segments for cell in edge.dependencies}))
-    return RouteCandidate(request.sequence,request.request_id,request.goal_id,
-                          request.goal_revision,request.world_session,
-                          graph.geometry_revision,request.start,request.goal,status,path,
-                          segments,cost,dependencies,expanded,final_resources,
-                          request.goal_state,
-                          work_identity=request.work_identity)
-
-
-def astar_plan(graph: WalkGraph, request: PlanningRequest) -> RouteCandidate:
-    """Search a materialized B04 graph; retained as a reference path."""
-    if type(graph) is not WalkGraph or type(request) is not PlanningRequest:
-        raise ContractViolation("A* requires a walk graph and planning request")
-    if graph.world_session!=request.world_session:
-        return _candidate(request,graph,PlanningStatus.UNSUPPORTED,(),(),None,0)
-    nodes={node.node_id for node in graph.nodes}
-    if request.start not in nodes or request.goal not in nodes:
-        status=(PlanningStatus.UNSUPPORTED if graph.has_unsupported else
-                PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE if graph.complete_scope
-                else PlanningStatus.NO_KNOWN_ROUTE)
-        return _candidate(request,graph,status,(),(),None,0)
-    adjacency={node:[] for node in nodes}
-    minimum_cost=math.inf
-    for edge in graph.edges:
-        adjacency[edge.start].append(edge);minimum_cost=min(minimum_cost,edge.cost_seconds)
-    minimum_cost=0.0 if not math.isfinite(minimum_cost) else minimum_cost
-    has_jump = any(type(edge) is JumpUpEdge for edge in graph.edges)
-    def heuristic(node: WalkNodeId) -> float:
-        if has_jump:
-            return 0.0
-        return (abs(node[0]-request.goal[0])+abs(node[2]-request.goal[2]))*minimum_cost
-    search = _resource_aware_search(
-        request.start, request.goal,
-        request.initial_resources, request.minimum_resources,
-        request.maximum_expansions, heuristic,
-        lambda node: tuple(adjacency[node]),
-    )
-    if search.timed_out:
-        return _candidate(
-            request, graph, PlanningStatus.TIMEOUT, (), (), None, search.expanded,
-        )
-    if search.path:
-        return _candidate(
-            request, graph, PlanningStatus.COMPLETE,
-            search.path, search.segments, search.cost_seconds, search.expanded,
-            search.final_resources,
-        )
-    status=(PlanningStatus.UNSUPPORTED if graph.has_unsupported else
-            PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE if graph.complete_scope
-            else PlanningStatus.NO_KNOWN_ROUTE)
-    return _candidate(request,graph,status,(),(),None,search.expanded)
-
-
-def dijkstra_reference(graph: WalkGraph, start: WalkNodeId,
-                       goal: WalkNodeId) -> tuple[float,tuple[WalkNodeId,...]] | None:
-    """Independent zero-heuristic reference used by B04 acceptance only."""
-    nodes={node.node_id for node in graph.nodes}
-    if start not in nodes or goal not in nodes:return None
-    adjacency={node:[] for node in nodes}
-    for edge in graph.edges:adjacency[edge.start].append((edge.end,edge.cost_seconds))
-    queue=[(0.0,start)];costs={start:0.0};previous={}
-    while queue:
-        cost,node=heapq.heappop(queue)
-        if cost!=costs.get(node):continue
-        if node==goal:
-            path=[node]
-            while path[-1]!=start:path.append(previous[path[-1]])
-            path.reverse();return cost,tuple(path)
-        for other,edge_cost in adjacency[node]:
-            candidate=cost+edge_cost
-            if candidate<costs.get(other,math.inf):
-                costs[other]=candidate;previous[other]=node
-                heapq.heappush(queue,(candidate,other))
-    return None
-
-
-# B07 keeps the verified integer Walk graph intact and adds a surface graph
-# whose identity does not discard fractional feet height.
 @dataclass(frozen=True, slots=True)
 class SurfaceNode:
     surface: SupportSurface
@@ -1255,6 +794,7 @@ class PlannerStateKey:
     heading: tuple[int, int] | None = None
     speed_interval: tuple[float, float] | None = None
     first_ground_run: bool = True
+    joint_arrival: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.node_id) is not SurfaceNodeId:
@@ -1280,20 +820,28 @@ class PlannerStateKey:
             raise ContractViolation("planner ground-run state must be bool")
 
 
+def _edge_requires_ground_traversal_proof(edge: SurfaceEdge) -> bool:
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+    return ACTION_REGISTRY.for_edge(type(edge)).edge_requires_ground_traversal_proof(edge)
+
+
+def _edge_is_varying_height_walk(
+    edge: SurfaceEdge, nodes: dict[SurfaceNodeId, SurfaceNode],
+) -> bool:
+    return (type(edge) is SurfaceWalkEdge
+            and abs(nodes[edge.start].position[1] - nodes[edge.end].position[1]) > 1e-6)
+
+
+def _edge_forms_ground_traversal_run(edge: SurfaceEdge) -> bool:
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+    return ACTION_REGISTRY.for_edge(type(edge)).forms_ground_traversal_run
+
+
 def _surface_edge_identity(edge: SurfaceEdge) -> tuple:
     transition = edge.transition
     transition_id = transition.transition_id if transition is not None else ""
-    if type(edge) is SurfaceJumpUpEdge:
-        profile_id = edge.jump_edge.profile_id
-    elif type(edge) in (SurfaceJumpGapEdge, SurfaceControlledDropEdge):
-        profile_id = edge.air_edge.profile_id
-    elif type(edge) is StepEdge:
-        profile_id = edge.profile_id
-    else:
-        profile_id = (
-            transition.trajectory_profile_id
-            if transition is not None else ""
-        )
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+    profile_id = ACTION_REGISTRY.for_edge(type(edge)).edge_identity_profile_id(edge)
     return (
         edge.start, edge.end, type(edge).__name__,
         profile_id or "", transition_id,
@@ -1317,10 +865,9 @@ class SurfaceGraph:
             raise ContractViolation("surface graph requires known bounds")
         if type(self.nodes) is not tuple or any(type(node) is not SurfaceNode for node in self.nodes):
             raise ContractViolation("surface graph nodes must be immutable")
-        if type(self.edges) is not tuple or any(type(edge) not in (
-                SurfaceWalkEdge, StepEdge, SurfaceJumpUpEdge,
-                SurfaceJumpGapEdge, SurfaceControlledDropEdge)
-                                                 for edge in self.edges):
+        from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+        if type(self.edges) is not tuple or any(
+                type(edge) not in ACTION_REGISTRY.registered_edge_types for edge in self.edges):
             raise ContractViolation("surface graph edges must be immutable")
         ids = tuple(node.node_id for node in self.nodes)
         if ids != tuple(sorted(set(ids))):
@@ -1344,9 +891,11 @@ class SurfaceGraph:
 
 class SurfacePlanningStatus(StrEnum):
     COMPLETE = "complete"
+    COSTS_READY = "costs_ready"
     NO_GRAPH_SEARCH_NEEDED = "no_graph_search_needed"
     NO_KNOWN_ROUTE = "no_known_route"
     NO_ROUTE_WITHIN_COMPLETE_SCOPE = "no_route_within_complete_scope"
+    SCOPE_TOO_SMALL = "scope_too_small"
     TIMEOUT = "timeout"
     UNSUPPORTED = "unsupported"
     INTERNAL_ERROR = "internal_error"
@@ -1475,13 +1024,32 @@ class SurfacePlanningRequest:
     initial_resources: ResourceState = ResourceState()
     minimum_resources: ResourceState = ResourceState()
     goal_state: GoalState | None = None
-    maximum_planning_seconds: float = .5
+    maximum_planning_seconds: float = 1.0
     damage_budget: TaskDamageBudget = TaskDamageBudget()
     entry_physics_state: PhysicsState | None = None
     work_identity: AsyncWorkIdentity | None = None
+    urgency: NavigationUrgency = NavigationUrgency.DEFAULT
     reach_policy: GoalReachPolicy = GoalReachPolicy.COMPLETE_ON_REACH
+    route_costs: RouteCostSnapshot | None = None
+    cost_recipe: RouteCostRecipe | None = None
+    costs_enabled: bool = False
+    build_costs_only: bool = False
+    preparation_started_ns: int = 0
+    scope_columns: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
+        if self.cost_recipe is not None:
+            if self.route_costs is not None or not isinstance(self.cost_recipe, RouteCostRecipe):
+                raise ContractViolation("use either a cost snapshot or a recipe")
+        if self.route_costs is not None or self.cost_recipe is not None:
+            object.__setattr__(self, "costs_enabled", True)
+        if self.build_costs_only and self.cost_recipe is None:
+            raise ContractViolation("cost-only requests require a recipe")
+        require_nonnegative_int(self.preparation_started_ns, "planning preparation time")
+        if self.route_costs is not None and type(self.route_costs) is not RouteCostSnapshot:
+            raise ContractViolation("surface planning route costs must be a frozen snapshot")
+        if type(self.urgency) is not NavigationUrgency:
+            raise ContractViolation("surface planning urgency must be typed")
         if type(self.reach_policy) is not GoalReachPolicy:
             raise ContractViolation("surface planning goal reach policy must be typed")
         require_nonnegative_int(self.sequence, "surface planning request sequence")
@@ -1582,8 +1150,46 @@ class SurfaceRouteCandidate:
     information_need: PlanningInformationNeed | None = None
     work_identity: AsyncWorkIdentity | None = None
     ground_profile: GroundMotionProfile | None = None
+    ground_mode_profiles: tuple[GroundModeProfile, ...] = ()
+    cost_snapshot_id: str | None = None
+    cost_snapshot_version: int | None = None
+    selection_score: float | None = None
+    route_costs: RouteCostSnapshot | None = None
+    cost_recipe_identity: tuple[str, int] | None = None
+    cost_build_status: str = "not_requested"
+    cost_timings: RouteCostTimings | None = None
+    planning_walk_ticks: int | None = None
+    joint_validation_ns: int = 0
+    joint_research_ns: int = 0
+    joint_rejections: int = 0
+    boundary: _ExplorationBoundary | None = None
+    continuation: tuple = ()
+    continuation_facts: tuple = ()
+    blocked_facts: tuple = ()
+    exploration_stats: tuple = ()
+    planned_placement: tuple | None = None
+    clipped_axes: tuple[str, ...] = ()
+    direct_approach: tuple[int, float] | None = None
+    exposed_approach: tuple[int, float] | None = None
 
     def __post_init__(self) -> None:
+        if (self.planning_walk_ticks is not None
+                and (type(self.planning_walk_ticks) is not int
+                     or self.planning_walk_ticks < 1)):
+            raise ContractViolation("surface planning walk price must be positive ticks")
+        if (self.cost_snapshot_id is None) != (self.cost_snapshot_version is None):
+            raise ContractViolation("surface candidate cost identity must be present together")
+        if self.cost_snapshot_id is not None:
+            require_identifier(self.cost_snapshot_id, "surface candidate cost snapshot id")
+            require_nonnegative_int(self.cost_snapshot_version, "surface candidate cost version")
+        if (self.selection_score is not None
+                and (type(self.selection_score) not in (int, float)
+                     or not math.isfinite(self.selection_score) or self.selection_score < 0)):
+            raise ContractViolation("surface candidate selection score must be finite and nonnegative")
+        if (type(self.ground_mode_profiles) is not tuple
+                or any(type(profile) is not GroundModeProfile for profile in self.ground_mode_profiles)
+                or len({profile.mode for profile in self.ground_mode_profiles}) != len(self.ground_mode_profiles)):
+            raise ContractViolation("surface candidate ground modes must be unique typed profiles")
         if (self.total_cost_ticks is not None
                 and (type(self.total_cost_ticks) is not int
                      or self.total_cost_ticks < 1)):
@@ -1599,9 +1205,10 @@ class SurfaceRouteCandidate:
                 and type(self.information_need) is not PlanningInformationNeed):
             raise ContractViolation("surface route information need must be typed")
         if (self.information_need is not None
-                and self.status is not SurfacePlanningStatus.NO_KNOWN_ROUTE):
+                and self.status not in {SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                                        SurfacePlanningStatus.SCOPE_TOO_SMALL}):
             raise ContractViolation(
-                "only a no-known-route result may carry planning information"
+                "only a no-known-route or scope-too-small result may carry planning information"
             )
         if (self.ground_profile is not None
                 and type(self.ground_profile) is not GroundMotionProfile):
@@ -1610,6 +1217,58 @@ class SurfaceRouteCandidate:
 
 def _surface_edge_cost_ticks(edge: SurfaceEdge) -> int:
     return seconds_to_planning_ticks(edge.cost_seconds)
+
+
+def _surface_edge_planning_ticks(edge, walking_ticks: int | None) -> int:
+    ticks = _surface_edge_cost_ticks(edge)
+    if walking_ticks is None or type(edge) is SurfaceWalkEdge:
+        return ticks
+    distance = (abs(edge.start.column_x - edge.end.column_x)
+                + abs(edge.start.column_z - edge.end.column_z))
+    return max(ticks, walking_ticks * distance)
+
+
+def _surface_edge_selection_cost(edge, start, end, costs,
+                                 walking_ticks: int | None = None) -> float:
+    ticks = _surface_edge_planning_ticks(edge, walking_ticks)
+    return ticks if costs is None else ticks + costs.planning_cost(start, end, ticks)
+
+
+def rescore_surface_candidate(candidate: SurfaceRouteCandidate,
+                              costs: RouteCostSnapshot | None) -> SurfaceRouteCandidate:
+    """Score the final geometry and physical duration after route transforms.
+
+    Graph edges use their endpoint line. A proved ground run uses its actual
+    physics trajectory. This is a static preference, not an execution permit.
+    """
+    spatial = 0.0
+    if costs is not None:
+        covered_edges = 0
+        for plan in candidate.ground_traversal_plans:
+            points = tuple(state.position for state in plan.trajectory)
+            if costs.exposure_rate:
+                spatial += sum(costs.planning_cost(a, b) for a, b in zip(points, points[1:]))
+            else:
+                spatial += costs.polyline_cost(points)
+            # Entry projection may prepend a duplicate start support. Count
+            # graph transitions, not the proof's possibly longer point list.
+            covered_edges += sum(a != b for a, b in zip(
+                plan.surface_node_path, plan.surface_node_path[1:]))
+        for index, edge in enumerate(candidate.segments):
+            if index >= covered_edges:
+                spatial += costs.planning_cost(
+                    candidate.path[index].position, candidate.path[index + 1].position,
+                    _surface_edge_planning_ticks(edge, candidate.planning_walk_ticks),
+                )
+    premium = sum(
+        _surface_edge_planning_ticks(edge, candidate.planning_walk_ticks)
+        - _surface_edge_cost_ticks(edge) for edge in candidate.segments
+    )
+    return replace(candidate,
+        cost_snapshot_id=None if costs is None else costs.snapshot_id,
+        cost_snapshot_version=None if costs is None else costs.version,
+        selection_score=(None if candidate.total_cost_ticks is None else
+                         candidate.total_cost_ticks + premium + spatial))
 
 
 _surface_walk_query = query_surface_walk_edge
@@ -1627,24 +1286,32 @@ def _provisional_direct_drop_query(
     min_y = math.floor(end.position[1])
     max_y = math.ceil(start.position[1] + body_height_blocks) - 1
     dependencies = set(start.dependencies) | set(end.dependencies)
+    source_owner = (
+        math.floor(start.position[0]), math.ceil(start.position[1]) - 1,
+        math.floor(start.position[2]),
+    )
+    covered_source_owner = (source_owner[0], source_owner[1] - 1, source_owner[2])
+    if (source_owner not in start.dependencies
+            or not shape_owner_is_fully_covered(world, covered_source_owner)):
+        covered_source_owner = None
+    end_x, end_z = math.floor(end.position[0]), math.floor(end.position[2])
     blocked = False
     for x in range(min_x, max_x + 1):
         for y in range(min_y, max_y + 1):
             for z in range(min_z, max_z + 1):
                 position = (x, y, z)
+                if position == covered_source_owner:
+                    continue
+                if (x == source_owner[0] and z == source_owner[2]
+                        and y < start.position[1]):
+                    continue
+                if x == end_x and z == end_z and y < end.position[1]:
+                    continue
                 fact = world.cell(position)
                 dependencies.add(position)
                 if fact.knowledge is CellKnowledge.UNKNOWN:
                     return QueryStatus.NEEDS_INFORMATION, tuple(sorted(dependencies))
                 if fact.knowledge is CellKnowledge.BLOCK:
-                    if (x == math.floor(start.position[0])
-                            and z == math.floor(start.position[2])
-                            and y < start.position[1]):
-                        continue
-                    if (x == math.floor(end.position[0])
-                            and z == math.floor(end.position[2])
-                            and y < end.position[1]):
-                        continue
                     blocked = True
     return (
         QueryStatus.BLOCKED if blocked else QueryStatus.FEASIBLE,
@@ -1704,21 +1371,25 @@ class _SurfaceExpander:
         world: WorldView,
         bounds: KnownMapBounds,
         ground_profile: GroundMotionProfile,
-        step_profile: StepProfile,
-        jump_profile: JumpUpProfile | None = None,
+        action_profiles: ActionProfiles,
         *,
-        air_profiles: tuple[AirMotionProfile, ...] = (),
         ground_mode_profile: GroundModeProfile | None = None,
         damage_budget: TaskDamageBudget = TaskDamageBudget(),
+        allow_partial_surfaces: bool = False,
+        options: SurfacePlannerOptions = SurfacePlannerOptions(),
+        enabled_action_specs: tuple | None = None,
+        connection_cache=None,
+        hypothetical_strategy_id: str = "known",
+        standing_query=None,
     ) -> None:
         if (type(world) is not WorldView or type(bounds) is not KnownMapBounds
                 or type(ground_profile) is not GroundMotionProfile
-                or type(step_profile) is not StepProfile):
+                or type(action_profiles) is not ActionProfiles):
             raise ContractViolation("surface expansion requires typed inputs")
         if type(damage_budget) is not TaskDamageBudget:
             raise ContractViolation("surface expansion damage budget must be typed")
-        if jump_profile is not None and type(jump_profile) is not JumpUpProfile:
-            raise ContractViolation("surface expansion JumpUp profile must be typed")
+        if type(options) is not SurfacePlannerOptions:
+            raise ContractViolation("surface expansion options must be typed")
         if ground_mode_profile is not None:
             if type(ground_mode_profile) is not GroundModeProfile:
                 raise ContractViolation("surface expansion ground mode profile must be typed")
@@ -1726,42 +1397,71 @@ class _SurfaceExpander:
                     or ground_mode_profile.motion.environment_id
                     != ground_profile.environment_id):
                 raise ContractViolation("surface expansion ground mode and motion profile differ")
-        if (type(air_profiles) is not tuple
-                or any(type(profile) is not AirMotionProfile for profile in air_profiles)
-                or len({profile.mode for profile in air_profiles}) != len(air_profiles)):
-            raise ContractViolation("surface expansion air profiles must be typed and unique")
         self.world = world
+        # A detached planning snapshot is immutable for this expander's lifetime.
+        # Live reference views retain their existing uncached validation path.
+        self._query_cache = WorldQueryCache(world) if world._owner is None else None
+        if standing_query is None and world._owner is None:
+            from mc2p.motion_nav.standing_regions import StandingRegions
+            standing_query = StandingRegions().bind_real(world, bounds)
+        self._standing_query = standing_query
         self.bounds = bounds
         self.ground_profile = ground_profile
-        self.step_profile = step_profile
-        self.jump_profile = jump_profile
-        self.air_profiles = air_profiles
-        self.air_by_mode = {profile.mode: profile for profile in air_profiles}
+        self.action_profiles = action_profiles
         self.ground_mode_profile = ground_mode_profile
         self.damage_budget = damage_budget
+        self.allow_partial_surfaces = allow_partial_surfaces
+        self.options = options
+        self.scope_truncated = False
+        self.clipped_axes = set()
         self.movement_mode = (
             ground_mode_profile.mode
             if ground_mode_profile is not None else MovementMode.WALK
         )
         pose = (sorted(ground_mode_profile.poses)[0]
                 if ground_mode_profile is not None else "standing")
-        self.body_height = {
-            "standing": 1.8,
-            "crouching": 1.5,
-            "swimming": .6,
-        }.get(pose)
+        self.body_height = POSE_HEIGHTS.get(pose) if pose in PLANNING_POSES else None
         if self.body_height is None:
             raise ContractViolation("surface expansion ground pose has no body height")
-        offsets = set(((0, 0),) + _DIRECTIONS)
-        for profile in air_profiles:
-            if profile.mode is MovementMode.JUMP_GAP:
-                offsets.update(
-                    (dx * profile.horizontal_cells, dz * profile.horizontal_cells)
-                    for dx, dz in _DIRECTIONS
-                )
-        self.offsets = tuple(sorted(offsets))
+        from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+        from mc2p.motion_nav.actions.contracts import ActionSpec, EdgeExpansionContext
+        if enabled_action_specs is None:
+            self.edge_generation_specs = ACTION_REGISTRY.edge_generation_specs
+        else:
+            if (type(enabled_action_specs) is not tuple
+                    or any(type(spec) is not ActionSpec for spec in enabled_action_specs)
+                    or len({spec.kind_name for spec in enabled_action_specs})
+                       != len(enabled_action_specs)):
+                raise ContractViolation("enabled actions must be unique registered declarations")
+            try:
+                for spec in enabled_action_specs:
+                    ACTION_REGISTRY.edge_generation_specs.index(spec)
+            except ValueError:
+                raise ContractViolation("enabled actions must be unique registered declarations") from None
+            self.edge_generation_specs = tuple(sorted(
+                enabled_action_specs, key=lambda spec: spec.edge_generation_order,
+            ))
+        self._binding = None
+        if connection_cache is not None:
+            from mc2p.motion_nav.connection_cache import PlannerConnectionCache
+            if type(connection_cache) is not PlannerConnectionCache:
+                raise ContractViolation("surface connection cache must be typed")
+            self._binding = connection_cache.bind(
+                world, bounds=bounds, ground_profile=ground_profile,
+                action_profiles=action_profiles, ground_mode_profile=ground_mode_profile,
+                damage_budget=damage_budget, allow_partial_surfaces=allow_partial_surfaces,
+                enabled_action_specs=self.edge_generation_specs, options=options,
+                hypothetical_strategy_id=hypothetical_strategy_id,
+            )
+            self.world = self._binding.world
+            self._query_cache = (WorldQueryCache(self.world)
+                                 if world._owner is None else None)
+            self._binding.track_query_cache(self._query_cache)
+        near_offsets = ((0, 0),) + _DIRECTIONS
+        offsets = set(near_offsets)
         self.columns: dict[tuple[int, int], tuple[SurfaceNode, ...]] = {}
         self.column_status: dict[tuple[int, int], QueryStatus] = {}
+        self.column_dependencies: dict[tuple[int, int], tuple[BlockPos, ...]] = {}
         self.nodes: dict[SurfaceNodeId, SurfaceNode] = {}
         self.edge_cache: dict[
             tuple[SurfaceNodeId, SurfaceNodeId], tuple[SurfaceEdge, ...]
@@ -1775,10 +1475,70 @@ class _SurfaceExpander:
         self._planning_blockers: list[PlanningBlocker] = []
         self._planning_blocker_keys: set[tuple[BlockPos, str, str]] = set()
         self._planning_blockers_truncated = False
+        self.edge_context = EdgeExpansionContext(
+            self.world, self.ground_profile, self.action_profiles, self.ground_mode_profile, self.damage_budget,
+            self.body_height, self.column, self.column_status, self.nodes,
+            self._remember_status, self._record_blockers,
+            surface_walk_query=partial(
+                _surface_walk_query, query_cache=self._query_cache,
+                standing_query=standing_query, track_bitmap_reads=self._binding is not None,
+            ),
+            walk_transition=_walk_transition,
+            step_transition=_step_transition,
+            jump_transition=_jump_transition,
+            air_transition=_air_transition,
+            action_entry_window=_action_entry_window,
+            controlled_drop_entry_window=_controlled_drop_entry_window,
+            provisional_direct_drop_query=_provisional_direct_drop_query,
+            surface_edge_cost_ticks=_surface_edge_cost_ticks,
+            planning_tick_seconds=_PLANNING_TICK_SECONDS,
+        )
+        air_profiles = []
+        action_specs = {}
+        self._jump_offsets = {}
+        self._step_height_range = (0.0, 0.0)
+        for spec in self.edge_generation_specs:
+            profiles = tuple(spec.edge_profile(self.edge_context))
+            action_offsets = spec.search_offsets(profiles)
+            offsets.update(action_offsets)
+            if self.movement_mode not in spec.edge_source_modes:
+                continue
+            air_profiles.extend(profile for profile in profiles if type(profile) is AirMotionProfile)
+            if not options.demand_actions or not profiles:
+                continue
+            kind = spec.kind_name
+            if kind == "step":
+                self._step_height_range = (
+                    -max(profile.maximum_down_height_blocks for profile in profiles) - 1.0e-9,
+                    max(profile.maximum_up_height_blocks for profile in profiles) + 1.0e-9,
+                )
+            if kind in ("walk", "jump_up"):
+                action_offsets = _DIRECTIONS
+            elif kind in ("step", "controlled_drop"):
+                action_offsets = near_offsets
+            elif kind == "long_jump":
+                action_offsets = tuple(offset for offset in action_offsets
+                                       if abs(offset[0]) + abs(offset[1]) in (3, 4))
+            for offset in set(action_offsets):
+                action_specs.setdefault(offset, []).append(spec)
+                if kind in ("jump_gap", "long_jump") and offset not in near_offsets:
+                    delta = 1.0e-6 if kind == "jump_gap" else 1.0e-7
+                    self._jump_offsets[offset] = max(delta, self._jump_offsets.get(offset, 0.0))
+        register_air_motion_templates(air_profiles)
+        self.offsets = tuple(sorted(offsets))
+        self._action_specs_by_offset = {offset: tuple(action_specs.get(offset, ())) for offset in self.offsets}
+        self._level_specs_by_offset = {
+            offset: tuple(spec for spec in specs if spec.kind_name not in ("step", "jump_up", "controlled_drop"))
+            for offset, specs in self._action_specs_by_offset.items()
+            if offset in near_offsets
+        }
 
     def _inside_column(self, x: int, z: int) -> bool:
-        return (self.bounds.min_x <= x <= self.bounds.max_x
-                and self.bounds.min_z <= z <= self.bounds.max_z)
+        inside = (self.bounds.min_x <= x <= self.bounds.max_x
+                  and self.bounds.min_z <= z <= self.bounds.max_z)
+        if self._binding is not None:
+            self._binding.note_column_probe(x, z, inside)
+        return inside
 
     def _inside_snapshot_volume(self, position: BlockPos) -> bool:
         x, y, z = position
@@ -1801,6 +1561,11 @@ class _SurfaceExpander:
         frontier_kind: PlanningFrontierKind,
         frontier_key: str,
     ) -> None:
+        if self._binding is not None:
+            self._binding.note_blockers(
+                status, dependencies, kind=kind, requirement_key=requirement_key,
+                frontier_kind=frontier_kind, frontier_key=frontier_key,
+            )
         if status is not QueryStatus.NEEDS_INFORMATION:
             return
         for position in dependencies:
@@ -1846,15 +1611,40 @@ class _SurfaceExpander:
         frontier_kind: PlanningFrontierKind = PlanningFrontierKind.SEARCH_EDGE,
         frontier_key: str | None = None,
     ) -> tuple[SurfaceNode, ...]:
+        if self._binding is None:
+            return self._column_uncached(x, z, frontier_kind=frontier_kind,
+                                         frontier_key=frontier_key)
+        return self._binding.column(
+            self, x, z,
+            lambda: self._column_uncached(x, z, frontier_kind=frontier_kind,
+                                          frontier_key=frontier_key),
+            frontier_kind=frontier_kind, frontier_key=frontier_key,
+        )
+
+    def _column_uncached(
+        self,
+        x: int,
+        z: int,
+        *,
+        frontier_kind: PlanningFrontierKind = PlanningFrontierKind.SEARCH_EDGE,
+        frontier_key: str | None = None,
+    ) -> tuple[SurfaceNode, ...]:
         key = x, z
         if not self._inside_column(x, z):
             return ()
         if key in self.columns:
             return self.columns[key]
+        allow_thin_snow = (self.body_height == 1.8
+                           and self.movement_mode in {MovementMode.WALK, MovementMode.SPRINT})
         result = query_support_surfaces(
             self.world, x, z, float(self.bounds.min_feet_y),
             float(self.bounds.max_feet_y + 1), body_height=self.body_height,
+            allow_partial_surfaces=self.allow_partial_surfaces,
+            query_cache=self._query_cache,
+            fast_path=self.options.ordinary_fast_path,
+            allow_thin_snow=allow_thin_snow,
         )
+        self.column_dependencies[key] = result.dependencies
         self._record_blockers(
             result.status,
             result.dependencies,
@@ -1866,44 +1656,88 @@ class _SurfaceExpander:
             frontier_kind=frontier_kind,
             frontier_key=frontier_key or f"column:{x},{z}",
         )
-        if result.status in {QueryStatus.FEASIBLE, QueryStatus.BLOCKED}:
-            # A dirt path, carpet, snow layer or bottom slab may sit slightly
-            # below the integer feet band.  Prefer the widened result when its
-            # extra collision-owner cells are known.  Otherwise retain the
-            # normal result: an unrelated deeper unknown cell on a mixed
-            # height route must not hide a perfectly known full block.
-            widened = query_support_surfaces(
-                self.world, x, z, float(self.bounds.min_feet_y) - .6,
-                float(self.bounds.max_feet_y + 1),
-                body_height=self.body_height,
-            )
-            if widened.status is QueryStatus.FEASIBLE:
-                result = widened
+        if (result.status in {QueryStatus.FEASIBLE, QueryStatus.BLOCKED}
+                or self.allow_partial_surfaces and result.surfaces):
+            get_cell = self.world.cell if self._query_cache is None else self._query_cache.cell
+            floor = get_cell((x, self.bounds.min_feet_y - 1, z))
+            lower_position = (x, self.bounds.min_feet_y - 1 - COLLISION_OWNER_BELOW_REACH_CELLS, z)
+            lower = get_cell(lower_position)
+            if (floor.knowledge is CellKnowledge.BLOCK and floor.block is not None
+                    and not floor.block.fluid and floor.block.collision_kind == "full_cube"
+                    and (lower.knowledge in {CellKnowledge.UNKNOWN, CellKnowledge.AIR}
+                         or (lower.block is not None and not lower.block.fluid
+                             and lower.block.collision_kind == "full_cube"))):
+                # A complete floor hides lower tops. Keep the widened query's
+                # owner provenance, without repeating its surface geometry.
+                self.column_dependencies[key] = tuple(sorted(
+                    set(self.column_dependencies[key]) | {lower_position}
+                ))
+            else:
+                # A dirt path, carpet, snow layer or bottom slab may sit slightly
+                # below the integer feet band.  Prefer the widened result when its
+                # extra collision-owner cells are known.  Otherwise retain the
+                # normal result: an unrelated deeper unknown cell on a mixed
+                # height route must not hide a perfectly known full block.
+                widened = query_support_surfaces(
+                    self.world, x, z, float(self.bounds.min_feet_y) - .6,
+                    float(self.bounds.max_feet_y + 1),
+                    body_height=self.body_height,
+                    allow_partial_surfaces=self.allow_partial_surfaces,
+                    query_cache=self._query_cache,
+                    fast_path=self.options.ordinary_fast_path,
+                    allow_thin_snow=allow_thin_snow,
+                )
+                self.column_dependencies[key] = tuple(sorted(
+                    set(self.column_dependencies[key]) | set(widened.dependencies)
+                ))
+                if (widened.status is QueryStatus.FEASIBLE
+                        or self.allow_partial_surfaces and widened.surfaces):
+                    result = widened
+        if self.allow_partial_surfaces and result.status is QueryStatus.NEEDS_INFORMATION:
+            # A broad scan can include a hidden owner below a visible partial
+            # block. Requery its own band so the native collision query can
+            # discard owners that cannot affect that standing surface.
+            surfaces = {surface.node_id: surface for surface in result.surfaces}
+            represented = {math.floor(surface.position[1]) for surface in surfaces.values()}
+            bands = set()
+            for position in result.dependencies:
+                fact = self.world.cell(position) if self._query_cache is None else self._query_cache.cell(position)
+                if fact.block is not None and fact.block.collision_kind == 'boxes':
+                    bands.update(math.floor(position[1] + box.max_y) for box in fact.block.boxes)
+            for band in sorted(bands - represented):
+                if not self.bounds.min_feet_y - 1 <= band <= self.bounds.max_feet_y:
+                    continue
+                local = query_support_surfaces(self.world, x, z,
+                    max(band, self.bounds.min_feet_y - .6), band + 1 - 1.e-7,
+                    body_height=self.body_height, allow_partial_surfaces=True,
+                    query_cache=self._query_cache, allow_thin_snow=allow_thin_snow)
+                self.column_dependencies[key] = tuple(sorted(
+                    set(self.column_dependencies[key]) | set(local.dependencies)))
+                surfaces.update((surface.node_id, surface) for surface in local.surfaces)
+            result = replace(result, surfaces=tuple(surfaces.values()))
         self.complete = self.complete and result.status is not QueryStatus.NEEDS_INFORMATION
         self.column_status[key] = result.status
         self.has_unsupported = (
             self.has_unsupported or result.status is QueryStatus.UNSUPPORTED
         )
         found: list[SurfaceNode] = []
-        if result.status is QueryStatus.FEASIBLE:
+        if result.status is QueryStatus.FEASIBLE or self.allow_partial_surfaces:
             for surface in result.surfaces:
-                material_supported = (
-                    not self.ground_profile.support_materials
-                    or set(surface.materials).issubset(
-                        self.ground_profile.support_materials
-                    )
-                )
-                catalog_supported = not (
-                    self.ground_profile.motion_catalog is not None
-                    and self.ground_profile.ground_model_id is not None
-                    and unsupported_motion_cells(
-                        self.ground_profile.motion_catalog,
-                        self.world,
-                        surface.dependencies,
-                        self.ground_profile.ground_model_id,
-                    )
-                )
-                if material_supported and catalog_supported:
+                material_supported = self.ground_profile.allows_support_materials(surface.materials)
+                if material_supported and self.ground_profile.motion_catalog is not None:
+                    x, y, z = surface.position
+                    body = Aabb(x - .3, y, z - .3, x + .3, y + self.body_height, z + .3)
+                    support_world = self.world
+                    support_cache = self._query_cache
+                    if surface.thin_snow_foundations:
+                        support_world = thin_snow_ground_view(self.world, surface.thin_snow_foundations)
+                        support_cache = None
+                    support = query_support(body, support_world, query_cache=support_cache,
+                                            allows_support=self.ground_profile.allows_support)
+                    material_supported = support.status is QueryStatus.FEASIBLE and ground_profile_allows_walk_clearance(
+                        self.ground_profile, support_world, surface.position, surface.position,
+                        body_height_blocks=self.body_height, query_cache=support_cache)
+                if material_supported:
                     node = SurfaceNode(surface)
                     found.append(node)
                     self.nodes[node.node_id] = node
@@ -1929,279 +1763,135 @@ class _SurfaceExpander:
             )
         return self.nodes.get(node_id)
 
+    def rebuild_advice_edge(self, leg, start_point, end_point):
+        """Resolve one named action on the current real map using its registered builder."""
+        spec = next((item for item in self.edge_generation_specs
+                     if item.kind_name == leg.kind and not item.merges_consecutive_edges), None)
+        if spec is None or self.movement_mode not in spec.edge_source_modes:
+            return None, None, None, ()
+        start, end = self.node(leg.start_node_id), self.node(leg.end_node_id)
+        missing = set()
+        for node, node_id, point in ((start, leg.start_node_id, start_point),
+                                     (end, leg.end_node_id, end_point)):
+            if node is not None and math.dist(node.position, point) <= 1.e-7:
+                continue
+            y = point[1]
+            probe = query_support_surfaces(self.world, node_id.column_x, node_id.column_z,
+                y, y, body_height=self.body_height, query_cache=self._query_cache)
+            missing.update(probe.missing_cells)
+        if (start is None or end is None or math.dist(start.position, start_point) > 1.e-7
+                or math.dist(end.position, end_point) > 1.e-7):
+            return start, end, None, tuple(sorted(missing))
+        if (spec.kind_name not in {"walk", "step"}
+                and (start.surface.thin_snow_foundations or end.surface.thin_snow_foundations)):
+            return start, end, None, ()
+        blockers = len(self._planning_blockers)
+        edges = spec.build_edges(self.edge_context, start, end)
+        edge = next((edge for edge in edges if edge.start == start.node_id
+                     and edge.end == end.node_id
+                     and spec.edge_identity_profile_id(edge) == leg.profile_id), None)
+        if edge is not None:
+            return start, end, edge, ()
+        missing.update(blocker.position for blocker in self._planning_blockers[blockers:]
+                       if blocker.frontier_kind is PlanningFrontierKind.ACTION)
+        return start, end, None, tuple(sorted(missing))
+
     def _remember_status(self, status: QueryStatus) -> None:
         self.complete = self.complete and status is not QueryStatus.NEEDS_INFORMATION
         self.has_unsupported = self.has_unsupported or status is QueryStatus.UNSUPPORTED
 
     def _build_edges(self, start: SurfaceNode,
                      end: SurfaceNode) -> tuple[SurfaceEdge, ...]:
+        if self._binding is not None:
+            return self._binding.edges(
+                self, start, end, lambda: self._build_edges_uncached(start, end))
+        return self._build_edges_uncached(start, end)
+
+    def _build_edges_uncached(self, start: SurfaceNode,
+                              end: SurfaceNode) -> tuple[SurfaceEdge, ...]:
         key = start.node_id, end.node_id
         if key in self.edge_cache:
             return self.edge_cache[key]
+        specs = self.edge_generation_specs
+        if self.options.demand_actions:
+            offset = (end.node_id.column_x - start.node_id.column_x,
+                      end.node_id.column_z - start.node_id.column_z)
+            specs = self._action_specs_by_offset.get(offset, specs)
+            if (offset in self._level_specs_by_offset
+                    and abs(end.position[1] - start.position[1]) <= 1.0e-6
+                    and self.column_status.get((end.node_id.column_x, end.node_id.column_z))
+                    is QueryStatus.FEASIBLE):
+                specs = self._level_specs_by_offset[offset]
         found: list[SurfaceEdge] = []
-        dx = end.node_id.column_x - start.node_id.column_x
-        dz = end.node_id.column_z - start.node_id.column_z
-        delta_y = end.position[1] - start.position[1]
-        distance = abs(dx) + abs(dz)
-        frontier_key = f"edge:{start.node_id!r}->{end.node_id!r}"
-        if abs(delta_y) <= .6 + 1.0e-9 and distance == 1:
-            if abs(delta_y) <= 1.0e-6:
-                status, dependencies = _surface_walk_query(
-                    self.world, start.surface, end.surface,
-                    body_height_blocks=self.body_height,
-                )
-            else:
-                # Surface discovery has already proved the support and body
-                # clearance at both ends.  The space swept while Minecraft
-                # performs its automatic step remains a provisional fact and
-                # must be checked by the 1.21 calculator before admission.
-                status = QueryStatus.FEASIBLE
-                dependencies = tuple(sorted(
-                    set(start.dependencies) | set(end.dependencies)
-                ))
-            self._remember_status(status)
-            self._record_blockers(
-                status, dependencies,
-                kind=PlanningBlockerKind.SWEEP,
-                requirement_key=f"ground-sweep:{self.body_height:.6f}",
-                frontier_kind=PlanningFrontierKind.SEARCH_EDGE,
-                frontier_key=frontier_key,
-            )
-            if status is QueryStatus.FEASIBLE:
-                cost = distance / (
-                    self.ground_profile.maximum_speed_blocks_per_second
-                )
-                found.append(SurfaceWalkEdge(
-                    start.node_id, end.node_id, cost, dependencies,
-                    _walk_transition(
-                        self.ground_profile, cost, dependencies,
-                        mode_profile=self.ground_mode_profile,
-                    ),
-                    abs(delta_y) > 1.0e-6,
-                    self.body_height,
-                ))
-        if (self.movement_mode is MovementMode.WALK
-                and abs(delta_y) > 1.0e-6 and distance <= 1):
-            result = query_step(
-                self.world, start.surface, end.surface, self.step_profile,
-            )
-            self._remember_status(result.status)
-            self._record_blockers(
-                result.status, result.dependencies,
-                kind=PlanningBlockerKind.ACTION_PRECONDITION,
-                requirement_key=f"step:{self.step_profile.profile_id}",
-                frontier_kind=PlanningFrontierKind.ACTION,
-                frontier_key=frontier_key,
-            )
-            if result.status is QueryStatus.FEASIBLE:
-                found.append(StepEdge(
-                    start.node_id, end.node_id, self.step_profile.profile_id,
-                    result.direction, self.step_profile.cost_seconds,
-                    result.dependencies,
-                    _step_transition(self.step_profile, result.dependencies),
-                ))
-            if (self.jump_profile is not None
-                  and abs(delta_y - 1.0) <= 1.0e-6
-                  and distance == 1
-                  and abs(start.position[0] - (start.node_id.column_x + .5)) <= 1.0e-6
-                  and abs(start.position[2] - (start.node_id.column_z + .5)) <= 1.0e-6
-                  and abs(end.position[0] - (end.node_id.column_x + .5)) <= 1.0e-6
-                  and abs(end.position[2] - (end.node_id.column_z + .5)) <= 1.0e-6
-                  and abs(start.position[1] - round(start.position[1])) <= 1.0e-6
-                  and abs(end.position[1] - round(end.position[1])) <= 1.0e-6):
-                start_id = (
-                    start.node_id.column_x, round(start.position[1]),
-                    start.node_id.column_z,
-                )
-                end_id = (
-                    end.node_id.column_x, round(end.position[1]),
-                    end.node_id.column_z,
-                )
-                jump = query_jump_up(
-                    self.world, start_id, end_id, self.jump_profile,
-                )
-                self._remember_status(jump.status)
-                self._record_blockers(
-                    jump.status, jump.dependencies,
-                    kind=PlanningBlockerKind.ACTION_PRECONDITION,
-                    requirement_key=f"jump-up:{self.jump_profile.profile_id}",
-                    frontier_kind=PlanningFrontierKind.ACTION,
-                    frontier_key=frontier_key,
-                )
-                if jump.status is QueryStatus.FEASIBLE:
-                    jump_edge = JumpUpEdge(
-                        start_id, end_id, self.jump_profile.profile_id,
-                        (dx, dz), self.jump_profile.cost_seconds,
-                        jump.dependencies,
-                        _jump_transition(self.jump_profile, jump.dependencies),
-                    )
-                    found.append(SurfaceJumpUpEdge(
-                        start.node_id, end.node_id, jump_edge,
-                        _action_entry_window(
-                            start, end,
-                            profile_id=self.jump_profile.profile_id,
-                            minimum_speed=0.0,
-                            maximum_speed=(
-                                self.jump_profile
-                                .maximum_entry_speed_blocks_per_second
-                            ),
-                            center_tolerance=(
-                                self.jump_profile.entry_center_tolerance_blocks
-                            ),
-                            maximum_forward_offset=(
-                                self.jump_profile.maximum_forward_offset_blocks
-                            ),
-                            maximum_backward_offset=(
-                                self.jump_profile.maximum_backward_offset_blocks
-                            ),
-                            maximum_lateral_offset=(
-                                self.jump_profile.maximum_lateral_offset_blocks
-                            ),
-                            maximum_yaw_error_degrees=(
-                                self.jump_profile.maximum_yaw_error_degrees
-                            ),
-                        ),
-                    ))
-            if (delta_y < -1.0e-6
-                    and MovementMode.CONTROLLED_DROP in self.air_by_mode):
-                profile = self.air_by_mode[MovementMode.CONTROLLED_DROP]
-                direct_height = -delta_y
-                predicted_damage = conservative_plain_fall_damage_points(
-                    direct_height
-                )
-                relation_is_supported = (
-                    distance == 1
-                    and direct_height <= 16.0 + 1.0e-6
-                    and math.isclose(
-                        direct_height, round(direct_height), abs_tol=1.0e-6,
-                    )
-                    and self.damage_budget.maximum_expected_damage_points
-                       + 1.0e-9 >= predicted_damage
-                )
-                intermediate_support = any(
-                    end.position[1] + 1.0e-6 < node.position[1]
-                    < start.position[1] - 1.0e-6
-                    for node in self.column(
-                        end.node_id.column_x, end.node_id.column_z,
-                    )
-                )
-                if relation_is_supported and not intermediate_support:
-                    if math.isclose(direct_height, 1.0, abs_tol=1.0e-6):
-                        drop = query_controlled_drop(
-                            self.world, start.surface, end.surface, profile,
-                        )
-                        drop_status = drop.status
-                        drop_dependencies = drop.dependencies
-                    else:
-                        drop_status, drop_dependencies = \
-                            _provisional_direct_drop_query(
-                                self.world, start.surface, end.surface,
-                                body_height_blocks=self.body_height,
-                            )
-                    self._remember_status(drop_status)
-                    self._record_blockers(
-                        drop_status, drop_dependencies,
-                        kind=PlanningBlockerKind.ACTION_PRECONDITION,
-                        requirement_key=f"controlled-drop:{profile.profile_id}",
-                        frontier_kind=PlanningFrontierKind.ACTION,
-                        frontier_key=frontier_key,
-                    )
-                else:
-                    drop_status = QueryStatus.UNSUPPORTED
-                    drop_dependencies = tuple(sorted(
-                        set(start.dependencies) | set(end.dependencies)
-                    ))
-                if drop_status is QueryStatus.FEASIBLE:
-                    estimated_ticks = max(
-                        seconds_to_planning_ticks(profile.cost_seconds),
-                        5 + math.ceil(math.sqrt(direct_height / .04)),
-                    )
-                    transition = _air_transition(profile, drop_dependencies)
-                    air_edge = ControlledDropEdge(
-                        start.node_id, end.node_id, profile.profile_id,
-                        estimated_ticks * _PLANNING_TICK_SECONDS,
-                        drop_dependencies, transition,
-                    )
-                    found.append(SurfaceControlledDropEdge(
-                        start.node_id, end.node_id, air_edge,
-                        _controlled_drop_entry_window(
-                            start, end, profile=profile,
-                        ),
-                        predicted_damage,
-                    ))
-        if (abs(delta_y) <= 1.0e-6
-                and MovementMode.JUMP_GAP in self.air_by_mode):
-            profile = self.air_by_mode[MovementMode.JUMP_GAP]
-            if distance != profile.horizontal_cells:
-                pass
-            else:
-                unit_x, unit_z = dx // distance, dz // distance
-                middle = self.column(
-                    start.node_id.column_x + unit_x,
-                    start.node_id.column_z + unit_z,
-                )
-                middle_status = self.column_status.get(
-                    (start.node_id.column_x + unit_x,
-                     start.node_id.column_z + unit_z),
-                    QueryStatus.NEEDS_INFORMATION,
-                )
-                middle_has_walk_connection = any(
-                    abs(node.position[1] - start.position[1])
-                    <= .6 + 1.0e-9
-                    and abs(end.position[1] - node.position[1])
-                    <= .6 + 1.0e-9
-                    for node in middle
-                )
-                if (middle_status not in {
-                        QueryStatus.NEEDS_INFORMATION, QueryStatus.UNSUPPORTED}
-                        and not middle_has_walk_connection):
-                    jump = query_jump_gap(
-                        self.world, start.surface, end.surface, profile,
-                    )
-                    self._remember_status(jump.status)
-                    self._record_blockers(
-                        jump.status, jump.dependencies,
-                        kind=PlanningBlockerKind.ACTION_PRECONDITION,
-                        requirement_key=f"jump-gap:{profile.profile_id}",
-                        frontier_kind=PlanningFrontierKind.ACTION,
-                        frontier_key=frontier_key,
-                    )
-                    if jump.status is QueryStatus.FEASIBLE:
-                        transition = _air_transition(profile, jump.dependencies)
-                        air_edge = JumpGapEdge(
-                            start.node_id, end.node_id, profile.profile_id,
-                            profile.cost_seconds, jump.dependencies, transition,
-                        )
-                        found.append(SurfaceJumpGapEdge(
-                            start.node_id, end.node_id, air_edge,
-                            _action_entry_window(
-                                start, end, profile_id=profile.profile_id,
-                                minimum_speed=(
-                                    profile.minimum_entry_speed_blocks_per_second
-                                ),
-                                maximum_speed=(
-                                    profile.maximum_entry_speed_blocks_per_second
-                                ),
-                                center_tolerance=(
-                                    profile.entry_center_tolerance_blocks
-                                ),
-                                maximum_forward_offset=(
-                                    profile.maximum_forward_offset_blocks
-                                ),
-                                maximum_backward_offset=(
-                                    profile.maximum_backward_offset_blocks
-                                ),
-                                maximum_lateral_offset=(
-                                    profile.maximum_lateral_offset_blocks
-                                ),
-                                maximum_yaw_error_degrees=(
-                                    profile.maximum_yaw_error_degrees
-                                ),
-                            ),
-                        ))
+        for spec in specs:
+            if self.movement_mode in spec.edge_source_modes:
+                if (spec.kind_name not in {"walk", "step"}
+                        and (start.surface.thin_snow_foundations or end.surface.thin_snow_foundations)):
+                    continue
+                if (self.options.demand_actions
+                        and self._skip_impossible_action(spec, start, end, found)):
+                    continue
+                found.extend(spec.build_edges(self.edge_context, start, end))
         value = tuple(sorted(found, key=_surface_edge_identity))
         self.edge_cache[key] = value
         return value
+
+    def _skip_impossible_action(self, spec, start, end, found) -> bool:
+        """Reuse only Walks reached in native order; never discover a column early."""
+        delta_y = end.position[1] - start.position[1]
+        level_walk = (abs(delta_y) <= 1.e-6
+                      and any(type(edge) is SurfaceWalkEdge for edge in found))
+        if spec.kind_name == "step":
+            # actions/step.py:build_edges requires a nonzero height difference.
+            # A level Walk to this exact face excludes that condition.
+            minimum, maximum = self._step_height_range
+            return level_walk or not minimum <= delta_y <= maximum
+        if spec.kind_name == "jump_up":
+            # actions/jump_up.py:build_edges requires exactly +1 block, so
+            # the same target face's level Walk excludes JumpUp.
+            return level_walk or abs(delta_y - 1.0) > 1.0e-6
+        if spec.kind_name == "controlled_drop":
+            # actions/controlled_drop.py:build_edges requires negative height;
+            # another lower face in the same column remains eligible.
+            return level_walk or delta_y >= -1.0e-6
+        if spec.kind_name not in {"jump_gap", "long_jump"}:
+            return False
+        dx = end.node_id.column_x - start.node_id.column_x
+        dz = end.node_id.column_z - start.node_id.column_z
+        distance = abs(dx) + abs(dz)
+        if not distance or dx and dz or abs(delta_y) > 1.e-7:
+            return False
+        if (spec.kind_name == "long_jump" and distance not in (3, 4)
+                or not any(profile.horizontal_cells == distance
+                           for profile in spec.edge_profile(self.edge_context))):
+            return False
+        middle_key = (start.node_id.column_x + dx // distance,
+                      start.node_id.column_z + dz // distance)
+        if middle_key not in self.columns:
+            return False
+        # Gap/Long build_edges rejects a first middle face within .6 of both
+        # ends. Only already generated Walks from this exact start establish it.
+        if not any(
+                abs(node.position[1] - start.position[1]) <= .6 + 1.e-9
+                and abs(end.position[1] - node.position[1]) <= .6 + 1.e-9
+                and any(type(edge) is SurfaceWalkEdge for edge in self.edge_cache.get(
+                    (start.node_id, node.node_id), ()))
+                for node in self.columns[middle_key]):
+            return False
+        # This is the native action's first column call at its original point
+        # in descriptor order. It is a local hit, retaining cache dependencies
+        # without generating a new frontier or changing the blocker cap order.
+        self.column(*middle_key)
+        return True
+
+    def _jump_middle_height(self, start, middle_key):
+        status = self.column_status.get(middle_key)
+        if status not in (QueryStatus.FEASIBLE, QueryStatus.NEEDS_INFORMATION):
+            return None
+        # Both jump generators reject on a suitable proved middle face, even
+        # when other cells in that column are unknown.
+        return min((abs(node.position[1] - start.position[1])
+                    for node in self.columns[middle_key]), default=None)
 
     def _build_edge(self, start: SurfaceNode,
                     end: SurfaceNode) -> SurfaceEdge | None:
@@ -2214,8 +1904,7 @@ class _SurfaceExpander:
             return tuple(
                 edge for edge in self.outgoing_cache[node_id]
                 if not (
-                    type(edge) is SurfaceWalkEdge
-                    and edge.requires_ground_traversal_proof
+                    _edge_requires_ground_traversal_proof(edge)
                     and (edge.start, edge.end) in self.disabled_ground_walk_edges
                 )
             )
@@ -2224,16 +1913,38 @@ class _SurfaceExpander:
             self.outgoing_cache[node_id] = ()
             return ()
         found: list[SurfaceEdge] = []
+        middle_heights = {}
         for dx, dz in self.offsets:
-            for end in self.column(
-                node_id.column_x + dx, node_id.column_z + dz,
+            x, z = node_id.column_x + dx, node_id.column_z + dz
+            if not self._inside_column(x, z):
+                self.scope_truncated = True
+                self.clipped_axes.add('xz')
+                continue
+            jump_tolerance = self._jump_offsets.get((dx, dz))
+            skip_jumps = False
+            if jump_tolerance is not None:
+                distance = abs(dx) + abs(dz)
+                middle = node_id.column_x + dx // distance, node_id.column_z + dz // distance
+                if middle not in middle_heights:
+                    height = self._jump_middle_height(start, middle)
+                    if height is not None:
+                        middle_heights[middle] = height
+                height = middle_heights.get(middle)
+                # The native jump generators reject a middle face within .6 of
+                # both ends. Leave room for every accepted landing height.
+                skip_jumps = height is not None and height < .6 + 1.0e-9 - jump_tolerance
+            # Read the landing column only if the jump can still be generated.
+            if skip_jumps:
+                continue
+            ends = self.column(
+                x, z,
                 frontier_kind=PlanningFrontierKind.SEARCH_EDGE,
-                frontier_key=(
-                    f"expand:{node_id!r}->"
-                    f"{node_id.column_x + dx},{node_id.column_z + dz}"
-                ),
-            ):
+                frontier_key=f"expand:{node_id!r}->{x},{z}",
+            )
+            for end in ends:
                 if end.node_id == node_id:
+                    continue
+                if jump_tolerance is not None and abs(end.position[1] - start.position[1]) > jump_tolerance:
                     continue
                 found.extend(self._build_edges(start, end))
         value = tuple(sorted(found, key=_surface_edge_identity))
@@ -2241,8 +1952,7 @@ class _SurfaceExpander:
         return tuple(
             edge for edge in value
             if not (
-                type(edge) is SurfaceWalkEdge
-                and edge.requires_ground_traversal_proof
+                _edge_requires_ground_traversal_proof(edge)
                 and (edge.start, edge.end) in self.disabled_ground_walk_edges
             )
         )
@@ -2256,45 +1966,228 @@ class _SurfaceExpander:
         )
 
     def horizontal_cost_lower_bound(self) -> float:
+        if self.options.tight_lower_bound:
+            return self.horizontal_cost_lower_bound_ticks() * _PLANNING_TICK_SECONDS
         candidates = [1.0 / self.ground_profile.maximum_speed_blocks_per_second]
-        candidates.append(self.step_profile.cost_seconds)
-        if self.jump_profile is not None:
-            candidates.append(self.jump_profile.cost_seconds)
-        for profile in self.air_profiles:
-            horizontal = max(1, profile.horizontal_cells)
-            candidates.append(profile.cost_seconds / horizontal)
+        for profile in self.action_profiles.all_profiles():
+            if profile is not None:
+                horizontal = max(1, profile.horizontal_cells) if type(profile) is AirMotionProfile else 1
+                candidates.append(profile.cost_seconds / horizontal)
         return min(candidates)
 
-    def horizontal_cost_lower_bound_ticks(self) -> int:
+    def horizontal_cost_lower_bound_ticks(self) -> float:
+        if self.options.tight_lower_bound:
+            walking = seconds_to_planning_ticks(
+                1.0 / self.ground_profile.maximum_speed_blocks_per_second
+            )
+            candidates = []
+            for spec in self.edge_generation_specs:
+                if self.movement_mode not in spec.edge_source_modes:
+                    continue
+                for profile in spec.edge_profile(self.edge_context):
+                    if spec.kind_name == "walk":
+                        ticks, horizontal = walking, 1
+                    else:
+                        ticks = seconds_to_planning_ticks(profile.cost_seconds)
+                        horizontal = (max(1, profile.horizontal_cells)
+                                      if type(profile) is AirMotionProfile else 1)
+                        if self.options.first_layer_pricing:
+                            ticks = max(ticks, walking * horizontal)
+                    candidates.append(ticks / horizontal)
+            return min(candidates, default=0.0)
         candidates = [seconds_to_planning_ticks(
             1.0 / self.ground_profile.maximum_speed_blocks_per_second
         )]
-        candidates.append(seconds_to_planning_ticks(self.step_profile.cost_seconds))
-        if self.jump_profile is not None:
-            candidates.append(seconds_to_planning_ticks(self.jump_profile.cost_seconds))
-        for profile in self.air_profiles:
-            horizontal = max(1, profile.horizontal_cells)
-            candidates.append(max(
-                1, seconds_to_planning_ticks(profile.cost_seconds) // horizontal,
-            ))
+        for profile in self.action_profiles.all_profiles():
+            if profile is not None:
+                horizontal = max(1, profile.horizontal_cells) if type(profile) is AirMotionProfile else 1
+                candidates.append(max(1, seconds_to_planning_ticks(profile.cost_seconds) // horizontal))
         return min(candidates)
 
+    def _known_noninteger_bands(self, max_band: int) -> tuple[int, ...]:
+        """Integer vertical bands [k, k+1) containing a known non-integer surface top."""
+        b = self.bounds
+        min_level = b.min_feet_y - 2
+        max_level = min(max_band, b.max_feet_y + 1)
+        if min_level > max_level:
+            return ()
+        levels: set[int] = set()
+        query = self._standing_query
+        if query is not None:
+            from mc2p.motion_nav.standing_regions import CellKind, TILE_SIZE
+            partial_index = CellKind.PARTIAL - 1
+            for tx in range(b.min_x // TILE_SIZE, b.max_x // TILE_SIZE + 1):
+                origin_x = tx * TILE_SIZE
+                for tz in range(b.min_z // TILE_SIZE, b.max_z // TILE_SIZE + 1):
+                    origin_z = tz * TILE_SIZE
+                    tile = query._tile((tx, tz))
+                    for level, masks in tile.layers.items():
+                        if not min_level <= level <= max_level:
+                            continue
+                        rows = masks[partial_index]
+                        if not any(rows):
+                            continue
+                        for row_index, bits in enumerate(rows):
+                            if not bits:
+                                continue
+                            z = origin_z + row_index
+                            while bits:
+                                low_bit = bits & -bits
+                                x = origin_x + low_bit.bit_length() - 1
+                                block = tile.blocks.get((x, level, z))
+                                if block is not None and block.collision_kind == 'boxes':
+                                    for box in block.boxes:
+                                        top = level + box.max_y
+                                        if abs(top - round(top)) > 1.e-7:
+                                            levels.add(math.floor(top))
+                                bits ^= low_bit
+        else:
+            box = (b.min_x, b.max_x, min_level, max_level, b.min_z, b.max_z)
+            for (_, level, _), fact in self.world.known_cells(box):
+                block = fact.block
+                if block is not None and block.collision_kind == 'boxes':
+                    for geom in block.boxes:
+                        top = level + geom.max_y
+                        if abs(top - round(top)) > 1.e-7:
+                            levels.add(math.floor(top))
+        return tuple(sorted(levels))
+
+    def exploration_heuristic(self, goal, has_entry_physics):
+        """Lower bounds in the same ticks used to rank surface edges."""
+        from bisect import bisect_left
+
+        walking = seconds_to_planning_ticks(1. / self.ground_profile.maximum_speed_blocks_per_second)
+        up, down, jump_prices = [], [], []
+        step_can_full = False
+        for spec in self.edge_generation_specs:
+            if self.movement_mode not in spec.edge_source_modes:
+                continue
+            for profile in spec.edge_profile(self.edge_context):
+                kind = spec.kind_name
+                if kind == 'walk' and has_entry_physics and self.movement_mode in (MovementMode.WALK, MovementMode.SPRINT):
+                    up.append(walking / .6)
+                    down.append(walking / .6)
+                elif kind == 'step':
+                    ticks = seconds_to_planning_ticks(profile.cost_seconds)
+                    if profile.maximum_up_height_blocks:
+                        up.append(ticks / profile.maximum_up_height_blocks)
+                        if profile.maximum_up_height_blocks >= 1. - 1.e-7:
+                            step_can_full = True
+                    if profile.maximum_down_height_blocks:
+                        down.append(ticks / profile.maximum_down_height_blocks)
+                elif kind == 'jump_up':
+                    # The registered builder accepts exactly one block.
+                    price = max(walking, seconds_to_planning_ticks(profile.cost_seconds))
+                    up.append(price)
+                    jump_prices.append(price)
+                elif kind == 'controlled_drop':
+                    for height in range(1, 17):
+                        if conservative_plain_fall_damage_points(height) > self.damage_budget.maximum_expected_damage_points + 1.e-9:
+                            break
+                        ticks = max(walking, seconds_to_planning_ticks(profile.cost_seconds),
+                                    5 + math.ceil(math.sqrt(height / .04)))
+                        down.append(ticks / height)
+                    if has_entry_physics:
+                        # A selected continuous 1-block descent may use Walk pricing.
+                        down.append(walking)
+        up_rate, down_rate = min(up, default=0.), min(down, default=0.)
+        horizontal = self.horizontal_cost_lower_bound_ticks()
+        gx, gy, gz = goal
+        gx_col, gz_col = math.floor(gx), math.floor(gz)
+        jump_cost = min(jump_prices, default=0.)
+        # Every integer band below an integer goal that has no observed partial
+        # block cannot be crossed by <=0.6 subblock walks/steps, so it requires
+        # at least one jump_up (which also advances at most 1 block horizontally).
+        use_empty_bands = (
+            bool(jump_prices) and not step_can_full
+            and jump_cost > horizontal + 1.e-9
+            and abs(gy - round(gy)) <= 1.e-7
+        )
+        if not use_empty_bands:
+            def estimate(position):
+                x, y, z = position
+                dxz = abs(math.floor(x) - gx_col) + abs(math.floor(z) - gz_col)
+                dy = gy - y
+                return max(dxz * horizontal, dy * up_rate, -dy * down_rate)
+            return estimate
+
+        goal_floor = round(gy)
+        nonint_levels = self._known_noninteger_bands(goal_floor)
+        extra = jump_cost - horizontal
+        if not nonint_levels:
+            def estimate(position):
+                x, y, z = position
+                dxz = abs(math.floor(x) - gx_col) + abs(math.floor(z) - gz_col)
+                dy = gy - y
+                dy_int = max(0, goal_floor - math.ceil(y - 1.e-7))
+                return max(
+                    dxz * horizontal + dy_int * extra,
+                    dy_int * jump_cost,
+                    dy * up_rate,
+                    -dy * down_rate,
+                )
+            return estimate
+
+        def estimate(position):
+            x, y, z = position
+            dxz = abs(math.floor(x) - gx_col) + abs(math.floor(z) - gz_col)
+            dy = gy - y
+            lo = math.ceil(y - 1.e-7)
+            if lo < goal_floor:
+                skipped = bisect_left(nonint_levels, goal_floor) - bisect_left(nonint_levels, lo)
+                dy_int = (goal_floor - lo) - skipped
+            else:
+                dy_int = 0
+            return max(
+                dxz * horizontal + dy_int * extra,
+                dy_int * jump_cost,
+                dy * up_rate,
+                -dy * down_rate,
+            )
+
+        return estimate
+
     def resource_neutral(self, request: SurfacePlanningRequest) -> bool:
+        if self.options.enabled_action_resources:
+            if (any(value > 0 for _, value in request.minimum_resources.values)
+                    or request.goal_state is not None and any(
+                        value > 0 for _, value in request.goal_state.minimum_resources.values)
+                    or self.ground_mode_profile is not None
+                    and self.ground_mode_profile.minimum_food_points > 0):
+                return False
+            for spec in self.edge_generation_specs:
+                if self.movement_mode not in spec.edge_source_modes:
+                    continue
+                profiles = spec.edge_profile(self.edge_context)
+                if not profiles:
+                    continue
+                if spec.kind_name not in {"walk", "step", "jump_up", "jump_gap", "long_jump", "controlled_drop"}:
+                    return False
+                if any(type(profile) is AirMotionProfile and profile.sprint_input
+                       for profile in profiles):
+                    return False
+                # Only damage-bearing drops change the planner's resource
+                # label; zero-budget legal drops have zero predicted damage.
+                if (spec.kind_name == "controlled_drop"
+                        and self.damage_budget.maximum_expected_damage_points > 0):
+                    return False
+            return True
         return (
             not request.initial_resources.values
             and not request.minimum_resources.values
             and (self.ground_mode_profile is None
                  or self.ground_mode_profile.minimum_food_points <= 0)
-            and all(not profile.sprint_input for profile in self.air_profiles)
+            and all(not profile.sprint_input for profile in self.action_profiles.all_profiles() if type(profile) is AirMotionProfile)
         )
 
 
 def build_surface_graph(world: WorldView, bounds: KnownMapBounds,
                         ground_profile: GroundMotionProfile,
-                        step_profile: StepProfile,
-                        jump_profile: JumpUpProfile | None = None,
-                        *, air_profiles: tuple[AirMotionProfile, ...] = (),
+                        action_profiles: ActionProfiles,
+                        *,
                         ground_mode_profile: GroundModeProfile | None = None,
+                        options: SurfacePlannerOptions = SurfacePlannerOptions(),
+                        enabled_action_specs: tuple | None = None,
                         ) -> SurfaceGraph:
     """Materialize known surfaces for reference and diagnostics only.
 
@@ -2302,10 +2195,9 @@ def build_surface_graph(world: WorldView, bounds: KnownMapBounds,
     callers should import this function through
     :mod:`mc2p.motion_nav.planning_reference`.
     """
-    expander = _SurfaceExpander(
-        world, bounds, ground_profile, step_profile, jump_profile,
-        air_profiles=air_profiles, ground_mode_profile=ground_mode_profile,
-    )
+    expander = _SurfaceExpander(world, bounds, ground_profile, action_profiles,
+        ground_mode_profile=ground_mode_profile, allow_partial_surfaces=True,
+        options=options, enabled_action_specs=enabled_action_specs)
     for x in range(bounds.min_x, bounds.max_x + 1):
         for z in range(bounds.min_z, bounds.max_z + 1):
             expander.column(x, z)
@@ -2343,7 +2235,7 @@ def _surface_candidate(request: SurfacePlanningRequest, graph: SurfaceGraph,
         | {cell for plan in ground_traversal_plans
            for cell in plan.dependencies}
     ))
-    return SurfaceRouteCandidate(
+    return rescore_surface_candidate(SurfaceRouteCandidate(
         request.sequence, request.request_id, request.goal_id,
         request.goal_revision, request.world_session, graph.geometry_revision,
         request.start, request.goal, status, path, segments, cost,
@@ -2351,7 +2243,7 @@ def _surface_candidate(request: SurfacePlanningRequest, graph: SurfaceGraph,
         request.initial_resources, request.minimum_resources,
         planner_states, reasons, cost_ticks, ground_traversal_plans,
         information_need, request.work_identity, graph.ground_profile,
-    )
+    ), request.route_costs)
 
 
 def _action_entry_window(
@@ -2430,7 +2322,7 @@ def _surface_successor_states(
 ) -> tuple[PlannerStateKey, ...]:
     heading = None
     first_ground_run = (
-        current.first_ground_run and type(edge) is SurfaceWalkEdge
+        current.first_ground_run and _edge_forms_ground_traversal_run(edge)
     )
     transition = edge.transition
     if transition is None:
@@ -2448,11 +2340,44 @@ def _surface_successor_states(
     )
 
 
+class _JointRouteRefinement:
+    """Retain only the provenance needed to reject a proved incompatible chain."""
+
+    def __init__(self):
+        self._rejected: list[tuple[tuple, ...]] = []
+        self._starts: dict[tuple, list[tuple[int, int]]] = {}
+
+    def reject(self, edges):
+        chain = tuple(map(_surface_edge_identity, edges))
+        if chain in self._rejected:
+            return False
+        index = len(self._rejected)
+        self._rejected.append(chain)
+        self._starts.setdefault(chain[0], []).append((index, 1))
+        return True
+
+    def next_states(self, current, edge):
+        identity = _surface_edge_identity(edge)
+        pending = list(self._starts.get(identity, ()))
+        for index, length in current.joint_arrival:
+            if self._rejected[index][length] == identity:
+                pending.append((index, length + 1))
+        if any(length == len(self._rejected[index]) for index, length in pending):
+            return ()
+        states = _surface_successor_states(current, edge)
+        if not pending:
+            return states
+        arrival = tuple(sorted(set(pending)))
+        return tuple(replace(state, joint_arrival=arrival) for state in states)
+
+
 def astar_surface_plan(graph: SurfaceGraph,
                        request: SurfacePlanningRequest) -> SurfaceRouteCandidate:
     """Search a materialized surface graph; retained as a reference path."""
     if type(graph) is not SurfaceGraph or type(request) is not SurfacePlanningRequest:
         raise ContractViolation("surface A* requires a surface graph and request")
+    if request.cost_recipe is not None or (request.costs_enabled and request.route_costs is None):
+        raise ContractViolation("enabled costs require worker preparation before search")
     if graph.world_session != request.world_session:
         return _surface_candidate(request, graph, SurfacePlanningStatus.UNSUPPORTED)
     nodes_by_id = {node.node_id: node for node in graph.nodes}
@@ -2479,14 +2404,9 @@ def astar_surface_plan(graph: SurfaceGraph,
         node_id: [] for node_id in positions
     }
     for edge in graph.edges:
-        # Materialized graphs are a diagnostic/reference entry and carry no
-        # calculator anchor.  Keep provisional small-height walk edges in the
-        # graph for inspection, but only the snapshot planner may prove and
-        # execute them.
-        if not (
-            type(edge) is SurfaceWalkEdge
-            and edge.requires_ground_traversal_proof
-        ):
+        # Reference search has no calculator anchor for height-changing walks.
+        if (not _edge_requires_ground_traversal_proof(edge)
+                and not _edge_is_varying_height_walk(edge, nodes_by_id)):
             adjacency[edge.start].append(edge)
     horizontal_tick_lower_bound = min((
         _surface_edge_cost_ticks(edge) / max(
@@ -2513,6 +2433,10 @@ def astar_surface_plan(graph: SurfaceGraph,
     def outgoing(state: PlannerStateKey) -> tuple[SurfaceEdge, ...]:
         return tuple(adjacency[state.node_id])
 
+    def selection_cost(edge):
+        return _surface_edge_selection_cost(
+            edge, positions[edge.start], positions[edge.end], request.route_costs)
+
     resource_neutral = (
         not request.initial_resources.values
         and not request.minimum_resources.values
@@ -2530,7 +2454,7 @@ def astar_surface_plan(graph: SurfaceGraph,
             outgoing,
             request.maximum_planning_seconds,
             goal_test=goal_test, next_states=_surface_successor_states,
-            edge_cost=_surface_edge_cost_ticks,
+            edge_cost=selection_cost, physical_edge_cost=_surface_edge_cost_ticks,
         )
     else:
         search = _resource_aware_search(
@@ -2540,13 +2464,13 @@ def astar_surface_plan(graph: SurfaceGraph,
             outgoing,
             request.maximum_planning_seconds,
             goal_test=goal_test, next_states=_surface_successor_states,
-            edge_cost=_surface_edge_cost_ticks,
+            edge_cost=selection_cost, physical_edge_cost=_surface_edge_cost_ticks,
         )
     if search.timed_out:
-        return _surface_candidate(
+        return _with_exploration_evidence(_surface_candidate(
             request, graph, SurfacePlanningStatus.TIMEOUT,
             expanded=search.expanded,
-        )
+        ), search)
     if search.path:
         if request.goal_state is not None and search.segments:
             terminal = search.segments[-1].transition
@@ -2611,73 +2535,120 @@ def _ground_traversal_cache_key(
     )
 
 
-def _ground_traversal_entry_route(
-    state: PhysicsState,
-    node_path: tuple[SurfaceNodeId, ...],
-    expander: _SurfaceExpander,
-    route_id: str,
-) -> tuple[FixedRoute, tuple[SurfaceNodeId, ...]]:
-    """Start a proof on the current body's projection onto its first lane.
+def plan_known_surface_snapshot(snapshot, ground_profile, action_profiles, request, *,
+                                shape_candidate=None, **options):
+    """Search, shape and prove selected boundaries before releasing a candidate."""
+    from mc2p.motion_nav.route_joint_proof import prove_selected_turns
+    from time import monotonic_ns
 
-    A body may still be supported by the first surface while its center
-    overhangs that surface's cell.  Starting the proof at the cell center then
-    puts the real entry outside the proof corridor.  Preserve the route's
-    cardinal lane and bind the projected point to the same support node.
-    """
-    points = [RoutePoint(*expander.nodes[node].position) for node in node_path]
-    if len(points) < 2:
-        return FixedRoute(route_id, tuple(points)), node_path
-    first, second = points[:2]
-    dx, dz = second.x - first.x, second.z - first.z
-    if abs(dx) > 1.0e-9 and abs(dz) > 1.0e-9:
-        return FixedRoute(route_id, tuple(points)), node_path
-    if abs(dx) > 1.0e-9:
-        projected = RoutePoint(state.position[0], first.y, first.z)
-        progress = (projected.x - first.x) * math.copysign(1.0, dx)
-    else:
-        projected = RoutePoint(first.x, first.y, state.position[2])
-        progress = (projected.z - first.z) * math.copysign(1.0, dz)
-    if math.hypot(projected.x - first.x, projected.z - first.z) <= 1.0e-9:
-        return FixedRoute(route_id, tuple(points)), node_path
-    if progress > 0.0:
-        points[0] = projected
-        return FixedRoute(route_id, tuple(points)), node_path
-    return (
-        FixedRoute(route_id, (projected, *points)),
-        (node_path[0], *node_path),
-    )
+    refinement = _JointRouteRefinement()
+    deadline = time.perf_counter_ns() + int(request.maximum_planning_seconds * 1e9)
+    expansions = validation_ns = research_ns = rejections = 0
+    missing = set()
+    while True:
+        started = monotonic_ns()
+        candidate = _search_known_surface_snapshot(snapshot, ground_profile, action_profiles,
+            request, refinement=refinement if rejections else None, **options)
+        if rejections:
+            research_ns += monotonic_ns() - started
+        expansions += candidate.expanded_nodes
+        if candidate.status is not SurfacePlanningStatus.COMPLETE:
+            if missing and candidate.status is not SurfacePlanningStatus.TIMEOUT:
+                old = candidate.information_need
+                blockers = () if old is None else old.blockers
+                additions = tuple(PlanningBlocker(cell, PlanningBlockerKind.ACTION_PRECONDITION,
+                    "long-jump:turn", PlanningFrontierKind.ACTION, "selected-turn")
+                    for cell in sorted(missing))
+                need = PlanningInformationNeed(candidate.world_session, snapshot.snapshot_id,
+                    candidate.request_id, candidate.goal_id, candidate.goal_revision,
+                    candidate.request_sequence, (blockers + additions)[:128],
+                    len(blockers) + len(additions) > 128 or (old is not None and old.truncated))
+                candidate = replace(candidate, status=SurfacePlanningStatus.NO_KNOWN_ROUTE,
+                                    information_need=need)
+            break
+        raw = candidate
+        if shape_candidate is not None:
+            candidate = shape_candidate(candidate)
+        started = monotonic_ns()
+        proof = prove_selected_turns(snapshot.world, candidate.path, candidate.segments,
+                                     request.entry_physics_state, ground_profile)
+        if proof.failed_index is not None and candidate is not raw:
+            candidate = raw
+            proof = prove_selected_turns(snapshot.world, raw.path, raw.segments,
+                                         request.entry_physics_state, ground_profile)
+        validation_ns += monotonic_ns() - started
+        if proof.failed_index is None:
+            if proof.segments is not candidate.segments:
+                dependencies = set(candidate.dependencies)
+                for edge in proof.segments:
+                    dependencies.update(edge.dependencies)
+                candidate = replace(candidate, segments=proof.segments,
+                                    dependencies=tuple(sorted(dependencies)))
+            break
+        missing.update(proof.missing_cells)
+        index = proof.failed_index
+        # Keep the last approach edge distinguished too: a shared jump
+        # may be reached with a different admissible takeoff.
+        chain = raw.segments[max(0, index - 1):index + 2]
+        rejections += 1
+        time_left = (deadline - time.perf_counter_ns()) / 1e9
+        expansions_left = request.maximum_expansions - candidate.expanded_nodes
+        if time_left <= 0 or expansions_left <= 0 or not refinement.reject(chain):
+            candidate = replace(raw, status=SurfacePlanningStatus.TIMEOUT,
+                path=(), segments=(), dependencies=(), planner_states=(),
+                total_cost_seconds=None, total_cost_ticks=None, selection_score=None,
+                ground_traversal_plans=(),
+                reasons=("expansion_budget",) if expansions_left <= 0 else ("joint_turn_budget",))
+            break
+        request = replace(request, maximum_expansions=expansions_left,
+                          maximum_planning_seconds=time_left)
+    return replace(candidate, expanded_nodes=expansions, joint_validation_ns=validation_ns,
+                   joint_research_ns=research_ns, joint_rejections=rejections)
 
 
-def plan_known_surface_snapshot(
+def _with_exploration_evidence(candidate, search):
+    return replace(candidate, boundary=search.boundary, continuation=search.continuation,
+                   continuation_facts=search.continuation_facts, blocked_facts=search.blocked_facts,
+                   exploration_stats=search.exploration_stats,
+                   planned_placement=search.planned_placement)
+
+
+def _search_known_surface_snapshot(
     snapshot: KnownMapSnapshot,
     ground_profile: GroundMotionProfile,
-    step_profile: StepProfile,
+    action_profiles: ActionProfiles,
     request: SurfacePlanningRequest,
-    jump_profile: JumpUpProfile | None = None,
     *,
-    air_profiles: tuple[AirMotionProfile, ...] = (),
     ground_mode_profile: GroundModeProfile | None = None,
+    options: SurfacePlannerOptions = SurfacePlannerOptions(),
+    enabled_action_specs: tuple | None = None,
+    connection_cache=None,
+    hypothetical_strategy_id: str = "known",
+    outgoing_filter=None,
+    standing_query=None,
+    refinement=None,
+    exploration_goal=None,
+    exploration_goal_known=True,
+    continuation_search=None,
 ) -> SurfaceRouteCandidate:
     """Search a detached snapshot while expanding only reached surface columns."""
+    if request.cost_recipe is not None or (request.costs_enabled and request.route_costs is None):
+        raise ContractViolation("enabled costs require worker preparation before search")
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
     started_ns = time.perf_counter_ns()
     if (type(snapshot) is not KnownMapSnapshot
             or type(ground_profile) is not GroundMotionProfile
-            or type(step_profile) is not StepProfile
+            or type(action_profiles) is not ActionProfiles
             or type(request) is not SurfacePlanningRequest):
         raise ContractViolation(
             "surface snapshot planning requires snapshot, profiles and request"
         )
-    if jump_profile is not None and type(jump_profile) is not JumpUpProfile:
-        raise ContractViolation("surface snapshot planning requires a JumpUp profile or None")
-    if (type(air_profiles) is not tuple
-            or any(type(profile) is not AirMotionProfile for profile in air_profiles)):
-        raise ContractViolation("surface snapshot planning requires typed air profiles")
-    expander = _SurfaceExpander(
-        snapshot.world, snapshot.bounds, ground_profile, step_profile,
-        jump_profile, air_profiles=air_profiles,
-        ground_mode_profile=ground_mode_profile,
-        damage_budget=request.damage_budget,
-    )
+    expander = _SurfaceExpander(snapshot.world, snapshot.bounds, ground_profile,
+        action_profiles, ground_mode_profile=ground_mode_profile,
+        damage_budget=request.damage_budget, allow_partial_surfaces=True,
+        options=options, enabled_action_specs=enabled_action_specs,
+        connection_cache=connection_cache,
+        hypothetical_strategy_id=hypothetical_strategy_id, standing_query=standing_query)
 
     def discovered_graph() -> SurfaceGraph:
         edges = tuple(sorted(
@@ -2694,7 +2665,7 @@ def plan_known_surface_snapshot(
 
     required_top_clearance = max((
         math.ceil(max(0.0, *(point[1] for point in profile.reference_positions)))
-        for profile in air_profiles
+        for profile in action_profiles.all_profiles() if type(profile) is AirMotionProfile
     ), default=0)
     if snapshot.bounds.extra_top_clearance_cells < required_top_clearance:
         return _surface_candidate(
@@ -2711,12 +2682,12 @@ def plan_known_surface_snapshot(
         frontier_kind=PlanningFrontierKind.START,
         frontier_key=f"start:{request.start!r}",
     )
-    goal = expander.node(
+    goal = None if not exploration_goal_known else expander.node(
         request.goal,
         frontier_kind=PlanningFrontierKind.GOAL,
         frontier_key=f"goal:{request.goal!r}",
     )
-    if start is None or goal is None:
+    if start is None or goal is None and exploration_goal is None:
         graph = discovered_graph()
         information_need = expander.information_need(request, snapshot)
         status = (
@@ -2728,7 +2699,7 @@ def plan_known_surface_snapshot(
         return _surface_candidate(
             request, graph, status, information_need=information_need,
         )
-    if request.goal_state is not None:
+    if goal is not None and request.goal_state is not None:
         if not (
             surface_overlaps_region(goal.surface, request.goal_state.region)
             and request.goal_state.support in {GoalSupport.SOLID, GoalSupport.ANY}
@@ -2736,7 +2707,7 @@ def plan_known_surface_snapshot(
             return _surface_candidate(
                 request, discovered_graph(), SurfacePlanningStatus.UNSUPPORTED,
             )
-    if surface_search_need(request) is SurfaceSearchNeed.SAME_SUPPORT_LOCAL_GOAL:
+    if goal is not None and surface_search_need(request) is SurfaceSearchNeed.SAME_SUPPORT_LOCAL_GOAL:
         return _surface_candidate(
             request, discovered_graph(),
             SurfacePlanningStatus.NO_GRAPH_SEARCH_NEEDED,
@@ -2744,44 +2715,66 @@ def plan_known_surface_snapshot(
         )
 
     unit_cost_ticks = expander.horizontal_cost_lower_bound_ticks()
+    planning_walk_ticks = (seconds_to_planning_ticks(
+        1.0 / ground_profile.maximum_speed_blocks_per_second)
+        if options.first_layer_pricing else None)
 
     start_state = PlannerStateKey(request.start, None, None)
+    has_entry_physics = (request.entry_physics_state is not None
+                         and request.entry_physics_state.session == snapshot.world.session)
+    target_position = goal.position if goal is not None else exploration_goal
+    estimate = (None if exploration_goal is None else
+                expander.exploration_heuristic(target_position, has_entry_physics))
 
     def heuristic(state: PlannerStateKey) -> float:
+        if estimate is not None:
+            return estimate(expander.nodes[state.node_id].position)
         return (
             abs(state.node_id.column_x - request.goal.column_x)
             + abs(state.node_id.column_z - request.goal.column_z)
         ) * unit_cost_ticks
 
     def goal_test(state: PlannerStateKey) -> bool:
-        return state.node_id == request.goal
+        return goal is not None and state.node_id == request.goal
 
     def outgoing(state: PlannerStateKey) -> tuple[SurfaceEdge, ...]:
         return tuple(
             edge for edge in expander.outgoing(state.node_id)
-            if (
+            if (outgoing_filter is None or outgoing_filter(edge))
+            and (has_entry_physics or not _edge_is_varying_height_walk(edge, expander.nodes))
+            and (
                 state.first_ground_run
-                or type(edge) is not SurfaceWalkEdge
-                or not edge.requires_ground_traversal_proof
+                or not _edge_requires_ground_traversal_proof(edge)
             )
         )
 
+    def selection_cost(edge):
+        return _surface_edge_selection_cost(
+            edge, expander.nodes[edge.start].position,
+            expander.nodes[edge.end].position, request.route_costs,
+            planning_walk_ticks)
+
     def run_search() -> _SearchResult:
+        next_states = (_surface_successor_states if refinement is None
+                       else refinement.next_states)
+        if continuation_search is not None:
+            return continuation_search(expander, request, start_state, goal, estimate,
+                outgoing, next_states, selection_cost, planning_walk_ticks, has_entry_physics)
         if expander.resource_neutral(request):
             return _plain_search(
                 start_state, request.goal, request.initial_resources,
                 request.maximum_expansions, heuristic, outgoing,
                 request.maximum_planning_seconds,
-                goal_test=goal_test, next_states=_surface_successor_states,
-                edge_cost=_surface_edge_cost_ticks,
+                goal_test=goal_test, next_states=next_states,
+                edge_cost=selection_cost, physical_edge_cost=_surface_edge_cost_ticks,
             )
         return _resource_aware_search(
             start_state, request.goal,
             request.initial_resources, request.minimum_resources,
             request.maximum_expansions, heuristic, outgoing,
             request.maximum_planning_seconds,
-            goal_test=goal_test, next_states=_surface_successor_states,
-            edge_cost=_surface_edge_cost_ticks,
+            goal_test=goal_test, next_states=next_states,
+            edge_cost=selection_cost, physical_edge_cost=_surface_edge_cost_ticks,
         )
 
     disabled_continuous_descent_walk_edges: set[
@@ -2789,78 +2782,11 @@ def plan_known_surface_snapshot(
     ] = set()
 
     def continuous_descent_walk(value: _SearchResult) -> _SearchResult:
-        """Promote the first continuous stair descent to one proved Walk run.
-
-        A lone ledge remains a ControlledDrop.  Two or more consecutive
-        one-block descents in the same direction model Minecraft's normal
-        keep-moving stair descent and are executable only after the 1.21
-        calculator proves the whole run from the concrete entry state.
-        """
-        if not value.path or value.cost_seconds is None:
-            return value
-        index = 0
-        while (index < len(value.segments)
-               and type(value.segments[index]) is SurfaceWalkEdge):
-            index += 1
-        first = index
-        direction = None
-        while index < len(value.segments):
-            edge = value.segments[index]
-            if type(edge) is not SurfaceControlledDropEdge:
-                break
-            start_node = expander.nodes[edge.start]
-            end_node = expander.nodes[edge.end]
-            dx = edge.end.column_x - edge.start.column_x
-            dz = edge.end.column_z - edge.start.column_z
-            step_direction = (dx, dz)
-            if (
-                abs(dx) + abs(dz) != 1
-                or not math.isclose(
-                    start_node.position[1] - end_node.position[1],
-                    1.0,
-                    abs_tol=1.0e-6,
-                )
-                or edge.predicted_damage_points > 1.0e-9
-                or (edge.start, edge.end)
-                    in disabled_continuous_descent_walk_edges
-                or (direction is not None and step_direction != direction)
-            ):
-                break
-            direction = step_direction
-            index += 1
-        if index - first < 2:
-            return value
-
-        converted = list(value.segments)
-        old_ticks = 0
-        new_ticks = 0
-        cost_seconds = (
-            1.0 / ground_profile.maximum_speed_blocks_per_second
-        )
-        for edge_index in range(first, index):
-            edge = value.segments[edge_index]
-            assert type(edge) is SurfaceControlledDropEdge
-            old_ticks += _surface_edge_cost_ticks(edge)
-            walk = SurfaceWalkEdge(
-                edge.start,
-                edge.end,
-                cost_seconds,
-                edge.dependencies,
-                _walk_transition(
-                    ground_profile,
-                    cost_seconds,
-                    edge.dependencies,
-                    mode_profile=ground_mode_profile,
-                ),
-                True,
+        for spec in expander.edge_generation_specs:
+            value = spec.promote_consecutive_edges(
+                expander.edge_context, value, disabled_continuous_descent_walk_edges,
             )
-            converted[edge_index] = walk
-            new_ticks += _surface_edge_cost_ticks(walk)
-        return replace(
-            value,
-            segments=tuple(converted),
-            cost_seconds=float(int(value.cost_seconds) - old_ticks + new_ticks),
-        )
+        return value
 
     search = continuous_descent_walk(run_search())
     traversal_plans: tuple[GroundTraversalPlan, ...] = ()
@@ -2870,15 +2796,16 @@ def plan_known_surface_snapshot(
         runs = []
         start_index = 0
         while start_index < len(value.segments):
-            if type(value.segments[start_index]) is not SurfaceWalkEdge:
+            if not _edge_forms_ground_traversal_run(value.segments[start_index]):
                 start_index += 1
                 continue
             end_index = start_index
             while (end_index + 1 < len(value.segments)
-                   and type(value.segments[end_index + 1]) is SurfaceWalkEdge):
+                   and _edge_forms_ground_traversal_run(value.segments[end_index + 1])
+                   and type(value.segments[end_index + 1]) is type(value.segments[start_index])):
                 end_index += 1
             if any(
-                value.segments[index].requires_ground_traversal_proof
+                _edge_requires_ground_traversal_proof(value.segments[index])
                 for index in range(start_index, end_index + 1)
             ):
                 runs.append((start_index, end_index))
@@ -2899,18 +2826,17 @@ def plan_known_surface_snapshot(
                 expander.disabled_ground_walk_edges.update(
                     (search.segments[index].start, search.segments[index].end)
                     for index in range(first, last + 1)
-                    if search.segments[index].requires_ground_traversal_proof
+                    if _edge_requires_ground_traversal_proof(search.segments[index])
                 )
             search = continuous_descent_walk(run_search())
             continue
-        if (request.entry_physics_state is None
-                or request.entry_physics_state.session != snapshot.world.session):
+        if not has_entry_physics:
             first, last = runs[0]
             disabled_continuous_descent_walk_edges.update(
                 (edge.start, edge.end)
                 for edge in search.segments[first:last + 1]
                 if (
-                    type(edge) is SurfaceWalkEdge
+                    _edge_forms_ground_traversal_run(edge)
                     and abs(
                         expander.nodes[edge.start].position[1]
                         - expander.nodes[edge.end].position[1]
@@ -2920,7 +2846,7 @@ def plan_known_surface_snapshot(
             expander.disabled_ground_walk_edges.update(
                 (search.segments[index].start, search.segments[index].end)
                 for index in range(first, last + 1)
-                if search.segments[index].requires_ground_traversal_proof
+                if _edge_requires_ground_traversal_proof(search.segments[index])
             )
             search = continuous_descent_walk(run_search())
             continue
@@ -2928,10 +2854,10 @@ def plan_known_surface_snapshot(
         first, last = runs[0]
         states = search.path[first:last + 2]
         node_path = tuple(state.node_id for state in states)
-        route, proof_node_path = _ground_traversal_entry_route(
+        route, proof_node_path = ground_traversal_entry_route(
             request.entry_physics_state,
+            tuple(RoutePoint(*expander.nodes[node].position) for node in node_path),
             node_path,
-            expander,
             f"{request.request_id}-ground-traversal-{first}",
         )
         run_edges = search.segments[first:last + 1]
@@ -2943,11 +2869,13 @@ def plan_known_surface_snapshot(
             route, dependencies,
         )
         continuation = None
-        if (request.goal_state is not None and last == len(search.segments) - 1
-                and expander.movement_mode is MovementMode.WALK):
+        if (search.boundary is None and request.goal_state is not None and last == len(search.segments) - 1
+                and ACTION_REGISTRY.for_edge(type(run_edges[-1])).allows_goal_tail_continuation(
+                    expander.movement_mode)):
             goal_surface = expander.nodes[search.path[-1].node_id].surface
             terminal = standable_point_in_region(snapshot.world, goal_surface,
-                request.goal_state.region, connection_from=goal_surface.position)
+                request.goal_state.region, connection_from=goal_surface.position,
+                ground_profile=ground_profile)
             final = route.points[-1]
             if (terminal.status is QueryStatus.FEASIBLE
                     and math.dist(terminal.position, (final.x, final.y, final.z)) > 1.0e-6):
@@ -2975,14 +2903,14 @@ def plan_known_surface_snapshot(
             _GROUND_TRAVERSAL_PROOF_CACHE.put(key, verified)
         disabled = {
             (edge.start, edge.end) for edge in run_edges
-            if edge.requires_ground_traversal_proof
+            if _edge_requires_ground_traversal_proof(edge)
         }
         if verified.status is not GroundTraversalStatus.VERIFIED:
             disabled_continuous_descent_walk_edges.update(
                 (edge.start, edge.end)
                 for edge in run_edges
                 if (
-                    type(edge) is SurfaceWalkEdge
+                    _edge_forms_ground_traversal_run(edge)
                     and abs(
                         expander.nodes[edge.start].position[1]
                         - expander.nodes[edge.end].position[1]
@@ -3019,7 +2947,22 @@ def plan_known_surface_snapshot(
             expanded=search.expanded,
         )
     if search.path:
-        if request.goal_state is not None and search.segments:
+        # Exploration keeps the original strict leg for real-map admission, where
+        # it can still use the strict edge if the live traversal proof fails.
+        if not traversal_plans and hypothetical_strategy_id == "known":
+            from mc2p.motion_nav.actions.controlled_drop import prove_low_descent
+
+            descent = prove_low_descent(expander.edge_context,
+                tuple(expander.nodes[state.node_id] for state in search.path),
+                search.segments, request.entry_physics_state)
+            if descent is not None:
+                promoted, plan = descent
+                segments = list(search.segments)
+                for index, walk in promoted:
+                    segments[index] = walk
+                search = replace(search, segments=tuple(segments))
+                traversal_plans = (plan,)
+        if search.boundary is None and request.goal_state is not None and search.segments:
             terminal = search.segments[-1].transition
             if (terminal is None or not any(
                     state.mode in request.goal_state.allowed_modes
@@ -3033,24 +2976,33 @@ def plan_known_surface_snapshot(
             request, graph, SurfacePlanningStatus.COMPLETE,
             tuple(state.node_id for state in search.path),
             search.segments,
-            int(search.cost_seconds) * _PLANNING_TICK_SECONDS,
-            int(search.cost_seconds),
+            int(search.cost_seconds) * _PLANNING_TICK_SECONDS if search.segments else None,
+            int(search.cost_seconds) if search.segments else None,
             search.expanded, search.final_resources,
             tuple(search.path),
             ground_traversal_plans=traversal_plans,
         )
-        return candidate
+        return rescore_surface_candidate(
+            _with_exploration_evidence(replace(candidate, planning_walk_ticks=planning_walk_ticks,
+                    clipped_axes=tuple(sorted(expander.clipped_axes))), search),
+            request.route_costs,
+        )
     information_need = expander.information_need(request, snapshot)
     status = (
+        SurfacePlanningStatus.SCOPE_TOO_SMALL if expander.scope_truncated else
         SurfacePlanningStatus.NO_KNOWN_ROUTE if information_need is not None else
         SurfacePlanningStatus.UNSUPPORTED if graph.has_unsupported else
         SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE
         if graph.complete_scope else SurfacePlanningStatus.NO_KNOWN_ROUTE
     )
-    return _surface_candidate(
-        request, graph, status, expanded=search.expanded,
-        information_need=information_need,
-    )
+    if continuation_search is not None and not expander.clipped_axes and not search.blocked_facts:
+        status = SurfacePlanningStatus.NO_KNOWN_ROUTE if information_need is not None else status
+    if dict(search.exploration_stats).get('closed_component'):
+        status, information_need = SurfacePlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE, None
+    candidate = _surface_candidate(request, graph, status, expanded=search.expanded,
+                                   information_need=information_need)
+    return _with_exploration_evidence(replace(candidate,
+        clipped_axes=tuple(sorted(expander.clipped_axes))), search)
 
 
 def dijkstra_surface_reference(graph: SurfaceGraph, start: SurfaceNodeId,
@@ -3058,15 +3010,13 @@ def dijkstra_surface_reference(graph: SurfaceGraph, start: SurfaceNodeId,
     """Independent small-graph reference; never a live planning hot path."""
     if type(graph) is not SurfaceGraph:
         raise ContractViolation("surface reference requires a surface graph")
-    nodes = {node.node_id for node in graph.nodes}
+    nodes = {node.node_id: node for node in graph.nodes}
     if start not in nodes or goal not in nodes:
         return None
     adjacency: dict[SurfaceNodeId, list[SurfaceEdge]] = {node: [] for node in nodes}
     for edge in graph.edges:
-        if not (
-            type(edge) is SurfaceWalkEdge
-            and edge.requires_ground_traversal_proof
-        ):
+        if (not _edge_requires_ground_traversal_proof(edge)
+                and not _edge_is_varying_height_walk(edge, nodes)):
             adjacency[edge.start].append(edge)
     queue = [(0, start)]
     costs = {start: 0}

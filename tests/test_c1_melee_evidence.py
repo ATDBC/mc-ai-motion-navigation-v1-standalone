@@ -16,9 +16,8 @@ from mc2p.runtime.segmented_trace import (
 from mc2p.skills.fixed_melee import CombatTargetV1
 from mc2p.skills.attack_evidence import AttackAttemptKeyV1, AttackAttemptOutcome
 from mc2p.skills.attack_evidence_replay import replay_attack_attempt
-from mc2p.skills.fixed_melee_driver import FixedMeleeDriver
-from tests.navigation_session_fixtures import FakeNavigationSession
-from tests.test_fixed_melee_driver import MeleeBackend, TRACK
+from mc2p.skills.melee_strike_driver import MeleeStrikeDriver
+from tests.melee_backend_fixtures import MeleeBackend, TRACK
 
 
 class C1MeleeEvidenceTests(unittest.TestCase):
@@ -32,10 +31,7 @@ class C1MeleeEvidenceTests(unittest.TestCase):
         self.assertTrue(runtime.reset(
             ResetRequestV0("reset", "episode-1", "test", 1, 2_000_000_000)
         ).succeeded)
-        driver = FixedMeleeDriver(
-            runtime, FakeNavigationSession(),
-            clock_ns=lambda: clock[0],
-        )
+        driver = MeleeStrikeDriver(runtime, clock_ns=lambda: clock[0])
         driver.start(
             CombatTargetV1("combat-task", "combat-goal", 1, "episode-1", TRACK),
             clock[0],
@@ -157,10 +153,7 @@ class C1MeleeEvidenceTests(unittest.TestCase):
                     runtime.step(
                         task, BehaviorProfileV0(), clock[0] + 2_000_000_000,
                     )
-                    driver = FixedMeleeDriver(
-                        runtime, FakeNavigationSession(),
-                        clock_ns=lambda: clock[0],
-                    )
+                    driver = MeleeStrikeDriver(runtime, clock_ns=lambda: clock[0])
                     driver.start(CombatTargetV1(
                         f"combat-task-{index}", f"combat-goal-{index}", 1,
                         "episode-1", backend.track,

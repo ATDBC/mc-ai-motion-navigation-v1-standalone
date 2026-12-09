@@ -13,7 +13,9 @@ from mc2p.contracts.common import ContractViolation
 from mc2p.contracts.action_v1 import LookV1
 from mc2p.motion_nav.action_preconditions import AcquisitionGrant
 from mc2p.motion_nav.goal_reach_policy import GoalReachPolicy
+from mc2p.motion_nav.goal_motion import GoalMotion, GoalMotionSprintState
 from mc2p.motion_nav.goal_planning_policy import GoalPlanningPolicy
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from mc2p.motion_nav.movement_transition import GoalState
 from mc2p.motion_nav.world_model import BlockPos, CellKnowledge
@@ -37,6 +39,7 @@ class PendingGoalRevision:
     goal_revision: int
     goal_state: GoalState
     damage_budget: TaskDamageBudget
+    urgency: NavigationUrgency = NavigationUrgency.DEFAULT
 
     def __post_init__(self) -> None:
         if not isinstance(self.goal_id, str) or not self.goal_id:
@@ -47,16 +50,40 @@ class PendingGoalRevision:
             raise ContractViolation("pending goal state must be typed")
         if type(self.damage_budget) is not TaskDamageBudget:
             raise ContractViolation("pending goal damage budget must be typed")
+        if type(self.urgency) is not NavigationUrgency:
+            raise ContractViolation("pending goal urgency must be typed")
+
+
+@dataclass(frozen=True, slots=True)
+class RouteAdviceDestination:
+    """A destination can be current before either endpoint has a known surface."""
+
+    goal_id: str
+    goal_revision: int
+    goal_state: GoalState
+    request_id: str
+    sequence: int
+    maximum_expansions: int = 100_000
+    maximum_planning_seconds: float = 1.0
 
 
 @dataclass(slots=True)
 class GoalRequestLedger:
-    """Own the one planning request currently visible to the planner."""
+    """Own the current planning request and session-wide request sequence."""
 
     request: Any | None = None
+    goal_motion: GoalMotion | None = None
+    goal_motion_sprint_state: GoalMotionSprintState = field(default_factory=GoalMotionSprintState)
+    goal_motion_expired: bool = False
+    goal_motion_refresh_count: int = 0
+    goal_motion_ignored_refresh_count: int = 0
+    goal_motion_expired_refresh_count: int = 0
     _reach_policy: GoalReachPolicy | None = field(default=None, init=False)
     _planning_policy: GoalPlanningPolicy | None = field(default=None, init=False)
+    _urgency: NavigationUrgency | None = field(default=None, init=False)
     _computation_scope: AsyncComputationScope | None = field(default=None, init=False)
+    _request_sequence: int = field(default=0, init=False)
+    route_destination: RouteAdviceDestination | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         if self.request is not None:
@@ -103,6 +130,21 @@ class GoalRequestLedger:
             self.invalidate_computation(ComputationInvalidationCause.NEW_STATE_ANCHOR)
         self.select_reach_policy(previous.reach_policy)
         self.select_planning_policy(previous.planning_policy)
+        self.select_urgency(previous.urgency)
+        self.goal_motion = previous.goal_motion
+        self.goal_motion_sprint_state = previous.goal_motion_sprint_state
+        self.goal_motion_expired = previous.goal_motion_expired
+
+    @property
+    def urgency(self) -> NavigationUrgency:
+        return self._urgency or NavigationUrgency.DEFAULT
+
+    def select_urgency(self, urgency: NavigationUrgency) -> None:
+        if type(urgency) is not NavigationUrgency:
+            raise ContractViolation("navigation urgency must be typed")
+        if self._urgency is not None and urgency is not self._urgency:
+            raise ContractViolation("goal revision cannot change task urgency")
+        self._urgency = urgency
 
     @property
     def reach_policy(self) -> GoalReachPolicy:
@@ -126,18 +168,36 @@ class GoalRequestLedger:
             raise ContractViolation("goal revision cannot change task planning policy")
         self._planning_policy = policy
 
+    def next_sequence(self) -> int:
+        self._request_sequence += 1
+        return self._request_sequence
+
+    def observe_sequence(self, sequence: int) -> None:
+        self._request_sequence = max(self._request_sequence, sequence)
+
     def accept(self, request: Any | None) -> None:
         if request is not None:
             self.select_reach_policy(request.reach_policy)
+            self.select_urgency(request.urgency)
+            self.observe_sequence(request.sequence)
         self.request = request
 
-    def advance(self, session_id: str, **changes: Any) -> Any:
+    def revise_planning_policy(self, policy: GoalPlanningPolicy) -> None:
+        """An admitted goal revision may choose its own planning path."""
+        if type(policy) is not GoalPlanningPolicy:
+            raise ContractViolation("goal planning policy must be typed")
+        self._planning_policy = policy
+
+    def advance(self, session_id: str, *,
+                planning_policy: GoalPlanningPolicy | None = None, **changes: Any) -> Any:
         """Revise the current request without changing computation scope."""
         if self.request is None:
             raise ContractViolation("goal request ledger has no active request")
         if not isinstance(session_id, str) or not session_id:
             raise ContractViolation("goal request session id is required")
-        sequence = self.request.sequence + 1
+        if planning_policy is not None and type(planning_policy) is not GoalPlanningPolicy:
+            raise ContractViolation("goal planning policy must be typed")
+        sequence = self.next_sequence()
         advanced = replace(
             self.request,
             sequence=sequence,
@@ -145,6 +205,8 @@ class GoalRequestLedger:
             **changes,
         )
         self.accept(advanced)
+        if planning_policy is not None:
+            self.revise_planning_policy(planning_policy)
         return advanced
 
 

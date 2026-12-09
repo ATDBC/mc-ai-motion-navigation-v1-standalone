@@ -1,4 +1,3 @@
-from __future__ import annotations
 
 from types import SimpleNamespace
 import json
@@ -45,23 +44,6 @@ class D113DiagnosticTests(unittest.TestCase):
             ("first_control_visible", 10), ("first_control_consume", 11),
             ("result_take", 11)])
 
-    def test_prepared_ready_is_visible_and_consumed_without_removal(self):
-        inbox = MotionResultInbox()
-        self.addCleanup(inbox.close)
-        work = identity()
-        ready = object()
-        inbox._registry["registered"] = SimpleNamespace(
-            identity=work, candidate=True, ready_query=ready,
-            bundle=SimpleNamespace(request=SimpleNamespace(deadline_tick=20)))
-        self.addCleanup(inbox._registry.clear)
-        inbox.publish_diagnostic_movement_tick(10)
-        self.assertIs(inbox.query_prepared(work, movement_tick=12), ready)
-        self.assertIs(inbox.query_prepared(work, movement_tick=13), ready)
-        rows = inbox.drain_receiver_diagnostics()
-        self.assertEqual([(r["event"], r["movement_tick"]) for r in rows], [
-            ("first_control_visible", 12), ("first_control_consume", 12)])
-        self.assertFalse(rows[-1]["removes_result"])
-        inbox._registry.clear()
 
     def test_submission_records_anchor_separately_from_clock(self):
         inbox = MotionResultInbox()
@@ -76,52 +58,13 @@ class D113DiagnosticTests(unittest.TestCase):
 
 
 class D113PreparedDiagnosticClockTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from tests.motion_nav.test_d102_receiver import ReceiverTests
-        ReceiverTests.setUpClass()
-        cls.fixture = ReceiverTests
 
-    def test_real_prepared_submit_uses_published_tick_over_stale_body_facts(self):
-        from mc2p.motion_nav.prepared_motion import PreparedQueryStatus, PreparedSubmitStatus
-        from scripts.analyze_d113_delivery_baseline import summarize_identity_delivery
-        from tests.motion_nav.test_d102_receiver import QueuedWorker
-        fixture = self.fixture
-        self.assertEqual(fixture.current.movement_tick, 10)
-        worker = QueuedWorker()
-        inbox = MotionResultInbox(worker=worker, current_facts=fixture.current)
-        self.addCleanup(inbox.close)
-        inbox.publish_diagnostic_movement_tick(11)
-        self.assertIs(inbox.register_preparation(fixture.request, fixture.lease).status,
-                      PreparedSubmitStatus.ACCEPTED)
-        self.assertTrue(worker.submitted.wait(10))
-        self.assertTrue(inbox.wait_for_receiver(timeout=10))
-        worker.put(fixture.message)
-        self.assertTrue(inbox.wait_for_receiver(timeout=10))
-        ready = inbox.query_prepared(fixture.request.async_identity, movement_tick=11)
-        self.assertIs(ready.status, PreparedQueryStatus.READY_MATCH)
-        rows = inbox.drain_receiver_diagnostics()
-        events = {row["event"]: row for row in rows if row.get("identity") is not None}
-        self.assertEqual(events["worker_submit"]["worker_submit_tick"], 11)
-        for event in ("worker_submit", "registry_publish", "first_control_visible", "first_control_consume"):
-            self.assertEqual(events[event]["movement_tick"], 11, event)
-        self.assertTrue(all(row["movement_tick"] == 11 for row in rows
-                            if row["event"] == "receiver_cycle"))
-        self.assertIsNone(events["worker_submit"]["job_anchor_movement_tick"])
-        self.assertEqual(events["worker_submit"]["prepared_entry_state_movement_tick"], 10)
-        self.assertEqual(inbox._current_facts, fixture.current)
-        delivery, = summarize_identity_delivery(rows)["identities"]
-        self.assertEqual(delivery["actual_delivery_ticks"], 0)
-        # The existing prepared wire does not produce a receiver-observed row.
-        # This partial diagnostic chain cannot sign complete prepared delivery.
-        self.assertNotIn("receiver_observed_result", events)
-        self.assertFalse(delivery["complete"])
 
     def test_diagnostic_clock_falls_back_only_without_a_published_tick(self):
-        inbox = MotionResultInbox(current_facts=self.fixture.current)
+        inbox = MotionResultInbox()
         self.addCleanup(inbox.close)
         with inbox._lock:
-            self.assertEqual(inbox._diagnostic_tick_locked(), 10)
+            self.assertIsNone(inbox._diagnostic_tick_locked())
         inbox.publish_diagnostic_movement_tick(11)
         with inbox._lock:
             self.assertEqual(inbox._diagnostic_tick_locked(), 11)
@@ -147,7 +90,6 @@ class D113ReadGateTests(unittest.TestCase):
         delayed.publish_movement_tick(44)
         self.assertIsNone(inbox.peek(work))
         self.assertEqual(inbox.take(work), ())
-        self.assertIs(inbox.query_prepared(work, movement_tick=44), inbox._NOT_READY)
         delayed.publish_movement_tick(45)
         self.assertIs(inbox.peek(work), result)
         delayed.publish_movement_tick(46)
@@ -216,18 +158,6 @@ class D113ReadGateTests(unittest.TestCase):
             self.assertFalse(probe._worker_injection_valid({"scenario_kind": "worker_delay",
                 "worker_injection": {"submissions": [{"injection_status": status}], "stale_result_count": 0}}))
 
-    def test_prepared_ready_query_uses_same_visibility_gate(self):
-        from mc2p.motion_nav.prepared_motion import PreparedQueryStatus
-        delayed, inbox, work = self.fixture()
-        ready = SimpleNamespace(status=PreparedQueryStatus.READY_MATCH)
-        inbox._registry["registered"] = SimpleNamespace(identity=work, candidate=True,
-            ready_query=ready, bundle=SimpleNamespace(request=SimpleNamespace(deadline_tick=50)))
-        self.addCleanup(inbox._registry.clear)
-        delayed.publish_movement_tick(41)
-        self.assertIs(inbox.query_prepared(work, movement_tick=41), inbox._NOT_READY)
-        delayed.publish_movement_tick(42)
-        self.assertIs(inbox.query_prepared(work, movement_tick=42), ready)
-        self.assertEqual(delayed.end_trial()["submissions"][0]["injection_status"], "matched")
 
     def test_gate_preserves_public_argument_validation(self):
         from mc2p.contracts.common import ContractViolation
@@ -236,10 +166,6 @@ class D113ReadGateTests(unittest.TestCase):
             inbox.peek("not-an-identity")
         with self.assertRaises(ContractViolation):
             inbox.take("not-an-identity")
-        with self.assertRaises(ContractViolation):
-            inbox.query_prepared("not-an-identity", movement_tick=41)
-        with self.assertRaises(ContractViolation):
-            inbox.query_prepared(work, movement_tick=-1)
         delayed.end_trial()
 
 

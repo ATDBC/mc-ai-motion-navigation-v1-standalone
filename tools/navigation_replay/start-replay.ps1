@@ -6,16 +6,23 @@ try {
     $condaExe = 'D:\Miniforge3\Scripts\conda.exe'
     $environmentPath = Join-Path $repoRoot '.venv'
     $serverPath = Join-Path $PSScriptRoot 'server.py'
-    $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
-    foreach ($requiredPath in @($condaExe, $serverPath, $tailscaleExe)) {
+    foreach ($requiredPath in @($condaExe, $serverPath)) {
         if (-not (Test-Path -LiteralPath $requiredPath)) { throw "Missing: $requiredPath" }
     }
-    $statusText = & $tailscaleExe status --json
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read Tailscale status.' }
-    $tailStatus = $statusText | ConvertFrom-Json
-    $allowedHost = ([string]$tailStatus.Self.DNSName).TrimEnd('.')
-    if ($allowedHost -notmatch '^[a-zA-Z0-9.-]+\.ts\.net$') {
-        throw 'No valid Tailscale device domain. Please sign in to Tailscale first.'
+
+    # Tailscale is optional: without it (not installed, not running or signed out)
+    # the page is served on this machine only.
+    $allowedHost = $null
+    $tailscaleExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path -LiteralPath $tailscaleExe) {
+        try {
+            $statusText = & $tailscaleExe status --json 2>$null
+            if ($LASTEXITCODE -eq 0 -and $statusText) {
+                $tailStatus = ($statusText | Out-String) | ConvertFrom-Json
+                $candidate = ([string]$tailStatus.Self.DNSName).TrimEnd('.')
+                if ($candidate -match '^[a-zA-Z0-9.-]+\.ts\.net$') { $allowedHost = $candidate }
+            }
+        } catch { $allowedHost = $null }
     }
 
     # Only stop this project's Python replay listener, never an unrelated port owner.
@@ -42,7 +49,8 @@ try {
     $stderrPath = Join-Path $logFolder "$logName.stderr.log"
     $arguments = @('run', '--prefix', ('"{0}"' -f $environmentPath),
         '--no-capture-output', 'python', '-B', ('"{0}"' -f $serverPath),
-        '--port', '8766', '--allow-host', $allowedHost)
+        '--port', '8766')
+    if ($allowedHost) { $arguments += @('--allow-host', $allowedHost) }
     $launcher = Start-Process -FilePath $condaExe -ArgumentList $arguments -WorkingDirectory $repoRoot `
         -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
     $ready = $false
@@ -56,7 +64,11 @@ try {
     }
     if (-not $ready) { throw "Replay server did not start. Check $stderrPath" }
     Write-Host 'Replay is ready: http://127.0.0.1:8766/'
-    Write-Host "Tailscale address (existing Serve configuration): https://$allowedHost/"
+    if ($allowedHost) {
+        Write-Host "Tailscale address (existing Serve configuration): https://$allowedHost/"
+    } else {
+        Write-Host 'Tailscale not signed in: local access only.' -ForegroundColor Yellow
+    }
     if (-not $NoBrowser) { Start-Process 'http://127.0.0.1:8766/' }
     exit 0
 } catch {

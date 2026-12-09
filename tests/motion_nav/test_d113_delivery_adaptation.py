@@ -13,13 +13,16 @@ from mc2p.motion_nav.async_work import (
 from mc2p.motion_nav.motion_coordination import MotionRouteCoordinator
 from mc2p.motion_nav import motion_solver
 from mc2p.motion_nav.motion_solver import (
+    AirTransitionSolveRequest, DEFAULT_AIR_TRANSITION_POLICIES, LandingRegion,
     MotionCommandTick, SolveResult, SolveStatus, revalidate_air_transition,
     solve_prepared_air_transition,
 )
 from mc2p.motion_nav.motion_worker import GapMotionSolveResult, MotionJobOperation
+from mc2p.motion_nav.online_motion import CandidateExecutionWindow
 from mc2p.motion_nav.physics_1_21 import step
 from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET
 from tests.motion_nav.test_action_continuity_formal import _DeliveryWorker
+from tests.motion_nav.test_air_transition_solver import fixture as air_fixture
 from tests.motion_nav import test_d112_worker_degradation as degradation
 from tests.motion_nav.test_d112_worker_degradation import (
     _action_cases,
@@ -37,10 +40,18 @@ class _SequenceWorker(_DeliveryWorker):
 
 
 class DeliveryJitterTests(unittest.TestCase):
-    def run_sequence(self, action, delays):
+    def run_sequence(self, action, delays, *, require_landing_sight=False):
         worker = _SequenceWorker(delays)
         checks = degradation.D112WorkerDegradationTests()
-        result = checks._run(_action_cases()[action], worker)
+        case = _action_cases()[action]
+        if action in {"gap", "gap_rotated"}:
+            # Keep the delivery ruler on the gap axis so the default travel
+            # view does not introduce a separate heading-alignment solve.
+            x, y, z = case.start
+            case = replace(case, start=(.5, y, z) if action == "gap" else (x, y, .5))
+        result = checks._run(replace(
+            case, require_landing_sight=require_landing_sight,
+        ), worker)
         checks._assert_bounded_and_safe(result)
         checks._assert_no_blind_strict_start(result, worker)
         self.assertEqual(result.outcome, "success", result.reason)
@@ -54,12 +65,14 @@ class DeliveryJitterTests(unittest.TestCase):
 
     def test_frozen_minimal_sequences_complete_without_wasting_a_solve(self):
         for action, delays, prefixes in (
-                ("drop", (2, 3, 3), (1, 2, 3)),
-                ("gap", (4, 5, 5), (3, 4, 5)),
-                ("jump_up", (4, 4, 5), (3, 4)),
-                ("jump_up", (4, 5, 5), (3, 4, 5))):
+                # D139: the three-tick drop window admits the first result.
+                ("drop", (2, 3, 3), (1,)),
+                ("gap", (4, 5, 5), (3, 4, 5)),  # D138: JumpGap prewarm keeps >=3 ticks
+                ("gap_rotated", (4, 4, 5), (3, 4)),
+                # Rotated JumpGap retains the same background delivery and revalidation gates.
+                ("gap_rotated", (4, 5, 5), (3, 4, 5))):
             with self.subTest(action=action, delays=delays):
-                worker = self.run_sequence(action, delays)
+                worker = self.run_sequence(action, delays, require_landing_sight=True)
                 self.assertEqual(tuple(len(job.entry_prefix) for job in worker.jobs), prefixes)
 
     def test_one_hundred_eighty_seeded_jitter_scenarios(self):
@@ -76,6 +89,23 @@ class DeliveryJitterTests(unittest.TestCase):
 
 
 class DeliveryEstimateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tests.motion_nav.test_b10_gap_solver import fixture
+        anchor, world, target, _ = fixture()
+        cls.solved = motion_solver.solve_air_transition(
+            anchor, world, motion_solver.AirTransitionSolveRequest(
+                'jump_gap',
+                (0, 1),
+                LandingRegion(*target),
+                CandidateExecutionWindow(11, 12),
+                max_candidates=12,
+                max_ticks=20,
+                policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
+            ),
+        )
+        assert cls.solved.status is SolveStatus.SOLVED, cls.solved
+
     def setUp(self):
         from tests.motion_nav.test_b10_gap_solver import fixture
         self.anchor = fixture()[0]
@@ -103,6 +133,11 @@ class DeliveryEstimateTests(unittest.TestCase):
             current_scope=scope or self.scope,
         )
 
+    def use_successful_solve(self):
+        # Rebuilding an estimate now requires a real successful full solve.
+        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.result = replace(self.result, solve_result=self.solved)
+
     def test_valid_hard_conflict_revalidation_raises_delivery_estimate(self):
         self.sample()
         self.assertEqual(self.owner._delivery_ticks, 5)
@@ -119,7 +154,7 @@ class DeliveryEstimateTests(unittest.TestCase):
         self.assertEqual(self.owner._delivery_ticks, 4)
 
     def test_later_complete_solve_for_the_same_action_cannot_shrink_estimate(self):
-        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.use_successful_solve()
         self.sample(delay=2)
         self.assertEqual(self.owner._delivery_ticks, 4)
         self.assertEqual(self.owner._delivery_identity, self.identity)
@@ -128,7 +163,7 @@ class DeliveryEstimateTests(unittest.TestCase):
         self.owner._delivery_identity = replace(
             self.identity, subject_id="previous-connection",
         )
-        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.use_successful_solve()
         self.sample(delay=2)
         self.assertEqual(self.owner._delivery_ticks, 2)
 
@@ -155,14 +190,14 @@ class DeliveryEstimateTests(unittest.TestCase):
         self.owner._delivery_identity = replace(
             self.identity, subject_id="previous-connection",
         )
-        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.use_successful_solve()
         self.sample(delay=2)
         self.assertEqual(self.owner._delivery_ticks, 2)
         self.sample(delay=5)
         self.assertEqual(self.owner._delivery_ticks, 2)
 
     def test_same_subject_solve_retry_only_raises_the_estimate(self):
-        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.use_successful_solve()
         self.sample(delay=4)
         self.assertEqual(self.owner._delivery_ticks, 4)
 
@@ -180,7 +215,7 @@ class DeliveryEstimateTests(unittest.TestCase):
         self.assertEqual(self.owner._delivery_ticks, 4)
 
     def test_new_subject_solve_rebuilds_the_estimate(self):
-        self.owner._solve_basis_job.operation = MotionJobOperation.SOLVE
+        self.use_successful_solve()
         self.sample(delay=4)
         self.assertEqual(self.owner._delivery_ticks, 4)
 
@@ -224,14 +259,26 @@ class DeliveryEstimateTests(unittest.TestCase):
 class NeutralStepPreparationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Capture the real moving t8 source, original command proof and world.
-        # Keeping the old failing delivery here makes the fixture independent
-        # of whether the repaired coordinator finishes in two or three jobs.
-        checks = degradation.D112WorkerDegradationTests()
-        worker = _SequenceWorker((4, 4, 5))
-        checks._run(_action_cases()["jump_up"], worker)
-        cls.job = worker.jobs[1]
-        assert cls.job.operation is MotionJobOperation.REVALIDATE
+        # The step face is at z=1: a .6-wide body at z=.65 coasts into it
+        # on the first neutral tick. Keep this contact independent of routing.
+        kind = 'jump_up'
+        anchor, world, target = air_fixture(kind, speed=2.)
+        anchor = replace(anchor, physics_state=replace(
+            anchor.physics_state, position=(.5, 64., .65),
+        ))
+        prefix = (MotionCommandTick(MovementV1(), anchor.physics_state.yaw_radians),) * 4
+        request = AirTransitionSolveRequest(
+            kind, (0, 1), LandingRegion(*target),
+            CandidateExecutionWindow(anchor.movement_tick_id + 5,
+                                     anchor.movement_tick_id + 6),
+            policy=DEFAULT_AIR_TRANSITION_POLICIES[kind],
+        )
+        solved = solve_prepared_air_transition(anchor, world, request, prefix)
+        assert solved.status is SolveStatus.SOLVED, solved
+        cls.job = SimpleNamespace(
+            anchor=anchor, world=world, request=request,
+            entry_prefix=prefix, proof=solved.proof,
+        )
 
     def replay_prefix(self):
         current = self.job.anchor.physics_state
@@ -282,7 +329,7 @@ class NeutralStepPreparationTests(unittest.TestCase):
         self.assertTrue(set(dependencies) <= set(replayed.proof.world_dependencies))
         self.assertTrue(set(resource_reasons) <= set(replayed.proof.resource_incomplete_reasons))
 
-    def test_active_or_later_active_prefix_cannot_use_neutral_collision_exception(self):
+    def test_jumpup_active_or_later_active_wall_prefix_revalidates(self):
         for active_index in (0, 3):
             with self.subTest(active_index=active_index):
                 prefix = list(self.job.entry_prefix)
@@ -291,11 +338,12 @@ class NeutralStepPreparationTests(unittest.TestCase):
                     self.job.proof, self.job.anchor, self.job.world,
                     self.job.request.execution_window, entry_prefix=tuple(prefix),
                 )
-                self.assertIs(result.status, SolveStatus.HARD_CONFLICT)
-                self.assertIn("preparation_horizontal_collision", result.reasons)
-                self.assertIsNone(result.proof)
+                self.assertIs(result.status, SolveStatus.SOLVED, result.reasons)
+                self.assertEqual(result.proof.commands, self.job.proof.commands)
+                self.assertEqual(result.proof.preparation.commands, tuple(prefix))
+                self.assertEqual(result.proof.maximum_expected_damage_points, 0.)
 
-    def test_neutral_collision_with_remaining_motion_is_rejected(self):
+    def test_jumpup_sliding_contact_retains_original_proof_revalidation(self):
         original = motion_solver.step
         def sliding(*args):
             calculated = original(*args)
@@ -309,8 +357,12 @@ class NeutralStepPreparationTests(unittest.TestCase):
                 self.job.proof, self.job.anchor, self.job.world,
                 self.job.request.execution_window, entry_prefix=self.job.entry_prefix,
             )
-        self.assertIs(result.status, SolveStatus.HARD_CONFLICT)
-        self.assertEqual(result.reasons, ("preparation_horizontal_collision",))
+        # D139 permits the contact, but this injected velocity still differs
+        # from the original proof. The complete revalidation must reject it.
+        self.assertIs(result.status, SolveStatus.NEEDS_STATE)
+        self.assertIn("entry_state_outside_revalidation_envelope", result.reasons)
+        self.assertNotIn("preparation_horizontal_collision", result.reasons)
+        self.assertIsNone(result.proof)
 
     def test_neutral_preparation_retains_ground_world_support_and_look_gates(self):
         original = motion_solver.step

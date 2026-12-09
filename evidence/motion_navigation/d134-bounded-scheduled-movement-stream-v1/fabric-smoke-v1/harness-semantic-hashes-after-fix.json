@@ -1,0 +1,20 @@
+{
+  "files": {
+    "AGENTS.md": "c1d8776464c3753d69beb3ac02254ef8b719c0e593e7ef74572b1a9cc3ed3b38",
+    "config/motion-navigation/standalone-export-v1.json": "0b56c4afe831f92a5ba03ab2502c2ba85695adf267300e0c4e8ece5073d319e7",
+    "docs/motion_navigation/acceptance/d134-bounded-scheduled-movement-stream.md": "c304d2d8a4292edb3bd289fba48bc711cd199b65d73940a36ec2428dab45e24c",
+    "docs/motion_navigation/acceptance/defect-ledger.md": "216eb1df3d3f20069d01184ec6005914fc300061c9e7bec3833ca32b8153bb25",
+    "docs/motion_navigation/stages/d134-bounded-scheduled-movement-stream-plan.md": "5c5132e82f42fc2f7d985e2ec9bb950ecae74718028b9e6ef344ebf95c362f8a",
+    "packaging/motion-navigation-standalone/AGENTS.md": "b2514160dfc1bff9b249c4fa94be7e384ce37fad9d9cf68b67505b764860370b",
+    "packaging/motion-navigation-standalone/README.md": "d0a8e26edb378ece1d828c64ec53f5af7bf34b1c51381c5c52bcae3d5304a6e6",
+    "scripts/d122_fabric_timing.py": "c082ef904b255cca7aa34d59a746183b3908d24216d6df8f64ebf8f48654d2c7",
+    "scripts/d130_scheduled_trial.py": "84f8d00e7dd9471f85956f22329858c26ea12cc4517b0d253610c6b27f780cab",
+    "scripts/probe_fabric_deployment_observation.py": "2e8a73bf1642747bb81d8d475317283d877ab80bbef139bf2fc1aa10cecfc715",
+    "tests/motion_nav/test_d130_shared_trial_runner.py": "10f9613162c842d411bd3b8c428f94bb94d710a8b7cd290ab080ad88ee845294",
+    "tests/motion_nav/test_standalone_export.py": "1905bf18740a420017d0855aaaf894c6105215254b2dd51560728df6600b0f32",
+    "tests/test_fabric_deployment_probe.py": "3d482b6c385ef8b58033c9441eb605b09109c41ee36e592914dfb45959c54aa4"
+  },
+  "normalization": "CRLF_TO_LF",
+  "schema": "mc2p.d134-fabric-entry-repair-hashes.v1",
+  "status": "OFFLINE_PASS_NOT_FABRIC_RETESTED"
+}

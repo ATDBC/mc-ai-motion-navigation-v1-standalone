@@ -1,0 +1,31 @@
+{
+  "entries": [
+    {
+      "path": "published-production-semantic-hashes.json",
+      "bytes": 542,
+      "sha256": "ba082c188e64497ad3f58afacd4a05566ea652c81daf415bcaf7e98fb308bb39"
+    },
+    {
+      "path": "published-harness-semantic-hashes.json",
+      "bytes": 1861,
+      "sha256": "a4038cec48eaefe9d85f6188167468b0c44fd9c86da4ebe5cd58da5e8f0a51ca"
+    },
+    {
+      "path": "published-release-gates.json",
+      "bytes": 1228,
+      "sha256": "3072f9c9bb6348a4a5821bbb9bdfbf2a01c11f9b71e11330abd534869cd0898c"
+    },
+    {
+      "path": "d131-1/component-matrix.json",
+      "bytes": 4680,
+      "sha256": "3a35ccff557d156906f3fce6425649f3492a63c3575cf1819d2919054b252d55"
+    },
+    {
+      "path": "d131-1/summary.json",
+      "bytes": 617,
+      "sha256": "d1ce30c7940541439aaf20d647df19000a846746fa958eaaab9e705456ab45a9"
+    }
+  ],
+  "file_count": 5,
+  "schema": "mc2p.d131-component-manifest.v1"
+}

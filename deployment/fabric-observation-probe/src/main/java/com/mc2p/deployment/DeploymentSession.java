@@ -18,6 +18,7 @@ public record DeploymentSession(String episode, String observationSchemaVersion,
     private static final String OBSERVATION_V3 = "mc2p.client_observation.v3";
     private static final String ACTION_V1 = "mc2p.client_action.v1";
     private static final String ACTION_V2 = "mc2p.client_action.v2";
+    private static final String ACTION_V3 = "mc2p.client_action.v3";
 
     public static DeploymentSession decode(byte[] payload, String expectedToken) {
         if (payload == null || payload.length == 0 || payload.length > 16384
@@ -51,9 +52,9 @@ public record DeploymentSession(String episode, String observationSchemaVersion,
                         && fields.keySet().equals(Set.of("schema_version", "episode_id", "token",
                                                         "observation_schema_version", "action_schema_version"))
                         && OBSERVATION_V3.equals(fields.get("observation_schema_version"))
-                        && ACTION_V2.equals(fields.get("action_schema_version"))) {
+                        && Set.of(ACTION_V2, ACTION_V3).contains(fields.get("action_schema_version"))) {
                     observationSchema = OBSERVATION_V3;
-                    actionSchema = ACTION_V2;
+                    actionSchema = fields.get("action_schema_version");
                 } else {
                     throw new IllegalArgumentException("invalid session authentication/schema");
                 }

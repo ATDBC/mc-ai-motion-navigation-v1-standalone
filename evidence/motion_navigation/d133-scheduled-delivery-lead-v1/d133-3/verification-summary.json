@@ -1,0 +1,43 @@
+{
+  "schema": "mc2p.d133-verification-summary.v1",
+  "status": "d133-0-through-d133-3-component-pass",
+  "windows_hot_path": {
+    "samples": 100,
+    "p50_ms": 1.52435,
+    "p95_ms": 1.5635,
+    "p99_ms": 1.6,
+    "max_ms": 1.7572,
+    "measured_minimum_lead_ticks": 2,
+    "frozen_lead_ticks": 4,
+    "frozen_lead_retained": true
+  },
+  "formal_successor_chain": {
+    "directions_completed": 4,
+    "directions_total": 4,
+    "safe_fallback_negative_passed": true
+  },
+  "tests": {
+    "affected_and_adjacent": {
+      "passed": 156,
+      "failed": 0,
+      "errors": 0
+    },
+    "standalone_semantic_checks": {
+      "passed": 2,
+      "failed": 0,
+      "errors": 0
+    },
+    "standalone_export_verify": {
+      "files": 3836,
+      "passed": true
+    },
+    "standalone_full_import_environment": {
+      "status": "not_counted",
+      "reason": "active Python environment lacks numpy"
+    }
+  },
+  "fabric_ran": false,
+  "matrix_ran": false,
+  "release_gate_ran": false,
+  "next": "D133-4 release gates and independent review; smoke remains forbidden"
+}

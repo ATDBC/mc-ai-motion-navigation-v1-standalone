@@ -1,0 +1,17 @@
+{
+  "schema": "mc2p.d130-2e-summary.v1",
+  "status": "IMPLEMENTED_PENDING_REVIEW",
+  "red": "missing_delivery_wait_hook",
+  "shared_runner": {"passed": 15, "failed": 0},
+  "combined_d130": {"passed": 26, "failed": 0},
+  "py_compile": "PASS",
+  "source_diff_check": "PASS",
+  "fabric_run_count": 0,
+  "behavior": {
+    "calculator_delivery_wait": "PRESERVED",
+    "fabric_submission_wait": "NONBLOCKING",
+    "fabric_delivery_wait": "NONBLOCKING"
+  },
+  "next": "independent_review_then_d130_3"
+}
+

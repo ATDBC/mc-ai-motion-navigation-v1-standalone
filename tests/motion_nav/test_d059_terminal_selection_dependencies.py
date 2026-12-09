@@ -1,6 +1,8 @@
 """D059 freezes and fixes terminal-selection dependencies on formal routes."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
@@ -59,6 +61,7 @@ from tests.motion_nav.test_b07_step_transition import (
 )
 from tests.motion_nav.test_b07_surface_planning import ordinary_profile
 from tests.motion_nav.test_b07_support_surfaces import surface_world
+from tests.motion_nav.test_b09_air_transitions import air_profile
 from tests.motion_nav.test_navigation_session import (
     _InlinePlanner,
     _ground_anchor,
@@ -109,12 +112,7 @@ def _admit_large_goal_route(
     row: int,
     goal_revision: int,
 ):
-    graph = build_surface_graph(
-        world.view(),
-        KnownMapBounds(0, 4, 0, 2, 0, 5, True),
-        ordinary_profile(),
-        step_profile(),
-    )
+    graph = build_surface_graph(world.view(), KnownMapBounds(0, 4, 0, 2, 0, 5, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
     nodes = {
         (node.node_id.column_x, node.node_id.column_z): node
         for node in graph.nodes
@@ -430,11 +428,13 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
             set(plan.dependencies_for_owner(initial_owner.owner_id)),
             set(route.connection_dependencies),
         )
-        self.assertGreaterEqual(sum(
-            recipe.query_kind
-                is WalkValidationQueryKind.STANDABLE_CONNECTION
-            for recipe in plan.recipes
-        ), 2)
+        exact = plan.recipe(initial_owner.recipe_ref)
+        points = route.action_route.actions[-1].fixed_route.points
+        self.assertIs(exact.query_kind, WalkValidationQueryKind.STANDABLE_CONNECTION)
+        self.assertEqual(exact.standable_connection.position,
+                         (points[-1].x, points[-1].y, points[-1].z))
+        self.assertEqual(exact.standable_connection.connection_from,
+                         (points[0].x, points[0].y, points[0].z))
         self.assertNotIn((3, 1, 1), route.corridor.dependencies)
 
     def test_prefix_corridor_does_not_import_terminal_dependencies(self):
@@ -634,11 +634,8 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
             selection_only = (3, 5, 0)
             world = surface_world({
                 (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
-                (1, 0, 0): BlockGeometry(
-                    "minecraft:smooth_stone_slab",
-                    "boxes",
-                    (Aabb(0, 0, 0, 1, .5, 1),),
-                ),
+                (0, 1, 0): BlockGeometry.full_cube("minecraft:stone"),
+                (1, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
                 (2, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
             })
             world.confirm_air(
@@ -655,14 +652,14 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
             )
             snapshot = KnownMapSnapshotBuilder(
                 world.view(),
-                KnownMapBounds(0, 2, 0, 1, 0, 0, True),
+                KnownMapBounds(0, 2, 0, 2, 0, 0, True),
             ).advance(world.view(), 10_000).snapshot
             anchor, _, _, _ = gap_fixture()
             entry = replace(
                 anchor.physics_state,
                 session=world.session,
                 movement_tick_id=0,
-                position=(.5, 1.0, .5),
+                position=(.5, 2.0, .5),
                 velocity_blocks_per_tick=(0.0, -0.0784000015258789, 0.0),
                 yaw_radians=-1.5707963267948966,
             )
@@ -672,14 +669,18 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
                 "d059-goal",
                 1,
                 world.session.value,
-                SurfaceNodeId(0, 0, 1, 0),
+                SurfaceNodeId(0, 0, 2, 0),
                 SurfaceNodeId(2, 0, 1, 0),
                 entry_physics_state=entry,
             )
+            drop_profile = replace(
+                air_profile(MovementMode.CONTROLLED_DROP),
+                support_materials=frozenset({"minecraft:stone"}),
+            )
             candidate = plan_known_surface_snapshot(
-                snapshot,
-                ordinary_profile(),
-                replace(step_profile(), cost_seconds=.8),
+                snapshot, ordinary_profile(),
+                ActionProfiles({"step": replace(step_profile(), cost_seconds=.8),
+                                "controlled_drop": drop_profile}),
                 request,
             )
             self.assertTrue(candidate.ground_traversal_plans)
@@ -693,7 +694,7 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
             candidate = replace(candidate, goal_state=goal)
             admitted = RouteAdmitter().admit_surface(
                 candidate,
-                frame(world, 3, (.5, 1.0, .5)),
+                frame(world, 3, (.5, 2.0, .5)),
                 expected_request_id=request.request_id,
                 goal_id=request.goal_id,
                 goal_revision=request.goal_revision,
@@ -759,11 +760,7 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
         planner = _InlinePlanner()
         session = NavigationSession(
             "d059-selection-timeline",
-            NavigationSessionProfiles(
-                ordinary_profile(),
-                jump_profile(),
-                step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -771,7 +768,7 @@ class D059TerminalSelectionDependencyTests(unittest.TestCase):
         # This D059 lifecycle test intentionally isolates the older route
         # validation boundary, so supply the already-selected graph node and
         # leave the terminal selection dependency to RouteAdmitter.
-        session._surface_for_goal = lambda frame, goal: (
+        session._surface_for_goal = lambda frame, goal, *, diagnostics=None: (
             SurfaceNodeId(
                 2,
                 round((goal.region.min_z + goal.region.max_z) / 2.0 - .5),

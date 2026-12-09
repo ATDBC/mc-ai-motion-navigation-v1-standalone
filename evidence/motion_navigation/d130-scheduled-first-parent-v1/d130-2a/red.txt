@@ -1,0 +1,18 @@
+E
+======================================================================
+ERROR: test_d130_scheduled_trial (unittest.loader._FailedTest.test_d130_scheduled_trial)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_d130_scheduled_trial
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\.venv\Lib\unittest\loader.py", line 162, in loadTestsFromName
+    module = __import__(module_name)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_trial.py", line 12, in <module>
+    from scripts.d130_scheduled_trial import (
+ModuleNotFoundError: No module named 'scripts.d130_scheduled_trial'
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)

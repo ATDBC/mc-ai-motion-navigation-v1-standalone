@@ -1,0 +1,9 @@
+{
+  "backend_class": "D123FabricBehaviorBackend",
+  "pretrial_gate_exercised": true,
+  "remote_negotiation_claimed": false,
+  "requested_action_schema": "mc2p.client_action.v3",
+  "runtime_ledger_action_timing_v3": true,
+  "schema": "mc2p.d134-concrete-capability-preflight.v1",
+  "status": "PASS"
+}

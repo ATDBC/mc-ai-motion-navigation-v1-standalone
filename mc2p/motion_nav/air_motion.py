@@ -2,22 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+from collections import OrderedDict
 import json
 import math
 from pathlib import Path
-import time
 
-from mc2p.contracts.action_v1 import LookV1, MovementV1
 from mc2p.contracts.common import ContractViolation, require_identifier
-from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
+from mc2p.motion_nav.geometry import QueryStatus, _axis_cells, query_support, sweep
 from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
 from mc2p.motion_nav.environment_identity import MotionEnvironmentIdentity
-from mc2p.motion_nav.ground_motion import GroundControl, control_world_direction
 from mc2p.motion_nav.movement_transition import MovementMode
-from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.support_surfaces import SupportSurface
-from mc2p.motion_nav.world_model import Aabb, BlockPos, WorldView
+from mc2p.motion_nav.support_surfaces import (
+    HorizontalRegion, SupportSurface, SurfaceNodeId,
+)
+from mc2p.motion_nav.world_model import (
+    Aabb, BlockGeometry, BlockPos, CellFact, CellKnowledge, ObservationStamp,
+    WorldSessionId, WorldView,
+)
 
 
 def _finite(value: float, name: str) -> float:
@@ -33,7 +34,6 @@ class AirMotionProfile:
     mode: MovementMode
     horizontal_cells: int
     target_height_delta_blocks: float
-    jump_input: bool
     sprint_input: bool
     minimum_entry_speed_blocks_per_second: float
     maximum_entry_speed_blocks_per_second: float
@@ -44,14 +44,9 @@ class AirMotionProfile:
     maximum_yaw_error_degrees: float
     horizontal_safety_margin_blocks: float
     reference_positions: tuple[tuple[float, float, float], ...]
-    departure_release_progress_blocks: float
-    forward_release_progress_blocks: float
-    maximum_departure_wait_ticks: int
-    maximum_airborne_ticks: int
     landing_horizontal_radius_blocks: float
     landing_level_tolerance_blocks: float
     maximum_exit_speed_blocks_per_second: float
-    maximum_settle_ticks: int
     recovery_forward_blocks: float
     maximum_fall_distance_blocks: float
     cost_seconds: float
@@ -65,23 +60,17 @@ class AirMotionProfile:
         require_identifier(self.profile_id, "air motion profile id")
         require_identifier(self.environment_id, "air motion environment id")
         require_identifier(self.risk_policy_id, "air motion risk policy id")
-        if self.mode not in {MovementMode.JUMP_GAP, MovementMode.CONTROLLED_DROP}:
-            raise ContractViolation("air motion profile requires a B09 movement mode")
         if self.minecraft_version != "1.21":
             raise ContractViolation("air motion Minecraft version is unsupported")
         if type(self.horizontal_cells) is not int or self.horizontal_cells < 1:
             raise ContractViolation("air motion horizontal distance must be positive cells")
-        if type(self.jump_input) is not bool or type(self.sprint_input) is not bool:
+        if type(self.sprint_input) is not bool:
             raise ContractViolation("air motion input flags must be bool")
         if (type(self.minimum_food_points) is not int
                 or not 0 <= self.minimum_food_points <= 20):
             raise ContractViolation("air motion food threshold must be within 0..20")
         if self.sprint_input and self.minimum_food_points < 7:
             raise ContractViolation("sprint air motion must require at least seven food points")
-        if self.mode is MovementMode.JUMP_GAP and not self.jump_input:
-            raise ContractViolation("gap jump profile must request jump")
-        if self.mode is MovementMode.CONTROLLED_DROP and self.jump_input:
-            raise ContractViolation("controlled drop must not request jump")
         minimum = _finite(
             self.minimum_entry_speed_blocks_per_second, "minimum entry speed",
         )
@@ -92,7 +81,7 @@ class AirMotionProfile:
             raise ContractViolation("air motion entry speed interval is invalid")
         for name in (
             "entry_center_tolerance_blocks", "maximum_yaw_error_degrees",
-            "forward_release_progress_blocks", "landing_horizontal_radius_blocks",
+            "landing_horizontal_radius_blocks",
             "landing_level_tolerance_blocks", "maximum_exit_speed_blocks_per_second",
             "cost_seconds", "tick_seconds",
         ):
@@ -100,20 +89,12 @@ class AirMotionProfile:
                 raise ContractViolation(f"{name} must be positive")
         for name in (
             "horizontal_safety_margin_blocks", "recovery_forward_blocks",
-            "maximum_fall_distance_blocks", "departure_release_progress_blocks",
+            "maximum_fall_distance_blocks",
             "maximum_forward_offset_blocks", "maximum_backward_offset_blocks",
             "maximum_lateral_offset_blocks",
         ):
             if _finite(getattr(self, name), name) < 0:
                 raise ContractViolation(f"{name} must be nonnegative")
-        if self.departure_release_progress_blocks > self.horizontal_cells:
-            raise ContractViolation("departure release must lie within the transition")
-        for name in (
-            "maximum_departure_wait_ticks", "maximum_airborne_ticks",
-            "maximum_settle_ticks",
-        ):
-            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
-                raise ContractViolation(f"{name} must be a positive tick count")
         if type(self.support_materials) is not frozenset or not self.support_materials:
             raise ContractViolation("air motion support materials must be nonempty")
         for material in self.support_materials:
@@ -135,12 +116,7 @@ class AirMotionProfile:
                 or abs(final[2] - self.horizontal_cells)
                 > self.landing_horizontal_radius_blocks):
             raise ContractViolation("air motion trajectory does not end in its declared landing")
-        if self.mode is MovementMode.CONTROLLED_DROP:
-            fall = max(0.0, -self.target_height_delta_blocks)
-            if fall > self.maximum_fall_distance_blocks + 1.0e-9:
-                raise ContractViolation("controlled drop exceeds its zero-damage fall range")
-        elif abs(self.target_height_delta_blocks) > 1.0e-9:
-            raise ContractViolation("B09 gap jump profile must land at the start height")
+
 
 
 def load_air_motion_profiles(
@@ -148,6 +124,7 @@ def load_air_motion_profiles(
     *,
     environment: MotionEnvironmentIdentity,
     catalog: BlockMotionCatalog,
+    mode: MovementMode | None = None,
 ) -> tuple[AirMotionProfile, ...]:
     if (not isinstance(path, Path)
             or type(environment) is not MotionEnvironmentIdentity
@@ -165,13 +142,15 @@ def load_air_motion_profiles(
         materials = catalog.materials_for_ground_model(scope["ground_model_id"])
         profiles = []
         for value in document["profiles"]:
+            if mode is not None and value["mode"] != mode.value:
+                continue
             entry, trajectory, landing = (
                 value["entry"], value["trajectory"], value["landing"]
             )
             profiles.append(AirMotionProfile(
                 value["profile_id"], scope["environment_id"],
                 MovementMode(value["mode"]), value["horizontal_cells"],
-                value["target_height_delta_blocks"], value["jump_input"],
+                value["target_height_delta_blocks"],
                 value["sprint_input"],
                 entry["minimum_horizontal_speed_blocks_per_second"],
                 entry["maximum_horizontal_speed_blocks_per_second"],
@@ -183,14 +162,9 @@ def load_air_motion_profiles(
                 trajectory["horizontal_safety_margin_blocks"],
                 tuple(tuple(float(axis) for axis in point)
                       for point in trajectory["reference_positions"]),
-                trajectory.get("departure_release_progress_blocks", 0.0),
-                trajectory["forward_release_progress_blocks"],
-                trajectory["maximum_departure_wait_ticks"],
-                trajectory["maximum_airborne_ticks"],
                 landing["horizontal_radius_blocks"],
                 landing["level_tolerance_blocks"],
                 landing["maximum_exit_speed_blocks_per_second"],
-                landing["maximum_settle_ticks"],
                 landing["recovery_forward_blocks"],
                 value["maximum_fall_distance_blocks"], value["cost_seconds"],
                 materials, scope["minecraft_version"], scope["tick_seconds"],
@@ -198,8 +172,8 @@ def load_air_motion_profiles(
                 value.get("minimum_food_points", 0),
             ))
         result = tuple(profiles)
-        if (not result or len({profile.mode for profile in result}) != len(result)):
-            raise ContractViolation("air motion profile modes must be nonempty and unique")
+        if (not result or len({profile.profile_id for profile in result}) != len(result)):
+            raise ContractViolation("air motion profiles must be nonempty with unique identities")
         return result
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         if isinstance(error, ContractViolation):
@@ -242,8 +216,8 @@ def _relation(start: SupportSurface, end: SupportSurface) -> tuple[int, int, int
     )
 
 
-def query_air_motion(world: WorldView, start: SupportSurface, end: SupportSurface,
-                     profile: AirMotionProfile) -> AirMotionQuery:
+def _query_air_motion_native(world: WorldView, start: SupportSurface, end: SupportSurface,
+                             profile: AirMotionProfile) -> AirMotionQuery:
     if (type(world) is not WorldView or type(start) is not SupportSurface
             or type(end) is not SupportSurface or type(profile) is not AirMotionProfile):
         raise ContractViolation("air motion query requires world, surfaces and profile")
@@ -329,6 +303,13 @@ def query_air_motion(world: WorldView, start: SupportSurface, end: SupportSurfac
                 dependencies.update(result.dependencies)
                 missing.update(result.missing_cells)
                 status = _merge_status(status, result.status)
+                if result.status is QueryStatus.BLOCKED:
+                    # BLOCKED dominates every later result. This prefix is
+                    # a blocking witness; accepted paths retain full facts.
+                    return AirMotionQuery(
+                        QueryStatus.BLOCKED, tuple(sorted(dependencies)),
+                        tuple(sorted(missing)), "air_motion_blocked",
+                    )
                 body = body.moved(*movement)
             previous = point
 
@@ -372,342 +353,171 @@ def query_air_motion(world: WorldView, start: SupportSurface, end: SupportSurfac
     )
 
 
-class AirMotionState(StrEnum):
-    IDLE = "idle"
-    PREPARE = "prepare"
-    REQUEST_DEPARTURE = "request_departure"
-    AIRBORNE = "airborne"
-    VERIFY_LANDING = "verify_landing"
-    CANCELLING = "cancelling"
-    COMPLETE = "complete"
-    CANCELLED = "cancelled"
-    INPUT_LOST = "input_lost"
-    FAILED = "failed"
-    NEEDS_INFORMATION = "needs_information"
-    UNSUPPORTED = "unsupported"
-    BLOCKED = "blocked"
-
-
 @dataclass(frozen=True, slots=True)
-class AirMotionDecision:
-    state: AirMotionState
-    movement: MovementV1
-    look: LookV1 | None
-    input_lease_ticks: int
-    missing_cells: tuple[BlockPos, ...]
-    reason_code: str
-    control_time_ns: int
+class _AirMotionTemplate:
+    ordered_reads: tuple[BlockPos, ...]
+    support_cells: frozenset[BlockPos]
+    dependencies: tuple[BlockPos, ...]
 
 
-class AirMotionController:
-    """Execute one calibrated air transition from observed body state."""
+def _template_surface(x: int, y: float, z: int) -> SupportSurface:
+    return SupportSurface(
+        SurfaceNodeId(x, z, math.floor(y), 0), (x + .5, y, z + .5),
+        HorizontalRegion(float(x), float(z), float(x + 1), float(z + 1)),
+        1., ('minecraft:stone',), (),
+    )
 
-    _TERMINAL = {
-        AirMotionState.COMPLETE, AirMotionState.CANCELLED,
-        AirMotionState.INPUT_LOST, AirMotionState.FAILED,
-        AirMotionState.NEEDS_INFORMATION, AirMotionState.UNSUPPORTED,
-        AirMotionState.BLOCKED,
-    }
 
-    def __init__(self, profile: AirMotionProfile) -> None:
-        if type(profile) is not AirMotionProfile:
-            raise ContractViolation("air motion controller requires a profile")
-        self.profile = profile
-        self.state = AirMotionState.IDLE
-        self._start: SupportSurface | None = None
-        self._end: SupportSurface | None = None
-        self._session = None
-        self._departure_origin: tuple[float, float] | None = None
-        self._departure_wait = 0
-        self._airborne_ticks = 0
-        self._settle_ticks = 0
-        self._departure_observed = False
-        self._departure_requested = False
-        self._cancel_requested = False
-        self._input_lost = False
-
-    def start(self, start: SupportSurface, end: SupportSurface,
-              frame: NavigationFrame) -> None:
-        if (type(start) is not SupportSurface or type(end) is not SupportSurface
-                or type(frame) is not NavigationFrame):
-            raise ContractViolation("air motion start requires surfaces and a frame")
-        if self.state not in {AirMotionState.IDLE, *self._TERMINAL}:
-            raise ContractViolation("active air motion must finish before restart")
-        self._start, self._end, self._session = start, end, frame.session
-        self.state = AirMotionState.PREPARE
-        self._departure_wait = self._airborne_ticks = self._settle_ticks = 0
-        self._departure_observed = self._departure_requested = False
-        self._cancel_requested = self._input_lost = False
-        self._departure_origin = None
-
-    def cancel(self) -> None:
-        if self.state not in {AirMotionState.IDLE, *self._TERMINAL}:
-            self._cancel_requested = True
-
-    def _direction(self) -> tuple[int, int]:
-        assert self._start is not None and self._end is not None
-        dx = self._end.node_id.column_x - self._start.node_id.column_x
-        dz = self._end.node_id.column_z - self._start.node_id.column_z
-        distance = abs(dx) + abs(dz)
-        return dx // distance, dz // distance
-
-    def _progress(self, frame: NavigationFrame) -> float:
-        assert self._departure_origin is not None
-        dx, dz = self._direction()
-        return (
-            (frame.body.position[0] - self._departure_origin[0]) * dx
-            + (frame.body.position[2] - self._departure_origin[1]) * dz
+def _template_support_bodies(start: SupportSurface, end: SupportSurface,
+                             profile: AirMotionProfile, ux: int, uz: int):
+    yield _body_at(start)
+    yield _body_at(end)
+    offsets = sorted({
+        (lateral, forward)
+        for lateral in (-profile.maximum_lateral_offset_blocks, 0.,
+                        profile.maximum_lateral_offset_blocks)
+        for forward in (-profile.maximum_backward_offset_blocks, 0.,
+                        profile.maximum_forward_offset_blocks)
+        if math.hypot(lateral, forward)
+        <= profile.entry_center_tolerance_blocks + 1.0e-9
+    })
+    for entry_lateral, entry_forward in offsets:
+        body = _body_at(start, profile.horizontal_safety_margin_blocks).moved(
+            ux * entry_forward + uz * entry_lateral, 0.,
+            uz * entry_forward - ux * entry_lateral,
         )
-
-    def _movement(self, frame: NavigationFrame, *, jump: bool = False,
-                  forward: bool = True) -> MovementV1:
-        if not forward:
-            return MovementV1()
-        dx, dz = self._direction()
-        candidates = tuple(
-            MovementV1(
-                forward=forward_axis, strafe=strafe_axis, jump=jump,
-                sprint=self.profile.sprint_input,
+        yield body
+        previous = profile.reference_positions[0]
+        for index, point in enumerate(profile.reference_positions[1:], start=1):
+            lateral, rise, forward = point
+            old_lateral, old_rise, old_forward = previous
+            target_rise = rise
+            if index == len(profile.reference_positions) - 1:
+                target_rise += 1.0e-6
+            body = body.moved(0., target_rise - old_rise, 0.)
+            body = body.moved(
+                ux * (forward - old_forward) + uz * (lateral - old_lateral),
+                0., uz * (forward - old_forward) - ux * (lateral - old_lateral),
             )
-            for forward_axis in (-1, 0, 1)
-            for strafe_axis in (-1, 0, 1)
-            if forward_axis or strafe_axis
-        )
-        def alignment(movement: MovementV1) -> float:
-            world_x, world_z = control_world_direction(GroundControl(
-                movement.forward, -movement.strafe, frame.body.yaw_radians,
-            ))
-            return world_x * dx + world_z * dz
-        return max(candidates, key=alignment)
+            previous = point
+        yield body
+        if profile.recovery_forward_blocks > 0:
+            yield body.moved(ux * profile.recovery_forward_blocks, 0.,
+                             uz * profile.recovery_forward_blocks)
 
-    @staticmethod
-    def _decision(state: AirMotionState, movement: MovementV1, reason: str,
-                  started: int, missing: tuple[BlockPos, ...] = (),
-                  look: LookV1 | None = None) -> AirMotionDecision:
-        return AirMotionDecision(
-            state, movement, look, 1, missing, reason,
-            time.perf_counter_ns() - started,
-        )
 
-    def _landing_valid(self, frame: NavigationFrame) -> bool:
-        assert self._end is not None
-        horizontal = math.hypot(
-            frame.body.position[0] - self._end.position[0],
-            frame.body.position[2] - self._end.position[2],
-        )
-        support = query_support(frame.body.body_box, frame.world)
-        return (
-            frame.body.is_on_ground
-            and abs(frame.body.position[1] - self._end.position[1])
-            <= self.profile.landing_level_tolerance_blocks
-            and horizontal <= self.profile.landing_horizontal_radius_blocks
-            and support.status is QueryStatus.FEASIBLE
-            and support.support_fraction >= .5
-            and set(support.support_materials).issubset(self.profile.support_materials)
-        )
+_AIR_MOTION_TEMPLATES: OrderedDict = OrderedDict()
+_MAX_AIR_MOTION_TEMPLATES = 256
+_PENDING_AIR_MOTION_TEMPLATE = object()
 
-    def decide(self, frame: NavigationFrame, *, input_confirmed: bool = True
-               ) -> AirMotionDecision:
-        started = time.perf_counter_ns()
-        if type(frame) is not NavigationFrame:
-            raise ContractViolation("air motion decision requires a frame")
-        if self._start is None or self._end is None or self.state is AirMotionState.IDLE:
-            return self._decision(AirMotionState.IDLE, MovementV1(), "not_started", started)
-        if (frame.session != self._session or frame.body.session != self._session
-                or frame.world.session != self._session):
-            self.state = AirMotionState.FAILED
-            return self._decision(self.state, MovementV1(), "world_session_changed", started)
-        if self.state in self._TERMINAL:
-            return self._decision(self.state, MovementV1(), self.state.value, started)
 
-        speed = math.hypot(
-            frame.body.velocity_blocks_per_second[0],
-            frame.body.velocity_blocks_per_second[2],
-        )
-        if (self._cancel_requested and not self._departure_observed
-                and frame.body.is_on_ground):
-            if speed <= self.profile.maximum_exit_speed_blocks_per_second:
-                self.state = AirMotionState.CANCELLED
-                return self._decision(
-                    self.state, MovementV1(), "cancelled_before_departure", started,
-                )
-            self.state = AirMotionState.CANCELLING
-            return self._decision(
-                self.state, MovementV1(), "stopping_before_departure", started,
-            )
+def _resolve_air_motion_template(key) -> _AirMotionTemplate | None:
+    template = _AIR_MOTION_TEMPLATES.get(key)
+    if template is _PENDING_AIR_MOTION_TEMPLATE:
+        template = _build_air_motion_template(*key)
+        _AIR_MOTION_TEMPLATES[key] = template
+    return template
 
-        if self.state is AirMotionState.PREPARE:
-            if not input_confirmed:
-                self.state = AirMotionState.INPUT_LOST
-                return self._decision(
-                    self.state, MovementV1(), "input_lost_before_departure", started,
-                )
-            if (self.profile.sprint_input
-                    and frame.body.game_mode in {"survival", "adventure"}
-                    and frame.body.food_points < self.profile.minimum_food_points):
-                self.state = AirMotionState.UNSUPPORTED
-                return self._decision(
-                    self.state, MovementV1(), "sprint_resource_unavailable", started,
-                )
-            geometry = query_air_motion(frame.world, self._start, self._end, self.profile)
-            if geometry.status is not QueryStatus.FEASIBLE:
-                self.state = {
-                    QueryStatus.NEEDS_INFORMATION: AirMotionState.NEEDS_INFORMATION,
-                    QueryStatus.UNSUPPORTED: AirMotionState.UNSUPPORTED,
-                    QueryStatus.BLOCKED: AirMotionState.BLOCKED,
-                }[geometry.status]
-                return self._decision(
-                    self.state, MovementV1(), geometry.reason_code, started,
-                    geometry.missing_cells,
-                )
-            if (frame.body.pose != "standing" or not frame.body.is_on_ground
-                    or abs(frame.body.position[1] - self._start.position[1]) > .1):
-                self.state = AirMotionState.UNSUPPORTED
-                return self._decision(
-                    self.state, MovementV1(), "invalid_entry_body", started,
-                )
-            if not (self.profile.minimum_entry_speed_blocks_per_second - 1.0e-9
-                    <= speed
-                    <= self.profile.maximum_entry_speed_blocks_per_second + 1.0e-9):
-                self.state = AirMotionState.UNSUPPORTED
-                return self._decision(
-                    self.state, MovementV1(), "entry_speed_out_of_range", started,
-                )
-            dx, dz = self._direction()
-            offset_x = frame.body.position[0] - self._start.position[0]
-            offset_z = frame.body.position[2] - self._start.position[2]
-            forward_offset = offset_x * dx + offset_z * dz
-            lateral_offset = offset_x * dz - offset_z * dx
-            if (math.hypot(offset_x, offset_z)
-                    > self.profile.entry_center_tolerance_blocks + 1.0e-9
-                    or forward_offset
-                    > self.profile.maximum_forward_offset_blocks + 1.0e-9
-                    or forward_offset
-                    < -self.profile.maximum_backward_offset_blocks - 1.0e-9
-                    or abs(lateral_offset)
-                    > self.profile.maximum_lateral_offset_blocks + 1.0e-9):
-                self.state = AirMotionState.UNSUPPORTED
-                return self._decision(
-                    self.state, MovementV1(), "entry_position_out_of_range", started,
-                )
-            target_yaw = math.degrees(math.atan2(-dx, dz))
-            current_yaw = math.degrees(frame.body.yaw_radians)
-            yaw_delta = (target_yaw - current_yaw + 180.0) % 360.0 - 180.0
-            if abs(yaw_delta) > self.profile.maximum_yaw_error_degrees:
-                return self._decision(
-                    self.state, MovementV1(), "aligning_departure_direction",
-                    started, look=LookV1(yaw_delta, 0.0),
-                )
-            self.state = AirMotionState.REQUEST_DEPARTURE
-            self._departure_requested = True
-            self._departure_origin = (
-                frame.body.position[0], frame.body.position[2],
-            )
-            return self._decision(
-                self.state,
-                self._movement(frame, jump=self.profile.jump_input),
-                "departure_requested", started,
-            )
 
-        if not frame.body.is_on_ground:
-            self._departure_observed = True
-            self.state = (
-                AirMotionState.CANCELLING
-                if self._cancel_requested or self._input_lost or not input_confirmed
-                else AirMotionState.AIRBORNE
-            )
+def _build_air_motion_template(profile: AirMotionProfile,
+                               direction: tuple[int, int]) -> _AirMotionTemplate | None:
+    ux, uz = direction
+    start = _template_surface(0, 64., 0)
+    end = _template_surface(ux * profile.horizontal_cells,
+                            64. + profile.target_height_delta_blocks,
+                            uz * profile.horizontal_cells)
+    support_cells = set()
+    for body in _template_support_bodies(start, end, profile, ux, uz):
+        level = round(body.min_y)
+        if abs(level - body.min_y) > .05:
+            return None
+        support_cells.update((x, level - 1, z)
+                             for x in _axis_cells(body.min_x, body.max_x)
+                             for z in _axis_cells(body.min_z, body.max_z))
+    session = WorldSessionId('air-motion-template')
+    stamp = ObservationStamp(session, 0, 0, 'template', 0)
+    air = CellFact(CellKnowledge.AIR, stamp)
+    cube = CellFact(CellKnowledge.BLOCK, stamp, BlockGeometry.full_cube(
+        sorted(profile.support_materials)[0]))
+    ordered_reads = []
 
-        if self.state is AirMotionState.REQUEST_DEPARTURE:
-            if not input_confirmed:
-                self.state = AirMotionState.FAILED
-                return self._decision(
-                    self.state, MovementV1(), "departure_input_rejected", started,
-                )
-            self._departure_wait += 1
-            if self._departure_wait > self.profile.maximum_departure_wait_ticks:
-                self.state = AirMotionState.FAILED
-                return self._decision(
-                    self.state, MovementV1(), "departure_not_observed", started,
-                )
-            coast = (
-                self.profile.mode is MovementMode.CONTROLLED_DROP
-                and self._progress(frame)
-                >= self.profile.departure_release_progress_blocks
-            )
-            return self._decision(
-                self.state, self._movement(frame, forward=not coast),
-                "coasting_to_drop_edge" if coast
-                else "waiting_for_observed_departure", started,
-            )
+    class TemplateFacts(dict):
+        def get(self, position, default=None):
+            ordered_reads.append(position)
+            return cube if position in support_cells else air
 
-        if self.state in {AirMotionState.AIRBORNE, AirMotionState.CANCELLING}:
-            if not input_confirmed:
-                self._input_lost = True
-                self.state = AirMotionState.CANCELLING
-            if frame.body.is_on_ground:
-                if not self._landing_valid(frame):
-                    self.state = AirMotionState.FAILED
-                    return self._decision(
-                        self.state, MovementV1(), "landed_outside_target", started,
-                    )
-                if speed <= self.profile.maximum_exit_speed_blocks_per_second:
-                    self.state = (
-                        AirMotionState.INPUT_LOST if self._input_lost
-                        else AirMotionState.CANCELLED if self._cancel_requested
-                        else AirMotionState.COMPLETE
-                    )
-                    return self._decision(
-                        self.state, MovementV1(), "landing_verified", started,
-                    )
-                self.state = AirMotionState.VERIFY_LANDING
-                return self._decision(
-                    self.state, MovementV1(), "settling_after_landing", started,
-                )
-            self._airborne_ticks += 1
-            if self._airborne_ticks > self.profile.maximum_airborne_ticks:
-                self.state = AirMotionState.FAILED
-                return self._decision(
-                    self.state, MovementV1(), "airborne_timeout", started,
-                )
-            progress = self._progress(frame)
-            return self._decision(
-                self.state,
-                self._movement(
-                    frame,
-                    # Once the body has left support, cancellation and a lost
-                    # receipt cannot make it stop in mid-air.  Keep the
-                    # calibrated safe input until the landing is observed,
-                    # then report the interrupted terminal state.
-                    forward=(progress < self.profile.forward_release_progress_blocks),
-                ),
-                "airborne_tracking", started,
-            )
+    # An exact detached view records the complete native proof, including
+    # landing/recovery support and all directional entry samples.
+    world = WorldView(session, 0, 0, None, TemplateFacts())
+    result = _query_air_motion_native(world, start, end, profile)
+    if result.status is not QueryStatus.FEASIBLE:
+        return None
+    return _AirMotionTemplate(tuple(dict.fromkeys(ordered_reads)),
+                              frozenset(support_cells), result.dependencies)
 
-        if self.state is AirMotionState.VERIFY_LANDING:
-            if not input_confirmed:
-                self._input_lost = True
-            if not self._landing_valid(frame):
-                self.state = AirMotionState.FAILED
-                return self._decision(
-                    self.state, MovementV1(), "landing_became_invalid", started,
-                )
-            self._settle_ticks += 1
-            if speed <= self.profile.maximum_exit_speed_blocks_per_second:
-                self.state = (
-                    AirMotionState.INPUT_LOST if self._input_lost
-                    else AirMotionState.CANCELLED if self._cancel_requested
-                    else AirMotionState.COMPLETE
-                )
-                return self._decision(
-                    self.state, MovementV1(), "landing_verified", started,
-                )
-            if self._settle_ticks > self.profile.maximum_settle_ticks:
-                self.state = AirMotionState.FAILED
-                return self._decision(
-                    self.state, MovementV1(), "landing_did_not_settle", started,
-                )
-            return self._decision(
-                self.state, MovementV1(), "settling_after_landing", started,
-            )
 
-        return self._decision(self.state, MovementV1(), self.state.value, started)
+def register_air_motion_templates(profiles, *, eager: bool = False) -> tuple:
+    """Reserve the native profile/direction keys for their first matching query."""
+    result = tuple(profiles)
+    for profile in result:
+        if type(profile) is AirMotionProfile:
+            for direction in ((-1, 0), (0, -1), (0, 1), (1, 0)):
+                key = profile, direction
+                _AIR_MOTION_TEMPLATES.setdefault(key, _PENDING_AIR_MOTION_TEMPLATE)
+                _AIR_MOTION_TEMPLATES.move_to_end(key)
+                if len(_AIR_MOTION_TEMPLATES) > _MAX_AIR_MOTION_TEMPLATES:
+                    _AIR_MOTION_TEMPLATES.popitem(last=False)
+                if eager:
+                    _resolve_air_motion_template(key)
+    return result
+
+
+def prepare_air_motion_templates(profiles) -> tuple:
+    """Materialize all registered directions for explicit prewarming."""
+    return register_air_motion_templates(profiles, eager=True)
+
+
+def _template_air_motion(world: WorldView, start: SupportSurface,
+                         end: SupportSurface,
+                         profile: AirMotionProfile) -> AirMotionQuery | None:
+    if (type(world) is not WorldView or type(start) is not SupportSurface
+            or type(end) is not SupportSurface or type(profile) is not AirMotionProfile):
+        return None
+    dx, dz, distance = _relation(start, end)
+    if (distance != profile.horizontal_cells or dx != 0 and dz != 0
+            or start.position[1] != round(start.position[1])
+            or abs(end.position[1] - start.position[1]
+                   - profile.target_height_delta_blocks) > 1.0e-9
+            or any(surface.position[0] != surface.node_id.column_x + .5
+                   or surface.position[2] != surface.node_id.column_z + .5
+                   for surface in (start, end))):
+        return None
+    key = (profile, (dx // distance, dz // distance))
+    template = _resolve_air_motion_template(key)
+    if template is None:
+        return None
+    _AIR_MOTION_TEMPLATES.move_to_end(key)
+    ox, oy, oz = start.node_id.column_x, round(start.position[1]) - 64, start.node_id.column_z
+    for x, y, z in template.ordered_reads:
+        fact = world.cell((x + ox, y + oy, z + oz))
+        if (x, y, z) in template.support_cells:
+            if (fact.knowledge is not CellKnowledge.BLOCK or fact.block is None
+                    or fact.block.fluid or fact.block.collision_kind != 'full_cube'
+                    or fact.block.material_key not in profile.support_materials):
+                return None
+        elif fact.knowledge is not CellKnowledge.AIR:
+            return None
+    dependencies = set(start.dependencies) | set(end.dependencies)
+    dependencies.update((x + ox, y + oy, z + oz)
+                         for x, y, z in template.dependencies)
+    return AirMotionQuery(QueryStatus.FEASIBLE, tuple(sorted(dependencies)), (),
+                          'air_motion_feasible')
+
+
+def query_air_motion(world: WorldView, start: SupportSurface, end: SupportSurface,
+                     profile: AirMotionProfile, *, fast_path: bool = True) -> AirMotionQuery:
+    if fast_path:
+        result = _template_air_motion(world, start, end, profile)
+        if result is not None:
+            return result
+    return _query_air_motion_native(world, start, end, profile)

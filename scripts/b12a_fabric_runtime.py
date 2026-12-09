@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from mc2p.contracts.behavior import BehaviorProfileV0
+from mc2p.contracts.common import FieldStatusV0
 from mc2p.contracts.observation_request_v3 import ObservationRequestV3
+from mc2p.contracts.task import ComparisonOperatorV0, SuccessCriterionV0, TaskIntentV0
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
 from mc2p.skills.attack_evidence import AttackAttemptKeyV1
 from mc2p.skills.attack_evidence_replay import replay_attack_attempt
@@ -16,18 +18,108 @@ from mc2p.skills.melee_strike_driver import MeleeStrikeDriver
 from scripts.b12_attack_evidence_runtime import (
     b12a_trial_plan, evaluate_b12a_trial,
 )
-from scripts.c1_fixed_melee_runtime import (
-    TARGET, _fixture_commands, _observation_task, _refresh_navigation,
-)
 from scripts.control_probe_core import write_json_atomic
 
 
+TARGET = {"x": 0.5, "y": 100.0, "z": 0.5}
 _FABRIC_ADDITIONS = (
     "confirmation_timeout",
     "health_decline_only",
     "unattributed_death",
     "target_revision_after_submit",
 )
+
+
+def _fixture_commands(trial: dict) -> tuple[str, ...]:
+    start, target = trial["start_position"], trial["target_position"]
+    invulnerable = ",Invulnerable:1b" if trial["injection"] == "confirmation_timeout" else ""
+    commands = [
+        "difficulty normal",
+        "time set midnight",
+        "gamerule doDaylightCycle false",
+        "gamerule doWeatherCycle false",
+        "gamerule doMobSpawning false",
+        "weather clear",
+        "kill @e[type=!minecraft:player]",
+        "kill @e[type=minecraft:item]",
+        "fill -10 99 -10 10 99 10 minecraft:grass_block replace",
+        "fill -10 100 -10 10 103 10 minecraft:air replace",
+        "item replace entity MC2PProbe weapon.mainhand with minecraft:stone_sword",
+        (f"tp MC2PProbe {start['x']:.1f} {start['y']:.1f} {start['z']:.1f} "
+         f"{trial['yaw_degrees']:.1f} {trial['pitch_degrees']:.1f}"),
+        (f"summon minecraft:zombie {target['x']:.1f} {target['y']:.1f} {target['z']:.1f} "
+         "{NoAI:1b,PersistenceRequired:1b,Silent:1b,Tags:[\"mc2p_c1\"]"
+         + invulnerable + "}"),
+    ]
+    if trial["injection"] == "wrong_crosshair":
+        commands.append("summon minecraft:armor_stand 0.5 100 -1.0 {NoGravity:1b,Tags:[\"mc2p_c1_decoy\"]}")
+    return tuple(commands)
+
+
+def _observation_task(trial_id: str, deadline_ns: int) -> TaskIntentV0:
+    return TaskIntentV0(
+        "c1-observe-" + trial_id,
+        "c1_fixture_observation",
+        "{}",
+        (SuccessCriterionV0(
+            "formal_observation_received", ComparisonOperatorV0.GREATER_THAN, 0, "frames",
+        ),),
+        100, deadline_ns, True, 0.0,
+    )
+
+
+def _zombies(runtime: PlayerRuntimeV1):
+    observation = runtime.observation
+    if (observation is None or observation.perception.status is not FieldStatusV0.VALID
+            or observation.perception.value is None):
+        return ()
+    return tuple(entity for entity in observation.perception.value.visible_entities
+                 if entity.entity_type == "minecraft:zombie")
+
+
+def _refresh_navigation(runtime: PlayerRuntimeV1, trial: dict,
+                        deadline_ns: int) -> object:
+    task = _observation_task(trial["trial_id"], deadline_ns)
+    profile = BehaviorProfileV0()
+    for _ in range(40):
+        now = time.perf_counter_ns()
+        result = runtime.step(
+            task, profile, min(deadline_ns, now + 500_000_000),
+            observation_request=ObservationRequestV3("navigation_v1"),
+        )
+        if result.report.failure is not None:
+            raise RuntimeError("C1 fixture observation failed: " + result.report.failure.message)
+        zombies = _zombies(runtime)
+        observation = runtime.observation
+        own = (None if observation is None
+               or observation.self_state.status is not FieldStatusV0.VALID
+               else observation.self_state.value)
+        if (own is not None and own.is_on_ground
+                and len(zombies) == 1 and zombies[0].hurt_animation_ticks == 0):
+            candidate = zombies[0]
+            # Entity removal and spawn packets can cross at a trial boundary.
+            # Bind the visible identity to a fresh loaded/living fact before
+            # allowing it to become the formal combat target.
+            check_now = time.perf_counter_ns()
+            checked = runtime.step(
+                task, profile, min(deadline_ns, check_now + 500_000_000),
+                observation_request=ObservationRequestV3(
+                    "navigation_v1", entity_track_id=candidate.track_id,
+                ),
+            )
+            if checked.report.failure is not None:
+                raise RuntimeError(
+                    "C1 fixture identity check failed: " + checked.report.failure.message
+                )
+            tracked = runtime.observation.tracked_entity.value
+            refreshed = _zombies(runtime)
+            if (tracked is not None and tracked.track_id == candidate.track_id
+                    and not tracked.is_dead and tracked.health_points is not None
+                    and tracked.health_points > 0
+                    and any(entity.track_id == candidate.track_id for entity in refreshed)):
+                return next(entity for entity in refreshed
+                            if entity.track_id == candidate.track_id)
+    raise RuntimeError("C1 fixture did not yield one clean visible zombie")
 
 
 def unattributed_death_fixture_commands() -> tuple[str, ...]:

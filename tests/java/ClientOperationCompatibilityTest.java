@@ -8,7 +8,11 @@ public final class ClientOperationCompatibilityTest {
     public static void main(String[] args) {
         require(ClientOperationCompatibility.allowsControls("neutral"), "neutral controls");
         require(ClientOperationCompatibility.allowsControls("attack_entity"), "attack controls");
-        for (String kind : new String[]{"open_inventory", "click_slot", "interact_block", "mine_block"}) {
+        require(ClientOperationCompatibility.allowsControls("use_item"), "use item controls");
+        require(ClientOperationCompatibility.allowsControls("release_use_item"), "release item controls");
+        for (String kind : new String[]{
+                "open_inventory", "click_slot", "interact_block", "mine_block", "select_hotbar"
+        }) {
             require(!ClientOperationCompatibility.allowsControls(kind), "unsafe combination " + kind);
         }
         require(ClientOperationCompatibility.cooldownSatisfied(0.65f, 0.65f), "exact cooldown");

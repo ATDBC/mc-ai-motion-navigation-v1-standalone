@@ -23,6 +23,7 @@ import java.util.Set;
 public record DeploymentStepV3(byte[] actionPayload, ClientActionRequest action,
                                ClientObservationRequestV3 observationRequest) {
     private static final int MAX_BYTES = 16_384;
+    private static final int MAX_DEPTH = 6;
     private static final Gson JSON = new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
 
     public DeploymentStepV3 {
@@ -73,7 +74,7 @@ public record DeploymentStepV3(byte[] actionPayload, ClientActionRequest action,
     }
 
     private static JsonElement read(JsonReader reader, int depth) throws IOException {
-        if (depth > 5) throw new IllegalArgumentException("deployment step nesting");
+        if (depth > MAX_DEPTH) throw new IllegalArgumentException("deployment step nesting");
         return switch (reader.peek()) {
             case BEGIN_OBJECT -> {
                 JsonObject result = new JsonObject();

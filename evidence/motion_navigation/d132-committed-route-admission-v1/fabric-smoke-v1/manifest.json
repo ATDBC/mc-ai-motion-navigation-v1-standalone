@@ -1,0 +1,191 @@
+{
+  "schema": "mc2p.d132-fabric-smoke-manifest.v1",
+  "file_count": 37,
+  "entries": [
+    {
+      "path": "README.md",
+      "bytes": 891,
+      "sha256": "a4bd24d871af198d7037212ce836086b79d2b98b2547ac1b71cdc2a22e327e21"
+    },
+    {
+      "path": "harness-semantic-hashes.json",
+      "bytes": 7341,
+      "sha256": "85a18c89b8d880e1dfd644fbd405b398f5f964efd869247ce10d0dfea3c9b9b9"
+    },
+    {
+      "path": "offline-preflight.json",
+      "bytes": 21450,
+      "sha256": "16f0d5b684748214ed12222ef57a7a8aa6bb565bfa5dd48fe0ec5cd90aa7a95f"
+    },
+    {
+      "path": "product-failure-run-1/classification.json",
+      "bytes": 1446,
+      "sha256": "dbb265d7a39bc746d4d7f04006c2dfdd1cc3c7f5581559741fa67ee603ef2320"
+    },
+    {
+      "path": "product-failure-run-1/client-cleanup.json",
+      "bytes": 241,
+      "sha256": "438711b2b9adedf5233b3c22fabe41e8eaf0ebfa39ba00cd1bb6288276521fd4"
+    },
+    {
+      "path": "product-failure-run-1/client-connection-proof.json",
+      "bytes": 509,
+      "sha256": "e0561e621e1ae9b988a1b0196968ac7363ea9c31e9bf9f818dfa22a9cfa2415c"
+    },
+    {
+      "path": "product-failure-run-1/client-console.txt",
+      "bytes": 8595,
+      "sha256": "e95ea2230899ad81723e3ea33868f7dcb977ffabb5323e48a8523408d6760a3b"
+    },
+    {
+      "path": "product-failure-run-1/client-diagnostics.jsonl",
+      "bytes": 933,
+      "sha256": "07d380a891c7bf14c531a35c0d04e51af5f7f2c2638705841ee82b5373374bdd"
+    },
+    {
+      "path": "product-failure-run-1/client-episode.json",
+      "bytes": 82340,
+      "sha256": "848f61a43695507d6b005687eae6a22d19e95a003d338c619e53d7908f69871f"
+    },
+    {
+      "path": "product-failure-run-1/client-identity.json",
+      "bytes": 50,
+      "sha256": "3a110b432df67f17fa67ab516f87d55f8f6a71886404ac6f341b8392707b4248"
+    },
+    {
+      "path": "product-failure-run-1/client-mc2p-client-time.jsonl",
+      "bytes": 182868,
+      "sha256": "a6a7b333f4a7c159aa9ad8cfa3e7d8ebba0ee1a40d7ef6dcd8c794d7f9b9707c"
+    },
+    {
+      "path": "product-failure-run-1/client-observation-pipeline-report.json",
+      "bytes": 91,
+      "sha256": "8ae34f3992ae0d7099e494bca13bb90fd1ed60f37edac736e60b19daa569bee6"
+    },
+    {
+      "path": "product-failure-run-1/client-time-events.jsonl",
+      "bytes": 182868,
+      "sha256": "a6a7b333f4a7c159aa9ad8cfa3e7d8ebba0ee1a40d7ef6dcd8c794d7f9b9707c"
+    },
+    {
+      "path": "product-failure-run-1/client-time-report.json",
+      "bytes": 1637,
+      "sha256": "c35f7c9f37812f5f094fab2045a4d4e2a95099ae69d8f0b658d7349bafbd8909"
+    },
+    {
+      "path": "product-failure-run-1/client-trace.jsonl",
+      "bytes": 780630,
+      "sha256": "2f7e324daedfec147fda98219bbf9cac887421485d117e73de3a5afeea2cc4cc"
+    },
+    {
+      "path": "product-failure-run-1/d130-scheduled-trial/fixture-commands.jsonl",
+      "bytes": 55990,
+      "sha256": "89fc8fc4b31ba80336427532c8029d3787db39b2cb9efa87bfdb73b13de9faf3"
+    },
+    {
+      "path": "product-failure-run-1/d130-scheduled-trial/teleports.jsonl",
+      "bytes": 60,
+      "sha256": "e3bae35f7f781651d6769696ddccfa298a5bd0d5bc67702c06fcd32c277d289f"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/complete.json",
+      "bytes": 187,
+      "sha256": "25f1b574716d9ca6c1356f1f998f8be9f29cc9b1ac99aa6b3fa0419c60bc0286"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/manifest.jsonl",
+      "bytes": 248,
+      "sha256": "e9e52652a3b8a91f8c095abcbf7fb9abd8a632959574806e23f6e3794d3069be"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/segment-00000000.jsonl",
+      "bytes": 37414,
+      "sha256": "9524c6a9d465e2afd0f536c11d009155c232f5636f4a370e7219c21cfbd4810b"
+    },
+    {
+      "path": "product-failure-run-1/launch.json",
+      "bytes": 84687,
+      "sha256": "33c8ddd9bd6d7c35e22864f17f13a95c4d560d213fceb1d894a84eef0482db64"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/complete.json",
+      "bytes": 186,
+      "sha256": "17a8f71788e5112a7cc7eb80fba2bf9dce8ea1ab206efe32011da7577fd270c4"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/manifest.jsonl",
+      "bytes": 246,
+      "sha256": "05587048b11814bd499cdc7b619b58256c36532ff095a80b62e5bfa3b2be5090"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/segment-00000000.jsonl",
+      "bytes": 49525,
+      "sha256": "16c9b2b7c234eff3759708ad44eae3eeb3ab2746e83e6a3acaca945b1eeabe52"
+    },
+    {
+      "path": "product-failure-run-1/result.json",
+      "bytes": 99849,
+      "sha256": "13d12d64eb383fab27d82555daaa8105ec5f863af0ce2eb19bc59267cb69eb35"
+    },
+    {
+      "path": "product-failure-run-1/root-cause.json",
+      "bytes": 1336,
+      "sha256": "63dc21d77a455041a724ec9fd658194f5c96ea70e8837988fd289fc3ba7b181a"
+    },
+    {
+      "path": "product-failure-run-1/server-cleanup.json",
+      "bytes": 241,
+      "sha256": "3d22ec77214532742bf469e470ef23ccd84567c6066ade5c6cc9daff66e5aa39"
+    },
+    {
+      "path": "product-failure-run-1/server-command.json",
+      "bytes": 393,
+      "sha256": "fcbd1c235b0e0d9530a87788b9851e5e1f30ed41bdc7690135bb2b7fcc15a8ca"
+    },
+    {
+      "path": "product-failure-run-1/server-console.txt",
+      "bytes": 253189,
+      "sha256": "b02a9d32668fcd2121f19f59bacf943d20294c7e2ba043ce0d1a5cd6968e8371"
+    },
+    {
+      "path": "product-failure-run-1/server-identity.json",
+      "bytes": 50,
+      "sha256": "48faf28a9c0cef86a1c2278f06d89625eeba1d2d88fa3f3adf6e86cc00edd39b"
+    },
+    {
+      "path": "product-failure-run-1/supervision.json",
+      "bytes": 477,
+      "sha256": "fe143261b0d51bf831a31a56fab87c206c5c6d83f5031a51330dc95681347865"
+    },
+    {
+      "path": "product-failure-run-1/worker-result.json",
+      "bytes": 99329,
+      "sha256": "6f0ed91129fb99ced9a0956a528d2a7b9175c9d2ccb66ba077efd76b8da9a080"
+    },
+    {
+      "path": "production-raw-hashes.json",
+      "bytes": 4080,
+      "sha256": "2bd5bbefa4b0610225df7e273bc71b98e114b0f44eb03e4313a7e85afe7bbf27"
+    },
+    {
+      "path": "smoke-run-1-launch.txt",
+      "bytes": 565,
+      "sha256": "3cbecccee0f2c398ea048ca169d83266b3e5a725de27cd4d7ea77dc60fbec63d"
+    },
+    {
+      "path": "summary.json",
+      "bytes": 1154,
+      "sha256": "3beffd3dcdcc654446e661147eb50df85b3f6b719c0281dc19afa2cf52ebd30d"
+    },
+    {
+      "path": "targeted-regression.txt",
+      "bytes": 16922,
+      "sha256": "2a5f85a488d0cf7e09a364e856781ab5a19ab2a87d149601515c4348a92a4283"
+    },
+    {
+      "path": "verification.json",
+      "bytes": 959,
+      "sha256": "904cfb8ffbaaf37c3459cb421fab3c12d7ea2ee86f9b3b56eee2bb5e8d401bf3"
+    }
+  ]
+}

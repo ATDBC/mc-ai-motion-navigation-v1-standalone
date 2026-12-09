@@ -1,6 +1,8 @@
 """D064 ordinary ground goals use one proved multi-block direct Walk."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 from types import SimpleNamespace
 from pathlib import Path
@@ -9,7 +11,7 @@ import unittest
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.action_route import WalkSegment
-from mc2p.motion_nav.action_route_executor import _ordinary_walk_start_window
+from mc2p.motion_nav.actions.walk import _ordinary_walk_start_window
 from mc2p.motion_nav.fixed_route import (
     FixedRoute,
     FixedRouteDecision,
@@ -391,9 +393,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, world_revision, (.5, -60.0, 1.5))
         session = NavigationSession(
             f"d064-owned-planning-{suffix}",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -441,9 +441,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 72, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-default-background",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -475,9 +473,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 72, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-owned-planning-to-direct",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -555,9 +551,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 72, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-background-owned-planning",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -602,7 +596,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_ineligible_strict_and_airborne_revisions_keep_owned_planning(self):
+    def test_ineligible_graph_revisions_keep_planning_and_same_support_fails_locally(self):
         for suffix, world_revision, goal, airborne in (
             (
                 "strict",
@@ -650,6 +644,18 @@ class D064GroundDirectSessionTests(unittest.TestCase):
                 ))
 
                 diagnostics = session.async_work_diagnostics[0]
+                if suffix == "same-support-strict":
+                    self.assertEqual(diagnostics.planning_work, ())
+                    next_frame = frame(world, world_revision + 2, (.5, -60.0, 1.5))
+                    proposal = session.propose(
+                        next_frame, _ground_anchor(next_frame), 2_100_000_000,
+                        input_ledger=ledger,
+                    )
+                    self.assertIs(proposal.report.state, NavigationSessionState.FAILED)
+                    self.assertEqual(proposal.report.reason, "same_support_local_mode_unsupported")
+                    self.assertEqual(len(planner.jobs), 1)
+                    self.assertIsNone(session.body_route_snapshot)
+                    continue
                 self.assertEqual(diagnostics.planning_work, original_work)
                 self.assertEqual(len(planner.jobs), 1)
                 self.assertIs(
@@ -672,9 +678,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 727, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-owned-planning-elevated",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -717,7 +721,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_same_support_revision_uses_existing_local_direct_contract(self):
+    def test_same_support_revision_uses_ground_direct_contract(self):
         (world, planner, ledger, current,
          session, old_work) = self._owned_planning_session(
             "same-support", 726,
@@ -746,7 +750,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
             NavigationSessionState.EXECUTING,
         )
         self.assertIsNotNone(session.body_route_snapshot)
-        self.assertTrue(session.body_route_snapshot.route_id.endswith("-local"))
+        self.assertTrue(session.body_route_snapshot.route_id.endswith("-direct"))
         self.assertIsNone(session.body_route_snapshot.work_identity)
         self.assertIsNotNone(local.route_decision)
         self.assertTrue(local.route_decision.submit_input)
@@ -754,7 +758,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
     def test_initial_ground_goal_uses_direct_route_before_delayed_planner(self):
         world = _world(67, 16)
         planner = _InlinePlanner(hold_first=True)
-        current = frame(world, 67, (.5, -60.0, 1.5))
+        current = frame(world, 67, (.5, -60.0, 1.5), yaw=0.)
         current = replace(
             current,
             body=replace(current.body, movement_tick_id=8,
@@ -775,7 +779,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         session.start_goal(
             "d064-ground-direct-goal",
             1,
-            _goal(7.5),
+            _goal(4.5),
             current,
             planning_policy=(
                 GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND
@@ -831,9 +835,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         )
         session = NavigationSession(
             "d064-moving-direct",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -871,9 +873,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         ledger = InputApplicationLedger()
         session = NavigationSession(
             "d064-revision-information",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(hold_first=True),
             clock_ns=lambda: 1_000_000_000,
         )
@@ -924,9 +924,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 68, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-completed-incumbent-missing-revision",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -948,7 +946,8 @@ class D064GroundDirectSessionTests(unittest.TestCase):
                 "d064-completed-incumbent-goal", 2, _goal(10.5),
             ))
             missing = session.report.missing_cells
-            self.assertEqual(len(missing), 30)
+            self.assertEqual(len(missing), 24)
+            self.assertTrue(all(position[1] >= -61 for position in missing))
 
             old_terminal = frame(
                 world, 69, (.5, -60.0, 6.5),
@@ -1047,9 +1046,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         current = frame(world, 68, (.5, -60.0, 1.5))
         session = NavigationSession(
             "d064-satisfied-idle-missing-revision",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
@@ -1176,9 +1173,7 @@ class D064GroundDirectSessionTests(unittest.TestCase):
         ledger = InputApplicationLedger()
         session = NavigationSession(
             "d064-selected-successor",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(hold_first=True),
             clock_ns=lambda: 1_000_000_000,
         )

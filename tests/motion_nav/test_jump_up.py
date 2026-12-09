@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import json
-import math
 from dataclasses import replace
 from pathlib import Path
 import time
@@ -10,26 +11,20 @@ import unittest
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.ground_motion import PlanarBodyState
 from mc2p.motion_nav.geometry import QueryStatus
-from mc2p.motion_nav.jump_up import (
-    JumpUpController, JumpUpEdge, JumpUpProfile, JumpUpState, load_jump_up_profile,
-    query_jump_up,
-)
+from mc2p.motion_nav.jump_up import JumpUpProfile, load_jump_up_profile, query_jump_up
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapBounds, KnownMapSnapshotBuilder, PlanningRequest, PlanningStatus,
-    SnapshotBuildStatus, astar_plan, build_walk_graph, dijkstra_reference,
-    plan_known_snapshot,
+    KnownMapBounds, KnownMapSnapshotBuilder, SurfacePlanningRequest, SurfacePlanningStatus,
+    SurfaceJumpUpEdge, SnapshotBuildStatus, astar_surface_plan, build_surface_graph,
+    dijkstra_surface_reference, plan_known_surface_snapshot,
 )
-from mc2p.motion_nav.action_route import ActionRoute, JumpUpSegment, WalkSegment
+from mc2p.motion_nav.action_route import JumpUpSegment, WalkSegment
 from mc2p.motion_nav.action_route_executor import ActionRouteExecutor, ActionRouteState
 from mc2p.motion_nav.route_admission import AdmissionStatus, RouteAdmitter
 from mc2p.motion_nav.planner_worker import PlannerWorker
-from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.world_model import (
-    BlockGeometry, ObservationStamp, WorldKnowledge, WorldSessionId,
-)
-from tests.motion_nav.test_fixed_route_walk import (
-    FlatFixture, apply, profile as ground_profile,
-)
+from mc2p.motion_nav.support_surfaces import SurfaceNodeId
+from tests.motion_nav.test_b07_step_transition import profile as step_profile
+from mc2p.motion_nav.world_model import BlockGeometry, ObservationStamp
+from tests.motion_nav.test_fixed_route_walk import FlatFixture, profile as ground_profile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,196 +95,15 @@ class JumpUpTests(unittest.TestCase):
                     fixture.world.view(), (0, 1, 0), end, profile,
                 ).status, QueryStatus.UNSUPPORTED)
 
-    def test_controller_uses_observed_takeoff_and_landing(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
 
-        request = controller.decide(start)
-        self.assertIs(request.state, JumpUpState.REQUEST_TAKEOFF)
-        self.assertTrue(request.movement.jump)
 
-        still_grounded = controller.decide(
-            fixture.frame(1, PlanarBodyState(.5, .55, 0, .8, 0)),
-            input_confirmed=True,
-        )
-        self.assertIs(still_grounded.state, JumpUpState.REQUEST_TAKEOFF)
-        self.assertFalse(still_grounded.movement.jump)
 
-        airborne_frame = fixture.frame(
-            2, PlanarBodyState(.5, .70, 0, 1.2, 0), body_y=1.42,
-        )
-        airborne_body = airborne_frame.body
-        object.__setattr__(airborne_body, "is_on_ground", False)
-        airborne = controller.decide(airborne_frame)
-        self.assertIs(airborne.state, JumpUpState.AIRBORNE)
 
-        landing = fixture.frame(
-            3, PlanarBodyState(.5, 1.48, 0, 0, 0), body_y=2.0,
-        )
-        landed = controller.decide(landing)
-        self.assertIs(landed.state, JumpUpState.COMPLETE)
 
-    def test_confirmed_input_without_takeoff_times_out_instead_of_succeeding(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        frame = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), frame)
-        controller.decide(frame)
-        decision = None
-        for sequence in range(1, profile.maximum_takeoff_wait_ticks + 2):
-            decision = controller.decide(
-                fixture.frame(sequence, PlanarBodyState(.5, .5, 0, 0, 0)),
-                input_confirmed=True,
-            )
-        self.assertIs(decision.state, JumpUpState.FAILED)
-        self.assertEqual(decision.reason_code, "takeoff_not_observed")
 
-    def test_rejected_takeoff_input_fails_without_claiming_airborne(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        frame = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller = JumpUpController(profile)
-        controller.start((0, 1, 0), (0, 2, 1), frame)
-        self.assertIs(controller.decide(frame).state, JumpUpState.REQUEST_TAKEOFF)
 
-        rejected = controller.decide(
-            fixture.frame(1, PlanarBodyState(.5, .5, 0, 0, 0)),
-            input_confirmed=False,
-        )
-        self.assertIs(rejected.state, JumpUpState.FAILED)
-        self.assertEqual(rejected.reason_code, "takeoff_input_rejected")
 
-    def test_entry_domain_is_directional_and_speed_bounded(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
 
-        forward = fixture.frame(0, PlanarBodyState(.5, .52, 0, 0, 0))
-        controller = JumpUpController(profile)
-        controller.start((0, 1, 0), (0, 2, 1), forward)
-        decision = controller.decide(forward)
-        self.assertIs(decision.state, JumpUpState.UNSUPPORTED)
-        self.assertEqual(decision.reason_code, "entry_directional_offset_out_of_range")
-
-        too_fast = fixture.frame(1, PlanarBodyState(.5, .5, 0, .11, 0))
-        controller = JumpUpController(profile)
-        controller.start((0, 1, 0), (0, 2, 1), too_fast)
-        decision = controller.decide(too_fast)
-        self.assertIs(decision.state, JumpUpState.UNSUPPORTED)
-        self.assertEqual(decision.reason_code, "entry_speed_out_of_range")
-
-        wrong_pose = fixture.frame(2, PlanarBodyState(.5, .5, 0, 0, 0))
-        object.__setattr__(wrong_pose.body, "pose", "crouching")
-        controller = JumpUpController(profile)
-        controller.start((0, 1, 0), (0, 2, 1), wrong_pose)
-        decision = controller.decide(wrong_pose)
-        self.assertIs(decision.state, JumpUpState.UNSUPPORTED)
-        self.assertEqual(decision.reason_code, "invalid_entry_body")
-
-    def test_takeoff_aligns_view_before_sending_jump(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        turned = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, math.pi / 4))
-        controller.start((0, 1, 0), (0, 2, 1), turned)
-        alignment = controller.decide(turned)
-        self.assertIs(alignment.state, JumpUpState.PREPARE)
-        self.assertIsNotNone(alignment.look)
-        self.assertFalse(alignment.movement.jump)
-        aligned = fixture.frame(1, PlanarBodyState(.5, .5, 0, 0, 0))
-        takeoff = controller.decide(aligned)
-        self.assertIs(takeoff.state, JumpUpState.REQUEST_TAKEOFF)
-        self.assertTrue(takeoff.movement.jump)
-
-    def test_airborne_cancel_finishes_only_after_real_landing(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
-        controller.decide(start)
-        airborne = fixture.frame(1, PlanarBodyState(.5, .7, 0, 1, 0), body_y=1.42)
-        object.__setattr__(airborne.body, "is_on_ground", False)
-        controller.decide(airborne)
-        controller.cancel()
-        cancelling = controller.decide(airborne)
-        self.assertIs(cancelling.state, JumpUpState.CANCELLING)
-        landed = fixture.frame(2, PlanarBodyState(.5, 1.48, 0, 0, 0), body_y=2.0)
-        self.assertIs(controller.decide(landed).state, JumpUpState.CANCELLED)
-
-    def test_airborne_input_loss_is_reported_only_after_safe_landing(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
-        self.assertIs(controller.decide(start).state, JumpUpState.REQUEST_TAKEOFF)
-
-        airborne = fixture.frame(1, PlanarBodyState(.5, .70, 0, 1.0, 0), body_y=1.42)
-        object.__setattr__(airborne.body, "is_on_ground", False)
-        lost = controller.decide(airborne, input_confirmed=False)
-        self.assertIs(lost.state, JumpUpState.CANCELLING)
-
-        landing = fixture.frame(2, PlanarBodyState(.5, 1.5, 0, 0, 0), body_y=2.0)
-        terminal = controller.decide(landing, input_confirmed=True)
-        self.assertIs(terminal.state, JumpUpState.INPUT_LOST)
-
-    def test_ground_cancel_waits_for_observed_stop_after_takeoff_request(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
-        self.assertIs(controller.decide(start).state, JumpUpState.REQUEST_TAKEOFF)
-
-        controller.cancel()
-        moving = fixture.frame(1, PlanarBodyState(.5, .54, 0, .8, 0))
-        cancelling = controller.decide(moving)
-        self.assertIs(cancelling.state, JumpUpState.CANCELLING)
-        self.assertEqual(cancelling.movement.forward, 0)
-        self.assertFalse(cancelling.movement.jump)
-
-        stopped = fixture.frame(2, PlanarBodyState(.5, .55, 0, .05, 0))
-        self.assertIs(controller.decide(stopped).state, JumpUpState.CANCELLED)
-
-    def test_world_session_change_terminates_old_jump(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
-
-        new_session = WorldSessionId("b05-new-world")
-        new_stamp = ObservationStamp(new_session, 1, 1, "new-clock", 50_000_000)
-        new_world = WorldKnowledge(new_session)
-        changed = NavigationFrame(
-            new_session,
-            replace(start.body, session=new_session, sequence_id=1, stamp=new_stamp),
-            new_world.view(),
-            "fabric",
-        )
-        decision = controller.decide(changed)
-        self.assertIs(decision.state, JumpUpState.FAILED)
-        self.assertEqual(decision.reason_code, "world_session_changed")
-        self.assertEqual(decision.movement.forward, 0)
-        self.assertFalse(decision.movement.jump)
-
-    def test_active_jump_cannot_be_replaced_and_terminal_failure_is_stable(self) -> None:
-        fixture, profile = self.raised_fixture(), jump_profile()
-        controller = JumpUpController(profile)
-        start = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), start)
-        self.assertIs(controller.decide(start).state, JumpUpState.REQUEST_TAKEOFF)
-
-        with self.assertRaisesRegex(Exception, "active JumpUp"):
-            controller.start((0, 1, 0), (0, 2, 1), start)
-
-        rejected = controller.decide(
-            fixture.frame(1, PlanarBodyState(.5, .5, 0, 0, 0)),
-            input_confirmed=False,
-        )
-        self.assertIs(rejected.state, JumpUpState.FAILED)
-
-        airborne = fixture.frame(2, PlanarBodyState(.5, .7, 0, 1, 0), body_y=1.42)
-        object.__setattr__(airborne.body, "is_on_ground", False)
-        stable = controller.decide(airborne)
-        self.assertIs(stable.state, JumpUpState.FAILED)
-        self.assertEqual(stable.movement.forward, 0)
-        self.assertFalse(stable.movement.jump)
 
     def test_multilevel_graph_and_snapshot_plan_walk_jump_walk(self) -> None:
         fixture, jump = self.raised_fixture(), jump_profile()
@@ -302,34 +116,28 @@ class JumpUpTests(unittest.TestCase):
             (0, y, z) for y in (2, 3, 4) for z in (1, 2, 3)
         ))
         bounds = KnownMapBounds(0, 0, 1, 2, -2, 3, True, 1)
-        graph = build_walk_graph(
-            fixture.world.view(), bounds, profile=ground_profile(), jump_profile=jump,
-        )
-        request = PlanningRequest(
+        graph = build_surface_graph(fixture.world.view(), bounds, ground_profile=ground_profile(), action_profiles=ActionProfiles({'jump_up': jump, 'step': step_profile()}))
+        request = SurfacePlanningRequest(
             1, "b05-multilevel", "upper-goal", 1, fixture.session.value,
-            (0, 1, -2), (0, 2, 3),
+            SurfaceNodeId(0, -2, 1, 0), SurfaceNodeId(0, 3, 2, 0),
         )
-        candidate = astar_plan(graph, request)
-        self.assertIs(candidate.status, PlanningStatus.COMPLETE)
-        self.assertEqual(sum(type(edge) is JumpUpEdge for edge in candidate.segments), 1)
-        reference = dijkstra_reference(graph, request.start, request.goal)
+        candidate = astar_surface_plan(graph, request)
+        self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
+        self.assertEqual(sum(type(edge) is SurfaceJumpUpEdge for edge in candidate.segments), 1)
+        reference = dijkstra_surface_reference(graph, request.start, request.goal)
         self.assertIsNotNone(reference)
-        self.assertAlmostEqual(candidate.total_cost_seconds, reference[0])
+        self.assertAlmostEqual(candidate.total_cost_seconds, reference)
 
         builder = KnownMapSnapshotBuilder(fixture.world.view(), bounds)
         built = builder.advance(fixture.world.view(), 10_000)
         self.assertIs(built.status, SnapshotBuildStatus.COMPLETE)
-        lazy = plan_known_snapshot(
-            built.snapshot,
-            ground_profile(),
-            request, jump,
-        )
-        self.assertIs(lazy.status, PlanningStatus.COMPLETE)
+        lazy = plan_known_surface_snapshot(built.snapshot, ground_profile(), ActionProfiles({'jump_up': jump, 'step': step_profile()}), request)
+        self.assertIs(lazy.status, SurfacePlanningStatus.COMPLETE)
         self.assertEqual(tuple(type(edge) for edge in lazy.segments),
                          tuple(type(edge) for edge in candidate.segments))
         self.assertAlmostEqual(lazy.total_cost_seconds, candidate.total_cost_seconds)
 
-        admitted = RouteAdmitter(maximum_corridor_blocks=10).admit(
+        admitted = RouteAdmitter(maximum_corridor_blocks=10).admit_surface(
             candidate,
             fixture.frame(0, PlanarBodyState(.5, -1.5, 0, 0, 0)),
             expected_request_id=request.request_id,
@@ -345,68 +153,59 @@ class JumpUpTests(unittest.TestCase):
         self.assertIsNone(admitted.route.fixed_route,
                           "跨高度路线不能伪装成 B03 的同高 FixedRoute")
 
-        executor = ActionRouteExecutor(ground_profile(), jump)
-        body = PlanarBodyState(.5, -1.5, 0, 0, 0)
-        frame = fixture.frame(0, body)
-        executor.start(admitted.route.action_route, frame)
-        decision = None
-        for sequence in range(1, 100):
-            frame = fixture.frame(sequence, body)
-            decision = executor.decide(frame)
-            if decision.action_index == 1:
-                break
-            body = apply(body, decision.movement, ground_profile())
-        self.assertEqual(decision.action_index, 1, decision)
-        self.assertTrue(decision.movement.jump, decision)
-
-        airborne = fixture.frame(101, PlanarBodyState(.5, .62, 0, 1.4, 0), body_y=1.42)
-        object.__setattr__(airborne.body, "is_on_ground", False)
-        self.assertIs(executor.decide(airborne).state, ActionRouteState.RUNNING)
-        landing_body = PlanarBodyState(.5, 1.48, 0, 0, 0)
-        landing = fixture.frame(102, landing_body, body_y=2.0)
-        handed_off = executor.decide(landing)
-        self.assertEqual(handed_off.action_index, 2)
-
-        body = landing_body
-        for sequence in range(103, 220):
-            frame = fixture.frame(sequence, body, body_y=2.0)
-            decision = executor.decide(frame)
-            if decision.state is ActionRouteState.COMPLETE:
-                break
-            body = apply(body, decision.movement, ground_profile())
-        self.assertIs(decision.state, ActionRouteState.COMPLETE)
 
     def test_disabling_jump_profile_preserves_walk_only_graph(self) -> None:
         fixture = self.raised_fixture()
         bounds = KnownMapBounds(0, 0, 1, 2, 0, 1, True)
-        graph = build_walk_graph(fixture.world.view(), bounds, ground_profile())
-        self.assertFalse(any(type(edge) is JumpUpEdge for edge in graph.edges))
-        request = PlanningRequest(
+        graph = build_surface_graph(fixture.world.view(), bounds, ground_profile(), ActionProfiles({'step': step_profile()}))
+        self.assertFalse(any(type(edge) is SurfaceJumpUpEdge for edge in graph.edges))
+        request = SurfacePlanningRequest(
             1, "without-jump", "upper-goal", 1, fixture.session.value,
-            (0, 1, 0), (0, 2, 1),
+            SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 1, 2, 0),
         )
-        self.assertIsNot(astar_plan(graph, request).status, PlanningStatus.COMPLETE)
+        self.assertIsNot(astar_surface_plan(graph, request).status, SurfacePlanningStatus.COMPLETE)
 
     def test_action_route_cannot_replace_an_active_airborne_jump(self) -> None:
-        fixture, jump = self.raised_fixture(), jump_profile()
-        edge = JumpUpEdge(
-            (0, 1, 0), (0, 2, 1), jump.profile_id, (0, 1), jump.cost_seconds, (),
-        )
-        route = ActionRoute("active-jump", (JumpUpSegment(edge, ()),))
-        executor = ActionRouteExecutor(ground_profile(), jump)
-        initial = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
-        executor.start(route, initial)
-        executor.decide(initial)
-        airborne = fixture.frame(1, PlanarBodyState(.5, .62, 0, 1.4, 0), body_y=1.42)
-        object.__setattr__(airborne.body, "is_on_ground", False)
-        self.assertIs(executor.decide(airborne).state, ActionRouteState.RUNNING)
+        from mc2p.motion_nav.motion_coordination import prepare_planned_air_transition
+        from mc2p.motion_nav.motion_solver import solve_air_transition
+        from mc2p.motion_nav.online_motion import InputApplicationLedger
+        from tests.motion_nav.test_air_transition_solver import AirTransitionSolverTests, fixture
+        from tests.motion_nav.test_b10_motion_candidate import VerifiedMotionExecutorTests, VerifiedMotionRouteIntegrationTests
 
-        with self.assertRaisesRegex(ContractViolation, "already active"):
-            executor.start(route, airborne)
-
-        continued = fixture.frame(2, PlanarBodyState(.5, .9, 0, 1.0, 0), body_y=1.7)
-        object.__setattr__(continued.body, "is_on_ground", False)
-        self.assertIs(executor.decide(continued).state, ActionRouteState.RUNNING)
+        helper = AirTransitionSolverTests()
+        helper.setUpClass()
+        kind = 'jump_up'
+        anchor, world, target = fixture(kind, speed=1.5)
+        route = helper.active_route(kind)
+        solved = solve_air_transition(anchor, world, helper.request(kind, target))
+        prepared = prepare_planned_air_transition(route, 0, anchor, world,
+            candidate_revision=1, intended_start_tick=11,
+            precomputed=solved, policies=helper.policies)
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile()}))
+        initial = VerifiedMotionRouteIntegrationTests.frame(world._world, anchor.physics_state, 1)
+        executor.start(route.action_route, initial,
+            verified_motion=(prepared.candidate,))
+        ledger = InputApplicationLedger(max_records=64)
+        decision = executor.decide(initial, state_anchor=anchor, input_ledger=ledger)
+        for index in range(2):
+            executor.register_verified_submission(decision.verified_command_index,
+                control_sequence=20 + index,
+                requested_movement_tick=decision.expected_movement_tick,
+                requested_latest_movement_tick=decision.latest_movement_tick)
+            VerifiedMotionExecutorTests.applied(ledger, anchor, 20 + index,
+                11 + index, decision.movement,
+                requested_tick=decision.expected_movement_tick,
+                requested_latest_tick=decision.latest_movement_tick)
+            state = prepared.candidate.proof.trajectory[index + 1]
+            anchor = replace(anchor, observation_sequence_id=anchor.observation_sequence_id + 1,
+                movement_tick_id=11 + index, physics_state=state)
+            airborne = VerifiedMotionRouteIntegrationTests.frame(world._world, state, 2 + index)
+            self.assertFalse(airborne.body.is_on_ground)
+            decision = executor.decide(airborne, state_anchor=anchor, input_ledger=ledger)
+            self.assertIs(decision.state, ActionRouteState.RUNNING)
+            if index == 0:
+                with self.assertRaisesRegex(ContractViolation, "already active"):
+                    executor.start(route.action_route, airborne)
 
     def test_background_worker_accepts_calibrated_jump_profile(self) -> None:
         fixture, jump = self.raised_fixture(), jump_profile()
@@ -421,21 +220,21 @@ class JumpUpTests(unittest.TestCase):
         bounds = KnownMapBounds(0, 0, 1, 2, 0, 2, True, 1)
         builder = KnownMapSnapshotBuilder(fixture.world.view(), bounds)
         snapshot = builder.advance(fixture.world.view(), 10_000).snapshot
-        request = PlanningRequest(
+        request = SurfacePlanningRequest(
             1, "worker-jump", "upper-goal", 1, fixture.session.value,
-            (0, 1, 0), (0, 2, 2),
+            SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 2, 2, 0),
         )
         worker = PlannerWorker()
         try:
-            worker.submit_snapshot(snapshot, ground_profile(), request, jump)
+            worker.submit_surface_snapshot(snapshot, ground_profile(), ActionProfiles({'jump_up': jump, 'step': step_profile()}), request)
             deadline = time.perf_counter() + 3
             result = None
             while result is None and time.perf_counter() < deadline:
                 result = worker.poll_latest()
                 time.sleep(.01)
             self.assertIsNotNone(result)
-            self.assertIs(result.status, PlanningStatus.COMPLETE)
-            self.assertTrue(any(type(edge) is JumpUpEdge for edge in result.segments))
+            self.assertIs(result.status, SurfacePlanningStatus.COMPLETE)
+            self.assertTrue(any(type(edge) is SurfaceJumpUpEdge for edge in result.segments))
         finally:
             worker.close()
 

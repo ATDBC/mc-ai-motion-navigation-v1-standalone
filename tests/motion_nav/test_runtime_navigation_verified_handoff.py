@@ -1,6 +1,8 @@
 """Runtime bridge keeps verified motion owned through incomplete evidence."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import threading
 import time
@@ -241,7 +243,7 @@ class RuntimeDecisionWindowTests(unittest.TestCase):
             "reset-window", "episode-verified-runtime", "test", 1, 2_000_000_000,
         ))
         session = NavigationSession(
-            "decision-window", NavigationSessionProfiles(ordinary_profile(), jump_profile(), step_profile()),
+            "decision-window", NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(), clock_ns=lambda: clock[0],
         )
         session.bind_source(runtime.register_ordered_source("decision-window"))
@@ -280,8 +282,11 @@ class RuntimeDecisionWindowTests(unittest.TestCase):
             self.propose(session, self.decision(expected_movement_tick=None, latest_movement_tick=None))
 
     def test_invalid_start_window_order_width_and_endpoint_types_are_rejected(self):
+        from mc2p.motion_nav.motion_solver import SAFE_ACTION_START_TICKS
         _, _, _, session = self.session_fixture()
-        for endpoints in ((12, 11), (11, 13), (True, 12), (11, 12.0), (-1, 0)):
+        # D139 permits W proved starts; W+1 is still outside the contract.
+        for endpoints in ((12, 11), (11, 11 + SAFE_ACTION_START_TICKS),
+                          (True, 12), (11, 12.0), (-1, 0)):
             with self.subTest(endpoints=endpoints), self.assertRaises(ContractViolation):
                 self.propose(session, self.decision(
                     expected_movement_tick=endpoints[0], latest_movement_tick=endpoints[1],
@@ -372,7 +377,7 @@ class RuntimeVerifiedMotionHandoffTests(unittest.TestCase):
             try:
                 self.assertTrue(reached.wait(5.), "the original receiver did not receive the process result")
                 self.assertTrue(waiting.wait(2.), "fixture advanced ticks before waiting for receiver publication")
-                self.assertEqual(backends[0].movement_tick, 3)
+                self.assertEqual(backends[0].movement_tick, 2)
                 self.assertEqual(publications, [])
             finally:
                 resume.set()
@@ -390,8 +395,8 @@ class RuntimeVerifiedMotionHandoffTests(unittest.TestCase):
         self.assertTrue(all(source is inbox and published is result
                             for source, _, result, published in publications))
         self.assertEqual([(tick, window.earliest_start_tick, window.latest_start_tick)
-                          for accepted, tick, window in grants if accepted], [(3, 4, 5)])
-        self.assertEqual(backend.movement_tick, 5)
+                          for accepted, tick, window in grants if accepted], [(2, 3, 4)])
+        self.assertEqual(backend.movement_tick, 4)
 
     def _running_gap(
         self, *, change_landing_on_jump=False,
@@ -414,21 +419,21 @@ class RuntimeVerifiedMotionHandoffTests(unittest.TestCase):
             10_000_000_000,
         ))
         self.assertTrue(reset.succeeded)
-        profiles = NavigationSessionProfiles(
-            replace(
+        profiles = NavigationSessionProfiles(replace(
                 ordinary_profile(),
                 support_materials=frozenset({"minecraft:grass_block"}),
-            ),
-            jump_profile(), step_profile(),
-            air=(air_profile(MovementMode.JUMP_GAP),),
-        )
+            ), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         session = _AnchorInjectionSession(
             "runtime-gap-session", profiles,
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: clock[0],
         )
         driver = RuntimeNavigationDriver(runtime, session, clock_ns=lambda: clock[0])
-        driver.start("runtime-gap-goal", 1, _goal((.5, 64.0, 2.5)), clock[0])
+        # D139: the motion worker now starts with planning, so the fixture
+        # worker class must already be in place when the driver starts.
+        with patch("mc2p.motion_nav.navigation_session.MotionSolverWorker",
+                   fixture_worker_type):
+            driver.start("runtime-gap-goal", 1, _goal((.5, 64.0, 2.5)), clock[0])
         # This setup verifies body ownership, not operating-system scheduling.
         # Solve in the real process, but expose each result on the next
         # simulated frame. Dedicated delivery tests inject client-tick delays.
@@ -549,7 +554,7 @@ class RuntimeVerifiedMotionHandoffTests(unittest.TestCase):
         self.assertEqual(recovered.decision.action.movement, MovementV1())
         self.assertEqual(
             session.report.reason,
-            "coast_to_verified_landing",
+            "retain_landing_responsibility",
         )
 
     def test_formal_driver_converts_internal_contract_error_to_safe_stop(self):

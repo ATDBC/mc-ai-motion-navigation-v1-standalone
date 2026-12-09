@@ -1,0 +1,241 @@
+{
+  "schema_version": "mc2p.air-motion-profiles.v1",
+  "scope": {
+    "environment_id": "fabric-1_21-motion-v1",
+    "minecraft_version": "1.21",
+    "tick_seconds": 0.05,
+    "ground_model_id": "ordinary-ground-v1"
+  },
+  "profiles": [
+    {
+      "profile_id": "fabric-1_21-ordinary-long-jump-2-gap-t106-v1",
+      "mode": "jump_gap",
+      "horizontal_cells": 3,
+      "target_height_delta_blocks": 0.0,
+      "sprint_input": true,
+      "minimum_food_points": 7,
+      "entry": {
+        "minimum_horizontal_speed_blocks_per_second": 0.0,
+        "maximum_horizontal_speed_blocks_per_second": 2.3571808349975534,
+        "center_tolerance_blocks": 0.14422205101855956,
+        "maximum_forward_offset_blocks": 0.12,
+        "maximum_backward_offset_blocks": 0.12,
+        "maximum_lateral_offset_blocks": 0.08,
+        "maximum_yaw_error_degrees": 0.9999999999999885
+      },
+      "trajectory": {
+        "horizontal_safety_margin_blocks": 0.01,
+        "reference_positions": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.4200000000000017,
+            0.32740001296454746
+          ],
+          [
+            0.0,
+            0.7532000064849882,
+            0.5316404202768406
+          ],
+          [
+            0.0,
+            1.0013360176696864,
+            0.7429791911646775
+          ],
+          [
+            0.0,
+            1.16610931183763,
+            0.9607774729062593
+          ],
+          [
+            0.0,
+            1.249187141739128,
+            1.184453909524749
+          ],
+          [
+            0.0,
+            1.252203415101306,
+            1.413479467081225
+          ],
+          [
+            0.0,
+            1.1767593615278855,
+            1.6473727246912682
+          ],
+          [
+            0.0,
+            1.0244241860610828,
+            1.8856955893500578
+          ],
+          [
+            0.0,
+            0.796735709672177,
+            2.1280493964232066
+          ],
+          [
+            0.0,
+            0.4952009969423443,
+            2.374071361093422
+          ],
+          [
+            0.0,
+            0.12129697118992055,
+            2.6234313491769683
+          ],
+          [
+            0.0,
+            0.0,
+            2.8758289385666456
+          ],
+          [
+            0.0,
+            0.0,
+            3.2035107539853263
+          ]
+        ]
+      },
+      "landing": {
+        "horizontal_radius_blocks": 1.2000000000000002,
+        "level_tolerance_blocks": 0.1,
+        "maximum_exit_speed_blocks_per_second": 3.827305007846129,
+        "recovery_forward_blocks": 0.0
+      },
+      "maximum_fall_distance_blocks": 0.0,
+      "cost_seconds": 0.65,
+      "validation": {
+        "status": "production_solver_domain_samples_passed",
+        "samples": 1080,
+        "reference_sample_id": 27,
+        "source": ".tmp/codex-T106/profile-v2/rebuild_profile.py",
+        "evidence": ".tmp/codex-T106/profile-v2/full-01",
+        "entry_domain": "four cardinal directions; five production WALK states including center rest; 3x3 positions; -declared/0/+declared heading; stopping and straight WALK exits",
+        "geometry": "LONG_JUMP_SPEC.solve_geometry, landing block plus one forward block, shrink actual body half-width",
+        "heading_source": "motion_solver._HEADING_TOLERANCE_RADIANS; common boundary rounded inward, see metadata"
+      }
+    },
+    {
+      "profile_id": "fabric-1_21-ordinary-long-jump-3-gap-t106-v1",
+      "mode": "jump_gap",
+      "horizontal_cells": 4,
+      "target_height_delta_blocks": 0.0,
+      "sprint_input": true,
+      "minimum_food_points": 7,
+      "entry": {
+        "minimum_horizontal_speed_blocks_per_second": 0.0,
+        "maximum_horizontal_speed_blocks_per_second": 2.3571808349975534,
+        "center_tolerance_blocks": 0.14422205101855956,
+        "maximum_forward_offset_blocks": 0.12,
+        "maximum_backward_offset_blocks": 0.12,
+        "maximum_lateral_offset_blocks": 0.08,
+        "maximum_yaw_error_degrees": 0.9999999999999885
+      },
+      "trajectory": {
+        "horizontal_safety_margin_blocks": 0.01,
+        "reference_positions": [
+          [
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.1274000129645474
+          ],
+          [
+            0.0,
+            0.0,
+            0.32436043300773776
+          ],
+          [
+            0.0,
+            0.4200000000000017,
+            0.7593008353158672
+          ],
+          [
+            0.0,
+            0.7532000064849882,
+            1.022258295209756
+          ],
+          [
+            0.0,
+            1.0013360176696864,
+            1.287029583946845
+          ],
+          [
+            0.0,
+            1.16610931183763,
+            1.5534514569312465
+          ],
+          [
+            0.0,
+            1.249187141739128,
+            1.821375361580702
+          ],
+          [
+            0.0,
+            1.252203415101306,
+            2.0906661150453565
+          ],
+          [
+            0.0,
+            1.1767593615278855,
+            2.3612007009318425
+          ],
+          [
+            0.0,
+            1.0244241860610828,
+            2.632867174322195
+          ],
+          [
+            0.0,
+            0.796735709672177,
+            2.9055636653410657
+          ],
+          [
+            0.0,
+            0.4952009969423443,
+            3.1791974724018885
+          ],
+          [
+            0.0,
+            0.12129697118992055,
+            3.4536842370608873
+          ],
+          [
+            0.0,
+            0.0,
+            3.7289471931342266
+          ],
+          [
+            0.0,
+            0.0,
+            4.077436492235039
+          ]
+        ]
+      },
+      "landing": {
+        "horizontal_radius_blocks": 1.2000000000000002,
+        "level_tolerance_blocks": 0.1,
+        "maximum_exit_speed_blocks_per_second": 3.8612214764630264,
+        "recovery_forward_blocks": 0.0
+      },
+      "maximum_fall_distance_blocks": 0.0,
+      "cost_seconds": 0.75,
+      "validation": {
+        "status": "production_solver_domain_samples_passed",
+        "samples": 1080,
+        "reference_sample_id": 1107,
+        "source": ".tmp/codex-T106/profile-v2/rebuild_profile.py",
+        "evidence": ".tmp/codex-T106/profile-v2/full-01",
+        "entry_domain": "four cardinal directions; five production WALK states including center rest; 3x3 positions; -declared/0/+declared heading; stopping and straight WALK exits",
+        "geometry": "LONG_JUMP_SPEC.solve_geometry, landing block plus one forward block, shrink actual body half-width",
+        "heading_source": "motion_solver._HEADING_TOLERANCE_RADIANS; common boundary rounded inward, see metadata"
+      }
+    }
+  ]
+}

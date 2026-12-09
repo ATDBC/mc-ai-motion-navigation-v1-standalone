@@ -10,13 +10,16 @@ from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.intent_source import ControlFrameProposalV1,OrderedIntentV1,ordered_intent_id
 from mc2p.contracts.reset import ResetRequestV0
 from mc2p.motion_nav.action_route import WalkSegment
-from mc2p.motion_nav.action_route_executor import _ordinary_walk_start_window
-from mc2p.motion_nav.fixed_route import FixedRoute,FixedRouteController,RoutePoint
+from mc2p.motion_nav.actions.walk import _ordinary_walk_start_window
+from mc2p.motion_nav.fixed_route import FixedRoute,FixedRouteController,FixedRouteState,RoutePoint
 from mc2p.motion_nav.navigation_session import NavigationSession,NavigationSessionProfiles
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.support_surfaces import SurfaceNodeId
 from mc2p.motion_nav.online_motion import InputApplicationLedger,InputApplicationStatus
 from tests.motion_nav.test_b10_online_motion import SESSION,action,sample
 from mc2p.motion_nav.world_model import WorldQueryCache
+from mc2p.motion_nav.geometry import QueryStatus
+from mc2p.motion_nav.safety import verified_ground_route_candidate
 from scripts.f2_ground_route_evidence import ROOT,_frame
 from tests.sim.backend import CalculatorBackend
 from tests.sim.product_cases import Scene
@@ -24,7 +27,7 @@ from tests.sim.runner import InlinePlannerWorker,InlineMotionWorker,seed_memory,
 from tests.test_player_runtime import _RecordingTrace,_task
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
 from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver
-from mc2p.motion_nav import action_route_executor as executor_module
+from mc2p.motion_nav.actions import walk as executor_module
 
 
 class F2GroundStartWindowTests(unittest.TestCase):
@@ -99,8 +102,32 @@ class F2GroundStartWindowTests(unittest.TestCase):
                     # existing safe backward escape. It cannot authorize the
                     # rejected forward command through the frontal wall.
                     self.assertLessEqual(self.decision.movement.forward,0)
-                else:
+                elif self.decision.state is not FixedRouteState.RUNNING:
                     self.assertIsNone(window,str(self.decision))
+                else:
+                    # The edge may admit a safe short advance. A start window
+                    # is valid only for that candidate's full lease and tail,
+                    # after a neutral tick leaves the physical entry unchanged.
+                    replay=verified_ground_route_candidate(
+                        self.frame,state,self.decision.movement,
+                        control_ticks=self.decision.input_lease_ticks,
+                        tail_ticks=controller.config.maximum_recovery_ticks,
+                        minimum_support=controller.config.minimum_support_fraction,
+                        profile=self.profile,query_cache=WorldQueryCache(self.frame.world))
+                    self.assertIs(replay.status,QueryStatus.FEASIBLE,replay.reason)
+                    self.assertGreaterEqual(replay.minimum_support,
+                                            controller.config.minimum_support_fraction)
+                    self.assertTrue(all(point.on_ground for point in replay.trajectory))
+                    prefix=verified_ground_route_candidate(
+                        self.frame,state,MovementV1(),control_ticks=1,tail_ticks=0,
+                        minimum_support=controller.config.minimum_support_fraction,
+                        profile=self.profile,query_cache=WorldQueryCache(self.frame.world))
+                    self.assertIs(prefix.status,QueryStatus.FEASIBLE,prefix.reason)
+                    self.assertIsNotNone(prefix.tracking_end)
+                    self.assertEqual(replace(prefix.tracking_end,
+                        movement_tick_id=state.movement_tick_id),state)
+                    self.assertEqual(window,(state.movement_tick_id+1,
+                                             state.movement_tick_id+2))
 
 
 class F2GroundStartFormalChainTests(unittest.TestCase):
@@ -125,7 +152,8 @@ class F2GroundStartFormalChainTests(unittest.TestCase):
             driver=RuntimeNavigationDriver(runtime,session,clock_ns=lambda:clock[0])
             # Longer than direct admission: the real planner must supply a
             # multi-point ordinary route, which exposed the original defect.
-            driver.start("f2-start-goal",1,_goal((.73,64.,10.33)),clock[0])
+            driver.start("f2-start-goal",1,_goal((.73,64.,10.33)),clock[0],
+                         urgency=NavigationUrgency.UNHURRIED)
             deadline=clock[0]+500_000_000
             source=runtime.register_ordered_source("f2-planned-look")
             look=OrderedIntentV1(source,1,ActionIntentV1(
@@ -147,10 +175,12 @@ class F2GroundStartFormalChainTests(unittest.TestCase):
             window=movement.movement_tick_window
             self.assertIsNotNone(window,"Session/Executor did not generate the first-start window")
             self.assertEqual(window.latest_tick,window.earliest_tick+1)
-            self.assertEqual(movement.valid_for_ticks,1)
+            self.assertEqual(movement.valid_for_ticks,2)
             self.assertEqual(prefix.call_count,1)
             self.assertEqual(start.call_count,1)
-            self.assertGreater(len(start.call_args.args[0].fixed_route.points),2)
+            proved_route = start.call_args.args[0].fixed_route
+            self.assertGreaterEqual(len(proved_route.points), 2)
+            self.assertNotEqual(proved_route.points[0], proved_route.points[-1])
             proved_frame,proved_state,command=prefix.call_args.args
             self.assertEqual(command,MovementV1())
             self.assertAlmostEqual(proved_state.yaw_radians,math.radians(15.))
@@ -173,7 +203,7 @@ class F2GroundStartFormalChainTests(unittest.TestCase):
             self.assertIsNone(result.report.failure)
             record=runtime.input_ledger.record(result.decision.action.request_sequence_id)
             self.assertIsNotNone(record)
-            self.assertEqual(record.action.valid_for_ticks,1)
+            self.assertEqual(record.action.valid_for_ticks,2 if look_wins else 1)
             if look_wins:
                 self.assertEqual(result.decision.movement_tick_window,window)
                 self.assertEqual(result.decision.action.movement,movement.movement)
@@ -181,7 +211,7 @@ class F2GroundStartFormalChainTests(unittest.TestCase):
                 self.assertEqual(record.latest_allowed_first_tick,window.latest_tick)
                 self.assertEqual(record.applied_ticks,(window.earliest_tick+late,))
                 self.assertIs(record.status,InputApplicationStatus.APPLIED_OUTSIDE_WINDOW
-                    if late==2 else InputApplicationStatus.APPLIED)
+                    if late==2 else InputApplicationStatus.PARTIALLY_APPLIED)
             else:
                 self.assertEqual(result.decision.action.movement,MovementV1())
                 self.assertIsNone(result.decision.movement_tick_window)

@@ -2,26 +2,41 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+import gc
 import json
+import math
+import os
 from pathlib import Path
 import time
 from typing import Callable, Iterable
 
-from mc2p.contracts.action_v1 import MovementV1
+from mc2p.contracts.action import ActionPriorityV0
+from mc2p.contracts.action_v1 import ActionIntentV1, LookV1, MovementV1
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.common import ContractViolation
+from mc2p.contracts.intent_source import ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id
 from mc2p.contracts.observation import Vec3V0
+from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
+from mc2p.runtime.gc_policy import GcFreezePolicy
+from mc2p.motion_nav.async_work import (
+    AsyncAdmissionDisposition, AsyncWorkIdentity, AsyncWorkKind,
+)
 from mc2p.motion_nav.external_motion import DamageKnockbackDetector
 from mc2p.motion_nav.external_motion_recovery import (
     ExternalMotionRecoveryController, RecoveryDirective,
 )
+from mc2p.motion_nav.known_map_planner import SurfacePlanningStatus, SurfaceRouteCandidate
 from mc2p.motion_nav.navigation_session import (
-    NavigationSession, NavigationSessionProfiles,
+    NavigationSession, NavigationSessionProfiles, NavigationSessionState,
 )
+from mc2p.motion_nav.support_surfaces import SurfaceNodeId
 from mc2p.skills.fixed_melee import CombatTargetV1
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriverState
 from mc2p.skills.moving_melee_driver import MovingMeleeDriver
+from mc2p.skills.interaction_selection import (
+    CapabilityUnavailable, InteractionDependencies, InteractionRequest,
+    InteractionTask, select_interaction,
+)
 from scripts.c1_moving_melee_runtime import (
     PLAYER_START,
     _DIRECTIONS,
@@ -30,10 +45,16 @@ from scripts.c1_moving_melee_runtime import (
     _await_target_motion,
     _distance,
     _latency_summary,
+    _observation_task,
     _read_seed_receipt,
     _refresh_target,
+    record_fixture_wait,
+    release_melee_trial,
 )
 from scripts.control_probe_core import append_jsonl, write_json_atomic
+from scripts.combat_input_timing import (
+    control_frame_monitoring, control_frame_tail_passed,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,8 +180,15 @@ def evaluate_c1c_positive(trial: dict, evidence: dict) -> tuple[str, ...]:
          "damage_transition_missing"),
         (evidence.get("external_motion_events", 0) >= minimum_events,
          "external_motion_event_missing"),
-        (evidence.get("external_recoveries_completed", 0) >= 1,
+        (evidence.get("external_recoveries_completed", 0)
+         + evidence.get("continuous_recoveries_completed", 0) >= 1,
          "recovery_not_completed"),
+        (evidence.get("continuous_recoveries_completed", 0) >= minimum_events,
+         "flat_knockback_recovery_missing"),
+        (evidence.get("flat_knockback_admission_rate") == 1.0, "flat_knockback_admission_lost"),
+        (evidence.get("external_recovery_fallbacks", 0) == 0, "flat_knockback_external_fallback"),
+        (evidence.get("landing_to_effective_move_ticks") == [0] * minimum_events,
+         "flat_knockback_landing_movement_delayed"),
         (evidence.get("maximum_recovery_elapsed_ticks", 41) <= 40,
          "recovery_tick_budget_exceeded"),
         (evidence.get("parallel_recovery_owners", 1) == 0,
@@ -192,6 +220,9 @@ def summarize_c1c_trials(rows: Iterable[dict]) -> dict:
         value for row in rows for value in row.get("recovery_response_ms", ())
         if type(value) in {int, float} and value >= 0
     )
+    control_stats = _latency_summary(control_ms)
+    hits = sum(row.get("external_motion_events", 0) for row in positives)
+    admissions = sum(row.get("flat_knockback_admissions", 0) for row in positives)
     return {
         "schema_version": "mc2p.c1-external-motion-summary.v1",
         "planned_trials": len(rows),
@@ -201,19 +232,44 @@ def summarize_c1c_trials(rows: Iterable[dict]) -> dict:
         "negative_passed": sum(row.get("passed") is True for row in negatives),
         "negative_total": len(negatives),
         "fixture_invalid": sum(row.get("fixture_valid") is not True for row in rows),
-        "control_decision_ms": _latency_summary(control_ms),
+        "control_decision_ms": control_stats,
+        **control_frame_monitoring(control_stats),
         "recovery_response_ms": _latency_summary(response_ms),
+        "flat_knockback_admission_rate": admissions / hits if hits else None,
+        "continuous_recoveries_completed":
+            sum(row.get("continuous_recoveries_completed", 0) for row in positives),
+        "external_recoveries_completed":
+            sum(row.get("external_recoveries_completed", 0) for row in positives),
+        "external_recovery_fallbacks":
+            sum(row.get("external_recovery_fallbacks", 0) for row in positives),
+        **{field: _latency_summary(value for row in positives for value in row.get(field, ()))
+           for field in ("landing_to_effective_move_ticks", "hit_frame_ms", "landing_frame_ms")},
+    }
+
+
+def _uses_ledge_fixture(trial: dict) -> bool:
+    return trial["classification"] == "negative" and trial["injection"] not in {
+        "route_deviation_without_damage", "missing_or_regressed_hurt_evidence",
     }
 
 
 def _fixture_commands(trial: dict) -> tuple[str, ...]:
     start, target = trial["start_position"], trial["target_position"]
+    ledge = (
+        "fill -10 98 -10 10 98 -1 minecraft:grass_block replace",
+        "fill -10 99 -10 10 99 -1 minecraft:air replace",
+    ) if _uses_ledge_fixture(trial) else ()
     return (
         "difficulty normal", "time set midnight", "gamerule doDaylightCycle false",
         "gamerule doWeatherCycle false", "gamerule doMobSpawning false", "weather clear",
         "kill @e[type=!minecraft:player]", "kill @e[type=minecraft:item]",
         "fill -10 99 -10 10 99 10 minecraft:grass_block replace",
         "fill -10 100 -10 10 103 10 minecraft:air replace",
+        # D173 step 0: the arena is a 21x21 island; two C1-B positives on
+        # 12-02 ended because a knocked-back zombie fell off the edge.
+        "fill -11 99 -11 11 101 -11 minecraft:stone", "fill -11 99 11 11 101 11 minecraft:stone",
+        "fill -11 99 -10 -11 101 10 minecraft:stone", "fill 11 99 -10 11 101 10 minecraft:stone",
+        *ledge,
         "effect clear MC2PProbe", "attribute MC2PProbe minecraft:generic.max_health base set 20",
         "effect give MC2PProbe minecraft:instant_health 1 10 true",
         # C1-C isolates recovery rather than repeating C1-B's long pursuit
@@ -227,6 +283,46 @@ def _fixture_commands(trial: dict) -> tuple[str, ...]:
     )
 
 
+def _observe_flat_fixture(runtime: PlayerRuntimeV1, trial: dict, deadline_ns: int) -> None:
+    """Observe the space behind the player before the zombie is spawned."""
+    task = _observation_task(trial["trial_id"] + "-flat-survey", deadline_ns)
+    profile = BehaviorProfileV0()
+    request = ObservationRequestV3("navigation_v1")
+    start = Vec3V0(**trial["start_position"])
+    for _ in range(20):
+        runtime.step(task, profile, min(deadline_ns, time.perf_counter_ns() + 3_000_000_000),
+                     observation_request=request)
+        own = runtime.observation.self_state.value
+        if (own is not None and own.is_on_ground and _distance(own.position, start) <= .05
+                and abs((own.yaw_degrees - trial["yaw_degrees"] + 180.) % 360. - 180.) <= 1.):
+            break
+    else:
+        raise RuntimeError("C1-C fixture teleport was not observed before the floor survey")
+    source = runtime.register_ordered_source("c1c-fixture-look")
+    try:
+        for sequence, offset in enumerate(range(45, 361, 45), 1):
+            observation = runtime.observation
+            own = observation.self_state.value
+            yaw_delta = (trial["yaw_degrees"] + offset - own.yaw_degrees + 180.) % 360. - 180.
+            pitch = trial["pitch_degrees"] if offset == 360 else 27.
+            now = time.perf_counter_ns()
+            deadline = min(deadline_ns, now + 3_000_000_000)
+            intent = ActionIntentV1(
+                ordered_intent_id(source, sequence), source.source_id, source.episode_id,
+                observation.sequence_id, ActionPriorityV0.TASK, now, deadline,
+                look=LookV1(yaw_delta, pitch - own.pitch_degrees), valid_for_ticks=1,
+            )
+            result = runtime.control_frame(task, profile, deadline, proposals=(
+                ControlFrameProposalV1((OrderedIntentV1(source, sequence, intent),), request),
+            ))
+            if result.observation is None or result.report.failure is not None:
+                raise RuntimeError(f"C1-C flat fixture observation failed: {result.report}")
+    finally:
+        if runtime.state is RuntimeStateV1.READY:
+            runtime.cancel_source(source.source_id)
+            runtime.unregister_ordered_source(source)
+
+
 def _tick_until(
     driver: MovingMeleeDriver,
     profile: BehaviorProfileV0,
@@ -237,8 +333,18 @@ def _tick_until(
     for _ in range(limit):
         if predicate() or driver.report.terminal or time.perf_counter_ns() >= deadline_ns:
             return predicate()
-        driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 3_000_000_000))
+        result = driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 3_000_000_000))
+        wait_after_fast_poll(result)
     return predicate()
+
+
+def _has_active_route(driver: MovingMeleeDriver) -> bool:
+    session = driver.navigation_session
+    incumbent = session._supervisor.incumbent_route
+    return (incumbent is not None
+            and session.report.state in {NavigationSessionState.PLANNING, NavigationSessionState.EXECUTING}
+            and session._handoff.stop_request is None
+            and not incumbent.executor._cancel_requested and not incumbent.executor._actions_finished)
 
 
 def controlled_attack_due(
@@ -264,15 +370,16 @@ def controlled_attack_due(
             return getattr(report, "state", None) == "pursuing"
         return bool(
             requests_sent == 1
-            and getattr(report, "external_recoveries_completed", 0) >= 1
+            and getattr(report, "external_recoveries_completed", 0)
+                + getattr(report, "continuous_recoveries_completed", 0) >= 1
             and getattr(report, "state", None) != "recovering_external_motion"
+            and getattr(own, "is_on_ground", False)
         )
     raise ValueError("unknown controlled attack stage")
 
 
-def recovery_application_latency_ms(event_client_ns: int, result: object) -> float | None:
-    """Measure application latency entirely on the client JVM monotonic clock."""
-    if type(event_client_ns) is not int or event_client_ns < 0 or result is None:
+def _movement_application(result: object):
+    if result is None:
         return None
     decision = getattr(result, "decision", None)
     backend_result = getattr(result, "backend_result", None)
@@ -280,8 +387,15 @@ def recovery_application_latency_ms(event_client_ns: int, result: object) -> flo
         return None
     request_sequence = decision.action.request_sequence_id
     applications = getattr(backend_result.receipt, "input_applications", ())
-    application = next((item for item in applications
-                        if item.request_sequence_id == request_sequence), None)
+    return next((item for item in applications
+                 if item.request_sequence_id == request_sequence), None)
+
+
+def recovery_application_latency_ms(event_client_ns: int, result: object) -> float | None:
+    """Measure application latency entirely on the client JVM monotonic clock."""
+    if type(event_client_ns) is not int or event_client_ns < 0:
+        return None
+    application = _movement_application(result)
     if application is None or application.sampled_at_jvm_ns < event_client_ns:
         return None
     return (application.sampled_at_jvm_ns - event_client_ns) / 1_000_000
@@ -344,13 +458,149 @@ def _cleanup_trial(
     profile: BehaviorProfileV0,
     trial: dict,
     fixture_writer: Callable[[tuple[str, ...], dict], None],
-) -> None:
+) -> str | None:
     """Release the movement owner and retire the server fixture for every trial."""
     try:
-        if not driver.report.terminal:
-            driver.cancel(profile, "c1c_trial_end")
+        return release_melee_trial(driver, profile, "c1c_trial_end")
     finally:
         fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
+
+
+def _input_timing_window(trial_id: str, start, end, report) -> dict:
+    """Use the held observations, including any final cancellation input."""
+    start_own, end_own = start.self_state.value, end.self_state.value
+    start_tick = None if start_own is None else start_own.movement_tick_id
+    end_tick = None if end_own is None else end_own.movement_tick_id
+    complete = (
+        report.terminal is True
+        and start.episode_id == end.episode_id
+        and type(start_tick) is int and type(end_tick) is int
+        and 0 <= start_tick <= end_tick
+    )
+    return {
+        "trial_id": trial_id,
+        "episode_id": start.episode_id,
+        "start_observation_sequence_id": start.sequence_id,
+        "start_movement_tick": start_tick,
+        "end_observation_sequence_id": end.sequence_id,
+        "end_movement_tick": end_tick,
+        "terminal_state": report.state,
+        "terminal": report.terminal,
+        "status": "complete" if complete else "incomplete_evidence",
+    }
+
+
+def _late_old_plan_negative(
+    runtime: PlayerRuntimeV1,
+    driver: MovingMeleeDriver,
+    trial: dict,
+    profile: BehaviorProfileV0,
+    deadline_ns: int,
+    fixture_writer: Callable[[tuple[str, ...], dict], None],
+) -> tuple[bool, str]:
+    try:
+        if not _tick_until(driver, profile, deadline_ns,
+                           lambda: _has_active_route(driver), limit=12):
+            return False, "late_old_plan_approach_not_active"
+        old_session, old_approach = driver.navigation_session, driver.approach_driver
+        old_source = old_approach.source
+        old_goal_id = old_session.report.goal_id
+        old_goal_revision = old_session.report.goal_revision
+        old_goal = old_approach.goal
+        old_scope = old_session.current_computation_scope
+        frame = old_session.ingest(runtime.observation)
+        coordinator = old_session._ensure_planning_coordinator()
+        request = coordinator.request
+        if request is not None and request.goal_revision == old_goal_revision:
+            request_id, sequence = request.request_id, request.sequence
+            start, goal = request.start, request.goal
+            identity = request.work_identity
+        else:
+            # A ground shortcut can own movement before graph work is queued.
+            # Model a worker receipt from this goal and the still-live old scope.
+            request_id = f"{old_session.session_id}/{old_goal_id}/{old_goal_revision}"
+            sequence = old_goal_revision
+            x, y, z = frame.body.position
+            start = SurfaceNodeId(math.floor(x), math.floor(z), math.floor(y), 0)
+            region = old_goal.region
+            goal = SurfaceNodeId(math.floor((region.min_x + region.max_x) / 2),
+                                 math.floor((region.min_z + region.max_z) / 2),
+                                 math.floor((region.min_y + region.max_y) / 2), 0)
+            identity = None
+        if identity is None:
+            identity = AsyncWorkIdentity(
+                old_scope, coordinator.async_diagnostics.owner_instance_id,
+                AsyncWorkKind.PLANNING, request_id, old_goal_revision,
+            )
+        late_result = SurfaceRouteCandidate(
+            sequence, request_id, old_goal_id, old_goal_revision, frame.session.value,
+            frame.world.geometry_revision, start, goal, SurfacePlanningStatus.TIMEOUT,
+            (), (), None, (), 0, goal_state=old_goal, work_identity=identity,
+        )
+
+        fixture_writer((f"mc2p_c1_strike {trial['trial_id']} negative_setup",), trial)
+        if not _tick_until(driver, profile, deadline_ns,
+                           lambda: driver.recovery_driver is not None):
+            return False, "late_old_plan_recovery_not_reached"
+        recovery_source = driver.recovery_driver.source
+        if (not old_session.body_transfer_pending or old_approach.source is not None
+                or runtime.has_ordered_source(old_source)):
+            return False, "late_old_plan_old_owner_not_retired"
+        if old_session.current_computation_scope == old_scope:
+            return False, "late_old_plan_old_computation_scope_not_retired"
+
+        planner = coordinator._planner
+        poll_available = planner.poll_available
+        poll_override = vars(planner).get("poll_available")
+        planner.poll_available = lambda: (*poll_available(), late_result)
+        try:
+            coordinator._poll_results()
+        finally:
+            if poll_override is None:
+                del planner.poll_available
+            else:
+                planner.poll_available = poll_override
+        admission = coordinator.last_admission
+        if (admission is None or admission.identity != identity
+                or admission.disposition is not AsyncAdmissionDisposition.DISCARDED_LATE):
+            return False, "late_old_plan_async_result_not_discarded"
+        if old_session._supervisor.route is not None or old_session.report.state.value != "stopping":
+            return False, "late_old_plan_reactivated_retired_route"
+        if (old_session.update_goal(old_goal_id, old_goal_revision + 1, old_goal,
+                                    task_id=driver._target.task_id)
+                or old_session.report.goal_revision != old_goal_revision):
+            return False, "late_old_plan_revision_accepted"
+        step_deadline = min(deadline_ns, time.perf_counter_ns() + 3_000_000_000)
+        try:
+            old_session.propose(old_session.ingest(runtime.observation), None, step_deadline,
+                                input_ledger=runtime.input_ledger)
+        except ContractViolation as error:
+            if "body is transferred to successor" not in str(error):
+                return False, f"late_old_plan_unexpected_proposal_error/{error}"
+        else:
+            return False, "late_old_plan_proposal_accepted"
+
+        completed_before = driver.report.external_recoveries_completed
+        result = driver.tick(profile, step_deadline)
+        if result is None or result.decision is None:
+            return False, "late_old_plan_recovery_frame_missing"
+        movement = dict(result.decision.selected_intents).get("movement")
+        if (selected_retired_route(movement, {old_source.source_id})
+                or old_approach.source is not None or old_session._supervisor.route is not None
+                or runtime.has_ordered_source(old_source)):
+            return False, "late_old_plan_retired_owner_reselected"
+        if driver.recovery_driver is not None:
+            if (runtime.ordered_source_stats["active_sources"] != 1
+                    or not runtime.has_ordered_source(recovery_source)
+                    or movement is None or not movement.startswith(recovery_source.source_id + "/")):
+                return False, "late_old_plan_recovery_not_sole_movement_owner"
+        elif (driver.report.external_recoveries_completed != completed_before + 1
+              or driver.navigation_session is old_session):
+            return False, "late_old_plan_recovery_did_not_complete"
+        return True, "late_old_plan_rejected"
+    finally:
+        if not driver.report.terminal:
+            driver.cancel(profile, "negative_late_old_plan_complete")
 
 
 def _run_negative(
@@ -362,6 +612,8 @@ def _run_negative(
     fixture_writer: Callable[[tuple[str, ...], dict], None],
 ) -> tuple[bool, str]:
     injection = trial["injection"]
+    if injection == "late_old_plan":
+        return _late_old_plan_negative(runtime, driver, trial, profile, deadline_ns, fixture_writer)
     if injection == "route_deviation_without_damage":
         detector = DamageKnockbackDetector()
         detector.observe(runtime.observation)
@@ -384,10 +636,11 @@ def _run_negative(
         driver.cancel(profile, "negative_missing_evidence_complete")
         return passed, result.reason
 
+    if not _tick_until(driver, profile, deadline_ns, lambda: _has_active_route(driver), limit=12):
+        return False, "negative_approach_not_active"
     fixture_writer((
         f"mc2p_c1_strike {trial['trial_id']} negative_setup",
     ), trial)
-    old_approach = driver.approach_driver
     reached = _tick_until(
         driver, profile, deadline_ns,
         lambda: driver.recovery_driver is not None,
@@ -395,17 +648,11 @@ def _run_negative(
     if not reached or driver.recovery_driver is None:
         return False, "recovery_not_reached"
     recovery = driver.recovery_driver
-    if injection == "late_old_plan":
-        if old_approach is not None:
-            # Controlled negative injection: a late report belongs to a retired driver.
-            old_approach._set_state(RuntimeNavigationDriverState.SUCCESS, old_approach.reason)
-        driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 3_000_000_000))
-        passed = driver.recovery_driver is recovery \
-            and driver.report.state == "recovering_external_motion"
-        driver.cancel(profile, "negative_late_plan_complete")
-        return passed, "old_plan_rejected" if passed else "old_plan_took_over"
     if injection == "cancel_during_recovery":
         driver.cancel(profile, "negative_cancel_during_recovery")
+        failure = release_melee_trial(driver, profile, "negative_cancel_during_recovery")
+        if failure:
+            return False, failure
         return driver.report.state == "cancelled", driver.report.reason
     if injection == "target_revision_during_recovery":
         revised = replace(driver._target, revision=driver.report.target_revision + 1)
@@ -434,7 +681,10 @@ def _run_negative(
         return passed, driver.report.reason
     if injection == "recovery_tick_budget_exhausted":
         own = runtime.observation.self_state.value
-        first_tick = recovery.controller._first_tick
+        # Keep synthetic future ticks out of the live recovery controller.
+        injected_controller = ExternalMotionRecoveryController()
+        injected_controller.start(recovery._event)
+        first_tick = recovery._event.movement_tick_id
         forced = replace(
             runtime.observation,
             self_state=replace(
@@ -442,7 +692,7 @@ def _run_negative(
                 value=replace(own, movement_tick_id=first_tick + 41),
             ),
         )
-        decision = recovery.controller.decide(forced)
+        decision = injected_controller.decide(forced)
         passed = decision.directive is RecoveryDirective.EXHAUSTED \
             and decision.reason == "recovery_tick_budget_exhausted"
         driver.cancel(profile, "negative_tick_budget_complete")
@@ -489,6 +739,7 @@ def _run_negative(
 
 def run_c1_external_motion_runtime(
     runtime: PlayerRuntimeV1,
+    backend,
     episode: str,
     directory: Path,
     deadline_ns: int,
@@ -498,12 +749,26 @@ def run_c1_external_motion_runtime(
     fixture_writer: Callable[[tuple[str, ...], dict], None],
     fixture_events: Path,
 ) -> tuple[dict, list[dict], list[dict]]:
-    """Run the frozen real-damage batch.
+    """Run the frozen real-damage batch."""
+    with GcFreezePolicy(enabled=os.environ.get("MC2P_C1C_GC_FREEZE", "1") != "0") as gc_policy:
+        return _run_c1_external_motion_runtime(
+            runtime, backend, episode, directory, deadline_ns, world_seed=world_seed,
+            code_hashes=code_hashes, fixture_writer=fixture_writer,
+            fixture_events=fixture_events, gc_policy=gc_policy,
+        )
 
-    Negative fault injection is wired by the deployment probe in Task 7.  This
-    runner still records every predeclared negative in the denominator instead
-    of silently reclassifying an unsupported or timed-out case.
-    """
+
+def _finish_gc_trial(gc_policy: GcFreezePolicy) -> None:
+    gc_policy.after_control_frame()
+    gc_policy.finish_control()
+    if gc_policy.enabled:
+        gc.collect()
+
+
+def _run_c1_external_motion_runtime(
+    runtime, backend, episode, directory, deadline_ns, *,
+    world_seed, code_hashes, fixture_writer, fixture_events, gc_policy: GcFreezePolicy,
+) -> tuple[dict, list[dict], list[dict]]:
     if type(runtime) is not PlayerRuntimeV1 or runtime.state is not RuntimeStateV1.READY:
         raise ValueError("C1-C runtime requires ready PlayerRuntimeV1")
     directory.mkdir(parents=True, exist_ok=True)
@@ -518,7 +783,13 @@ def run_c1_external_motion_runtime(
     rows: list[dict] = []
     profiles = NavigationSessionProfiles.load(CONFIG)
     for trial in trials:
-        fixture_writer(_fixture_commands(trial), trial)
+        commands = _fixture_commands(trial)
+        if trial["classification"] == "positive" or _uses_ledge_fixture(trial):
+            fixture_writer(commands[:-1], trial)
+            _observe_flat_fixture(runtime, trial, deadline_ns)
+            fixture_writer(commands[-1:], trial)
+        else:
+            fixture_writer(commands, trial)
         receipt = _await_seed_receipt(fixture_events, trial, deadline_ns)
         fixture_valid = validate_c1c_seed_receipt(trial, receipt)
         if not fixture_valid:
@@ -541,15 +812,24 @@ def run_c1_external_motion_runtime(
             "c1c-goal-" + trial["trial_id"],
             1, episode, entity.track_id,
         )
-        driver = MovingMeleeDriver(
-            runtime,
-            NavigationSession(
+        selection = select_interaction(
+            InteractionRequest(
+                task=InteractionTask.ATTACK, target_track_id=target.track_id,
+                target_entity_type=entity.entity_type,
+                task_id=target.task_id, goal_id=target.goal_id,
+            ),
+            InteractionDependencies(runtime=runtime, navigation_session=NavigationSession(
                 "c1c-" + trial["trial_id"], profiles,
                 observation_adapter=runtime.navigation_observation_adapter,
-            ),
+            )),
         )
+        if isinstance(selection, CapabilityUnavailable):
+            raise RuntimeError(f"C1-C interaction unavailable: {selection.reason}")
+        driver = selection.skill
+        window_start = runtime.observation
         driver.start(target, time.perf_counter_ns())
         profile = BehaviorProfileV0()
+        gc_policy.begin_control()
         if trial["classification"] == "negative":
             try:
                 passed, reason = _run_negative(
@@ -568,10 +848,24 @@ def run_c1_external_motion_runtime(
                     "passed": passed,
                 }
             finally:
-                _cleanup_trial(driver, profile, trial, fixture_writer)
+                cleanup_failure = _cleanup_trial(driver, profile, trial, fixture_writer)
+                _finish_gc_trial(gc_policy)
+                window = _input_timing_window(
+                    trial["trial_id"], window_start, runtime.observation, driver.report,
+                )
                 driver.navigation_session.close()
+            row["input_timing_window"] = window
+            row["report"] = asdict(driver.report)
+            if reason.startswith("negative_needs_redesign/"):
+                row["status"] = "负例待重设计"
+            if cleanup_failure:
+                row["failures"].append(cleanup_failure)
+                row["passed"] = False
+                row["terminal_state"] = "failed"
             rows.append(row)
             append_jsonl(directory / "c1-external-motion-trials.jsonl", row)
+            if cleanup_failure:
+                break
             continue
         initial_health = runtime.observation.self_state.value.health_points
         observed_stage = None
@@ -595,6 +889,11 @@ def run_c1_external_motion_runtime(
         pending_recovery_client_ns = None
         observations = []
         external_events = []
+        flat_admissions = external_fallbacks = 0
+        pending_landing_tick = None
+        landing_to_effective_move_ticks: list[int] = []
+        hit_frame_ms: list[float] = []
+        landing_frame_ms: list[float] = []
         _append_motion_observation(observations, runtime.observation)
         for _ in range(1200):
             if driver.report.terminal or time.perf_counter_ns() >= deadline_ns:
@@ -604,12 +903,17 @@ def run_c1_external_motion_runtime(
             if controlled_attack_due(
                 trial["damage_stage"], report_before, own_before,
                 controlled_attack_requests,
-            ):
+            ) and _has_active_route(driver):
                 controlled_attack_requests += 1
                 fixture_writer((
                     f"mc2p_c1_strike {trial['trial_id']} "
                     f"{trial['damage_stage']}_{controlled_attack_requests}",
                 ), trial)
+                record_fixture_wait(
+                    directory / "c1-external-motion-fixture-waits.jsonl",
+                    runtime.observation, trial["trial_id"],
+                    "controlled_attack_receipt",
+                )
                 applied_attack = _await_controlled_attack(
                     fixture_events, trial["trial_id"],
                     controlled_attack_requests, deadline_ns,
@@ -626,6 +930,9 @@ def run_c1_external_motion_runtime(
             phase_before = driver.report.state
             attacks_before = driver.report.attack_submissions
             recoveries_before = driver.report.external_recoveries_completed
+            continuous_before = driver.report.continuous_recoveries_completed
+            was_continuous = driver.reach.continuous_recovery_active
+            recovering_before = driver.recovery_driver is not None
             approach_source_before = (
                 None if driver.approach_driver is None
                 else driver.approach_driver.source.source_id
@@ -639,9 +946,9 @@ def run_c1_external_motion_runtime(
             blocking_elapsed_ns = (
                 runtime.backend_blocking_io_ns_total - blocking_started
             )
-            control_decision_ms.append(
-                max(0, wall_elapsed_ns - blocking_elapsed_ns) / 1_000_000
-            )
+            frame_ms = max(0, wall_elapsed_ns - blocking_elapsed_ns) / 1_000_000
+            control_decision_ms.append(frame_ms)
+            gc_policy.after_control_frame()
             backend_local_ms.append(
                 max(0, backend_elapsed_ns - blocking_elapsed_ns) / 1_000_000
             )
@@ -663,6 +970,20 @@ def run_c1_external_motion_runtime(
                     and driver.report.state == "recovering_external_motion"):
                 retired_movement_sources.add(approach_source_before)
             own = runtime.observation.self_state.value
+            continuous_after = driver.reach.continuous_recovery_active
+            if not recovering_before and driver.recovery_driver is not None:
+                external_fallbacks += 1
+            if driver.report.continuous_recoveries_completed > continuous_before:
+                observed_reanchors += 1
+                landing_frame_ms.append(frame_ms)
+                pending_landing_tick = driver.reach.last_continuous_recovery_outcome.movement_tick_id
+            if pending_landing_tick is not None and selected_movement is not None:
+                application = _movement_application(result)
+                if (application is not None and (application.forward or application.strafe)
+                        and application.movement_tick_id > pending_landing_tick):
+                    landing_to_effective_move_ticks.append(
+                        application.movement_tick_id - pending_landing_tick - 1)
+                    pending_landing_tick = None
             _append_motion_observation(observations, runtime.observation)
             hurt = own.hurt_animation_ticks or 0
             if previous_hurt == 0 and hurt > 0:
@@ -670,7 +991,8 @@ def run_c1_external_motion_runtime(
                 if (observed_stage is None
                         and trial["damage_stage"] == "post_recovery_rehit"
                         and damage_transitions >= 2
-                        and driver.report.external_recoveries_completed >= 1):
+                        and (driver.report.external_recoveries_completed
+                             + driver.report.continuous_recoveries_completed) >= 1):
                     observed_stage = "post_recovery_rehit"
                 elif observed_stage is None:
                     if phase_before == "pursuing":
@@ -682,12 +1004,14 @@ def run_c1_external_motion_runtime(
             previous_hurt = hurt
             first_attack_count = max(first_attack_count, driver.report.attack_submissions)
             if driver.report.external_motion_events > external_events_before:
+                hit_frame_ms.append(frame_ms)
+                flat_admissions += int(continuous_after)
                 event_observation = driver.last_external_motion_observation
                 pending_recovery_client_ns = (
                     None if event_observation is None
                     else event_observation.client_sample.completed_at_monotonic_ns
                 )
-                event = None if driver.recovery_driver is None else driver.recovery_driver._event
+                event = driver.reach.last_external_motion_event
                 if event_observation is not None:
                     _append_motion_observation(observations, event_observation)
                 if event is not None:
@@ -729,8 +1053,9 @@ def run_c1_external_motion_runtime(
                 if recovery is not None:
                     if recovery.source is not None:
                         recovery_sources.add(recovery.source.source_id)
-                if any(selected_movement.startswith(source_id + "/")
-                       for source_id in recovery_sources):
+                if (any(selected_movement.startswith(source_id + "/")
+                        for source_id in recovery_sources)
+                        or (was_continuous and result.decision.action.movement == MovementV1())):
                     latency_ms = recovery_application_latency_ms(
                         pending_recovery_client_ns, result,
                     )
@@ -740,26 +1065,26 @@ def run_c1_external_motion_runtime(
             movement_owners = int(driver.approach_driver is not None) \
                 + int(driver.recovery_driver is not None)
             maximum_parallel_owners = max(maximum_parallel_owners, movement_owners)
-            if driver.recovery_driver is not None:
+            if driver.recovery_driver is not None or was_continuous or continuous_after:
                 if (attacks_at_recovery_start is not None
                         and driver.report.attack_submissions > attacks_at_recovery_start):
                     duplicate_attacks += (
                         driver.report.attack_submissions - attacks_at_recovery_start
                     )
                     attacks_at_recovery_start = driver.report.attack_submissions
-                max_recovery_ticks = max(
-                    max_recovery_ticks,
-                    driver.recovery_driver.report.elapsed_ticks,
-                )
-                max_recovery_stable_ticks = max(
-                    max_recovery_stable_ticks,
-                    driver.recovery_driver.report.stable_ticks,
-                )
+                if driver.recovery_driver is not None:
+                    max_recovery_ticks = max(max_recovery_ticks, driver.recovery_driver.report.elapsed_ticks)
+                    max_recovery_stable_ticks = max(
+                        max_recovery_stable_ticks, driver.recovery_driver.report.stable_ticks)
             # A fast poll is not a control attempt and must not burn the
             # bounded cycle allowance before the next eligible frame.
             wait_after_fast_poll(result)
         report = driver.report
-        _cleanup_trial(driver, profile, trial, fixture_writer)
+        cleanup_failure = _cleanup_trial(driver, profile, trial, fixture_writer)
+        _finish_gc_trial(gc_policy)
+        window = _input_timing_window(
+            trial["trial_id"], window_start, runtime.observation, driver.report,
+        )
         driver.navigation_session.close()
         fixture_rows = _fixture_events_for_trial(fixture_events, trial["trial_id"])
         attack_rows = tuple(
@@ -779,6 +1104,14 @@ def run_c1_external_motion_runtime(
             "damage_transitions": damage_transitions,
             "external_motion_events": report.external_motion_events,
             "external_recoveries_completed": report.external_recoveries_completed,
+            "continuous_recoveries_completed": report.continuous_recoveries_completed,
+            "external_recovery_fallbacks": external_fallbacks,
+            "flat_knockback_admissions": flat_admissions,
+            "flat_knockback_admission_rate": (
+                flat_admissions / report.external_motion_events if report.external_motion_events else None),
+            "landing_to_effective_move_ticks": landing_to_effective_move_ticks,
+            "hit_frame_ms": hit_frame_ms,
+            "landing_frame_ms": landing_frame_ms,
             "maximum_recovery_elapsed_ticks": max_recovery_ticks,
             "parallel_recovery_owners": max(0, maximum_parallel_owners - 1),
             "stale_route_takeovers": stale_route_takeovers,
@@ -788,6 +1121,8 @@ def run_c1_external_motion_runtime(
             "terminal_state": report.state,
         }
         failures = evaluate_c1c_positive(trial, evidence)
+        if cleanup_failure:
+            failures += (cleanup_failure,)
         row = {
             "schema_version": "mc2p.c1-external-motion-trial.v1",
             "trial_id": trial["trial_id"],
@@ -796,6 +1131,8 @@ def run_c1_external_motion_runtime(
             "fixture_valid": True,
             "seed_receipt": receipt,
             "report": asdict(report),
+            "navigation_contract_violation": driver.reach.navigation.last_contract_violation,
+            "input_timing_window": window,
             "initial_health": initial_health,
             "control_decision_ms": control_decision_ms,
             "backend_local_ms": backend_local_ms,
@@ -807,7 +1144,15 @@ def run_c1_external_motion_runtime(
         }
         rows.append(row)
         append_jsonl(directory / "c1-external-motion-trials.jsonl", row)
+        if cleanup_failure:
+            break
     summary = summarize_c1c_trials(rows)
+    summary["planned_trials"] = len(trials)
+    summary["gc_policy"] = gc_policy.snapshot_stats()
+    summary["action_schema"] = getattr(backend, "negotiated_action_schema", None)
+    summary["input_application_timing"] = {
+        "status": "pending_trace_close", "passed": False,
+    }
     write_json_atomic(directory / "c1-external-motion-summary.json", summary)
     checks = [
         {"name": "c1c_20_of_20_positive_tasks",
@@ -815,10 +1160,9 @@ def run_c1_external_motion_runtime(
         {"name": "c1c_ten_bounded_negatives",
          "passed": summary["negative_passed"] == summary["negative_total"] == 10},
         {"name": "c1c_fixture_receipts_valid", "passed": summary["fixture_invalid"] == 0},
-        {"name": "c1c_control_frame_budget", "passed":
-         summary["control_decision_ms"]["p95"] is not None
-         and summary["control_decision_ms"]["p95"] <= 8.0
-         and summary["control_decision_ms"]["p99"] <= 15.0},
+        {"name": "c1c_control_frame_tail", "passed":
+         control_frame_tail_passed(summary["control_decision_ms"])},
+        {"name": "c1c_input_application_timing", "passed": False},
         {"name": "c1c_recovery_input_application_budget", "passed":
          summary["recovery_response_ms"]["p99"] is not None
          and summary["recovery_response_ms"]["p99"] <= 100.0},

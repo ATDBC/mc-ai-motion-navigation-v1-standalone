@@ -178,6 +178,14 @@ def _parse_action(raw: dict):
     value = dict(raw)
     value['movement'] = construct(actions.MovementV1, value['movement'])
     value['look'] = construct(actions.LookV1, value['look'])
+    if value.get('first_effect_window') is not None:
+        value['first_effect_window'] = construct(actions.MovementTickWindowV1, value['first_effect_window'])
+    if value.get('safe_default') is not None:
+        if type(value['safe_default']) is not dict:
+            raise ValueError('invalid safe default fields')
+        default = dict(value['safe_default'])
+        default['movement'] = construct(actions.MovementV1, default['movement'])
+        value['safe_default'] = construct(actions.SafeDefaultV1, default)
     if value['operation'] is not None:
         types = {cls.__dataclass_fields__['kind'].default: cls for cls in actions._OPERATION_TYPES}
         value['operation'] = construct(types[value['operation']['kind']], value['operation'])

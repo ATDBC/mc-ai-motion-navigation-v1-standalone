@@ -254,7 +254,36 @@ class ClientBehaviorReceiptV4(ClientBehaviorReceiptV3):
         return cls(**data)
 
 
-ClientBehaviorReceipt: TypeAlias = ClientBehaviorReceiptV2 | ClientBehaviorReceiptV3 | ClientBehaviorReceiptV4
+@dataclass(frozen=True, slots=True)
+class ClientBehaviorReceiptV5(ClientBehaviorReceiptV4):
+    def __post_init__(self) -> None:
+        if self.schema_version != "mc2p.client_action_receipt.v5":
+            raise ContractViolation("invalid behavior receipt schema")
+        ClientBehaviorReceiptV4(**{
+            f.name: ("mc2p.client_action_receipt.v4" if f.name == "schema_version"
+                     else getattr(self, f.name)) for f in fields(ClientBehaviorReceiptV4)
+        })
+    @classmethod
+    def from_mapping(cls, value: object) -> "ClientBehaviorReceiptV5":
+        if type(value) is not dict or set(value) != {f.name for f in fields(cls)}:
+            raise ContractViolation("invalid v5 behavior receipt fields")
+        data = dict(value)
+        for name in ("input_applications", "timing_events"):
+            if type(data[name]) is not list:
+                raise ContractViolation("v5 receipt batches must be lists")
+        data["input_applications"] = tuple(
+            ClientInputApplicationV1.from_mapping(item) for item in data["input_applications"]
+        )
+        data["timing_events"] = tuple(
+            ClientTimingEventV1.from_mapping(item) for item in data["timing_events"]
+        )
+        return cls(**data)
+
+
+ClientBehaviorReceipt: TypeAlias = (
+    ClientBehaviorReceiptV2 | ClientBehaviorReceiptV3 | ClientBehaviorReceiptV4
+    | ClientBehaviorReceiptV5
+)
 
 
 def behavior_receipt_from_mapping(value: object) -> ClientBehaviorReceipt:
@@ -267,4 +296,6 @@ def behavior_receipt_from_mapping(value: object) -> ClientBehaviorReceipt:
         return ClientBehaviorReceiptV3.from_mapping(value)
     if schema == "mc2p.client_action_receipt.v4":
         return ClientBehaviorReceiptV4.from_mapping(value)
+    if schema == "mc2p.client_action_receipt.v5":
+        return ClientBehaviorReceiptV5.from_mapping(value)
     raise ContractViolation("unsupported behavior receipt schema")

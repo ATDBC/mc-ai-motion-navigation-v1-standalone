@@ -1,7 +1,7 @@
 """Frozen B12-B plan and evidence checks for combat under a navigation look."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 from pathlib import Path
 import time
@@ -29,8 +29,11 @@ from mc2p.skills.melee_strike_driver import MeleeStrikeDriver
 from mc2p.skills.moving_melee_driver import MovingMeleeDriver
 from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
 from scripts.control_probe_core import append_jsonl, write_json_atomic
+from scripts.combat_input_timing import (
+    control_frame_monitoring, control_frame_tail_passed, input_timing_window,
+)
 from scripts.c1_moving_melee_runtime import (
-    _await_seed_receipt, validate_seed_receipt,
+    _await_seed_receipt, record_fixture_wait, validate_seed_receipt,
 )
 
 
@@ -685,7 +688,10 @@ def _refresh_target(
     control_decision_ms: list[float],
 ):
     profile = BehaviorProfileV0()
-    task = _task(str(trial["trial_id"]) + "-observe", deadline_ns)
+    task = replace(
+        _task(str(trial["trial_id"]) + "-observe", deadline_ns),
+        task_type="b12b_fixture_observation",
+    )
     for _ in range(60):
         now = time.perf_counter_ns()
         result = _timed_control(
@@ -755,10 +761,10 @@ def _scan_flat_ground(
             settled = _timed_control(
                 runtime, control_decision_ms,
                 lambda: runtime.control_frame(
-                    _task(
+                    replace(_task(
                         str(trial["trial_id"]) + f"-settle-{direction}",
                         deadline_ns,
-                    ),
+                    ), task_type="b12b_fixture_observation"),
                     profile,
                     min(deadline_ns, now + 500_000_000),
                     proposals=(ControlFrameProposalV1(
@@ -793,10 +799,10 @@ def _scan_flat_ground(
         result = _timed_control(
             runtime, control_decision_ms,
             lambda: runtime.control_frame(
-                _task(
+                replace(_task(
                     str(trial["trial_id"]) + f"-scan-{direction}",
                     deadline_ns,
-                ),
+                ), task_type="b12b_fixture_observation"),
                 profile,
                 min(deadline_ns, now + 500_000_000),
                 proposals=(ControlFrameProposalV1(
@@ -876,6 +882,8 @@ def _run_positive(
     entity = _refresh_target(
         runtime, trial, deadline_ns, control_decision_ms,
     )
+    window_start = runtime.observation
+    row = None
     session = _shared_planner_session(
         runtime, "b12b-" + trial["trial_id"], profiles, planner_worker,
     )
@@ -960,13 +968,14 @@ def _run_positive(
         report = strike.report
         if shared_movement_id is None:
             raise RuntimeError("B12-B attack never shared the expected route movement")
-        return {
+        row = {
             **trial,
             "target_track_id": entity.track_id,
             "movement_intent_id": shared_movement_id,
             "report": asdict(report),
             "runtime_ready": runtime.state is RuntimeStateV1.READY,
         }
+        return row
     finally:
         if (strike is not None and not strike.report.terminal
                 and runtime.state is RuntimeStateV1.READY):
@@ -975,6 +984,12 @@ def _run_positive(
             _cleanup_navigation(navigation, session, profile)
         else:
             session.close()
+        if row is not None:
+            report = asdict(strike.report)
+            report["terminal"] = report["terminal"] and navigation.source is None
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation, report,
+            )
 
 
 def _run_active_target(
@@ -1009,6 +1024,8 @@ def _run_active_target(
     entity = _refresh_target(
         runtime, trial, deadline_ns, control_decision_ms,
     )
+    window_start = runtime.observation
+    row = None
     session = _shared_planner_session(
         runtime, "b12b-" + trial["trial_id"], profiles, planner_worker,
     )
@@ -1087,7 +1104,7 @@ def _run_active_target(
             target_displacement = math.sqrt(sum(
                 (last[index] - first[index]) ** 2 for index in (0, 1, 2)
             ))
-        return {
+        row = {
             **trial,
             "target_track_id": entity.track_id,
             "seed_receipt": seed_receipt,
@@ -1113,12 +1130,18 @@ def _run_active_target(
             "report": asdict(driver.report),
             "runtime_ready": runtime.state is RuntimeStateV1.READY,
         }
+        return row
     finally:
         if runtime.state is RuntimeStateV1.READY:
             _cleanup_moving_melee(driver, profile)
             fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
         else:
             session.close()
+        if row is not None:
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                asdict(driver.report),
+            )
 
 
 def _nonneutral_movement(value: MovementV1 | None) -> bool:
@@ -1172,6 +1195,8 @@ def _run_large_turn_boundary(
     entity = _refresh_target(
         runtime, trial, deadline_ns, control_decision_ms,
     )
+    window_start = runtime.observation
+    row = None
     session = _shared_planner_session(
         runtime, "b12b-" + trial["trial_id"], profiles, planner_worker,
     )
@@ -1272,7 +1297,7 @@ def _run_large_turn_boundary(
                         )):
                     resumed += 1
                     break
-        return {
+        row = {
             **trial,
             "target_track_id": entity.track_id,
             "movement_suppressed_count": suppressed,
@@ -1281,6 +1306,7 @@ def _run_large_turn_boundary(
             "resumed_movement_count": resumed,
             "runtime_ready": runtime.state is RuntimeStateV1.READY,
         }
+        return row
     finally:
         if (strike is not None and not strike.report.terminal
                 and runtime.state is RuntimeStateV1.READY):
@@ -1289,6 +1315,12 @@ def _run_large_turn_boundary(
             _cleanup_navigation(navigation, session, profile)
         else:
             session.close()
+        if row is not None:
+            report = asdict(strike.report)
+            report["terminal"] = report["terminal"] and navigation.source is None
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation, report,
+            )
 
 
 def _cleanup_moving_melee(
@@ -1321,6 +1353,7 @@ def _run_occlusion_boundary(
     fixture_writer: Callable[[tuple[str, ...], dict], None],
     control_decision_ms: list[float],
     planner_worker: PlannerWorker,
+    fixture_waits_path: Path,
 ) -> dict:
     fixture_writer(_fixture_commands(trial), trial)
     _scan_flat_ground(
@@ -1329,6 +1362,8 @@ def _run_occlusion_boundary(
     entity = _refresh_target(
         runtime, trial, deadline_ns, control_decision_ms,
     )
+    window_start = runtime.observation
+    row = None
     session = _shared_planner_session(
         runtime, "b12b-" + trial["trial_id"], profiles, planner_worker,
     )
@@ -1362,6 +1397,10 @@ def _run_occlusion_boundary(
             f"tp @e[tag=mc2p_b12b,limit=1] 0.5 100 {hidden_target_z}",
             "fill 0 100 -1 0 102 -1 minecraft:stone replace",
         ), trial)
+        record_fixture_wait(
+            fixture_waits_path, runtime.observation, trial["trial_id"],
+            "occlusion_wall_placed", duration_ms=100.0,
+        )
         time.sleep(.1)
         for _ in range(30):
             if driver.report.terminal:
@@ -1395,6 +1434,10 @@ def _run_occlusion_boundary(
             fixture_writer((
                 "fill 0 100 -1 0 102 -1 minecraft:air replace",
             ), trial)
+            record_fixture_wait(
+                fixture_waits_path, runtime.observation, trial["trial_id"],
+                "occlusion_wall_removed", duration_ms=100.0,
+            )
             time.sleep(.1)
             for _ in range(80):
                 if driver.report.confirmed_hits >= 2:
@@ -1409,7 +1452,7 @@ def _run_occlusion_boundary(
                         min(deadline_ns, time.perf_counter_ns() + 3_000_000_000),
                     ),
                 )
-        return {
+        row = {
             **trial,
             "target_track_id": entity.track_id,
             "engagement_position_uses": driver.report.engagement_position_uses,
@@ -1419,11 +1462,17 @@ def _run_occlusion_boundary(
             "post_reveal_confirmed_hit": post_reveal_hit,
             "runtime_ready": runtime.state is RuntimeStateV1.READY,
         }
+        return row
     finally:
         if runtime.state is RuntimeStateV1.READY:
             _cleanup_moving_melee(driver, profile)
         else:
             session.close()
+        if row is not None:
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                asdict(driver.report),
+            )
 
 
 def _run_hidden_without_engagement_boundary(
@@ -1443,6 +1492,8 @@ def _run_hidden_without_engagement_boundary(
     entity = _refresh_target(
         runtime, trial, deadline_ns, control_decision_ms,
     )
+    window_start = runtime.observation
+    row = None
     fixture_writer((
         "fill 0 100 -1 0 102 -1 minecraft:stone replace",
     ), trial)
@@ -1502,7 +1553,7 @@ def _run_hidden_without_engagement_boundary(
                         result.decision.action.movement,
                     )):
                 hidden_movement += 1
-        return {
+        row = {
             **trial,
             "target_track_id": entity.track_id,
             "hidden_observed": hidden_observed,
@@ -1515,11 +1566,17 @@ def _run_hidden_without_engagement_boundary(
             "report": asdict(driver.report),
             "runtime_ready": runtime.state is RuntimeStateV1.READY,
         }
+        return row
     finally:
         if runtime.state is RuntimeStateV1.READY:
             _cleanup_moving_melee(driver, profile)
         else:
             session.close()
+        if row is not None:
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                asdict(driver.report),
+            )
 
 
 def _run_fabric_boundary(
@@ -1531,6 +1588,7 @@ def _run_fabric_boundary(
     fixture_writer: Callable[[tuple[str, ...], dict], None],
     control_decision_ms: list[float],
     planner_worker: PlannerWorker,
+    fixture_waits_path: Path,
 ) -> dict:
     if trial["injection"] == "large_combat_turn":
         return _run_large_turn_boundary(
@@ -1544,12 +1602,13 @@ def _run_fabric_boundary(
         )
     return _run_occlusion_boundary(
         runtime, episode, trial, deadline_ns, profiles, fixture_writer,
-        control_decision_ms, planner_worker,
+        control_decision_ms, planner_worker, fixture_waits_path,
     )
 
 
 def run_b12b_partial_combat_runtime(
     runtime: PlayerRuntimeV1,
+    backend,
     episode: str,
     directory: Path,
     deadline_ns: int,
@@ -1594,16 +1653,22 @@ def run_b12b_partial_combat_runtime(
                 row = _run_fabric_boundary(
                     runtime, episode, dict(trial), deadline_ns, profiles,
                     fixture_writer, control_decision_ms, planner_worker,
+                    directory / "b12b-fixture-waits.jsonl",
                 )
             rows.append(row)
             append_jsonl(directory / "b12b-partial-combat-trials.jsonl", row)
     stages = {
         "schema_version": "mc2p.b12b-partial-combat-runtime.v1",
+        "action_schema": getattr(backend, "negotiated_action_schema", None),
         "planned_trials": len(plan),
         "completed_trials": len(rows),
         "control_decision_ms": _latency_summary(control_decision_ms),
+        "input_application_timing": {
+            "status": "pending_trace_close", "passed": False,
+        },
         "trials": rows,
     }
+    stages.update(control_frame_monitoring(stages["control_decision_ms"]))
     positive_rows = tuple(
         row for row in rows if row["classification"] == "positive"
     )
@@ -1626,10 +1691,10 @@ def run_b12b_partial_combat_runtime(
         "passed": len(boundary_rows) == 8
         and all(row["passed"] for row in evaluated_boundaries),
     }, {
-        "name": "b12b_control_frame_budget",
-        "passed": stages["control_decision_ms"]["p95"] is not None
-        and stages["control_decision_ms"]["p95"] <= 8.0
-        and stages["control_decision_ms"]["p99"] <= 15.0,
+        "name": "b12b_control_frame_tail",
+        "passed": control_frame_tail_passed(stages["control_decision_ms"]),
+    }, {
+        "name": "b12b_input_application_timing", "passed": False,
     }] + boundary_checks
     stages["evaluated_boundaries"] = evaluated_boundaries
     write_json_atomic(directory / "b12b-partial-combat-runtime.json", stages)

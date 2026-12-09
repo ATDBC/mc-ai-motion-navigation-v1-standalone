@@ -4,6 +4,7 @@ import com.mc2p.actions.ClientBehaviorHooks;
 import com.mc2p.actions.ClientBehaviorInput;
 import com.mc2p.diagnostics.ClientPhysicsTickDiagnostics;
 import com.mc2p.diagnostics.ClientFtickDiagnostics;
+import com.mc2p.deployment.DeploymentFrameTelemetry;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
@@ -30,6 +31,8 @@ public abstract class BehaviorPlayerMixin {
         ClientBehaviorHooks.afterInputSample(player);
         if (player.input instanceof ClientBehaviorInput input) {
             var sample = input.lastSample();
+            DeploymentFrameTelemetry.inputSampled(sample.movementTickId(),
+                    sample.sampledAtJvmNs(), sample.requestSequenceId());
             ClientPhysicsTickDiagnostics.afterInputSample(MinecraftClient.getInstance(),
                     sample.episodeId(), sample.requestSequenceId(), sample.sampledAtJvmNs(),
                     sample.state(), sample.forward(), sample.strafe(), sample.jump(),

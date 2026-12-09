@@ -144,11 +144,11 @@ class FixedRouteWalkTests(unittest.TestCase):
         second = controller.decide(fixture.frame(2, body, on_ground=False))
 
         self.assertIs(first.state, FixedRouteState.RUNNING)
-        self.assertIs(second.state, FixedRouteState.UNSUPPORTED)
-        self.assertEqual(second.reason, "ordinary_ground_state_lost")
+        self.assertIs(second.state, FixedRouteState.RUNNING)
+        self.assertEqual(second.reason, "ordinary_ground_state_lost_awaiting_landing")
         self.assertEqual(second.movement, MovementV1())
 
-    def test_false_ground_flag_without_full_support_still_fails_closed(self) -> None:
+    def test_false_ground_flag_without_full_support_waits_for_landing(self) -> None:
         fixture, motion = FlatFixture(), profile()
         stamp = ObservationStamp(fixture.session, 1, 1, "test-clock", 50_000_000)
         fixture.world.confirm_air(stamp, ((0, 0, 0),))
@@ -160,8 +160,8 @@ class FixedRouteWalkTests(unittest.TestCase):
 
         decision = controller.decide(fixture.frame(2, body, on_ground=False))
 
-        self.assertIs(decision.state, FixedRouteState.UNSUPPORTED)
-        self.assertEqual(decision.reason, "ordinary_ground_state_lost")
+        self.assertIs(decision.state, FixedRouteState.RUNNING)
+        self.assertEqual(decision.reason, "ordinary_ground_state_lost_awaiting_landing")
         self.assertEqual(decision.movement, MovementV1())
 
     def test_physical_l_corridor_has_two_high_walls_and_open_centerline(self) -> None:
@@ -191,7 +191,7 @@ class FixedRouteWalkTests(unittest.TestCase):
         self.assertNotEqual(decision.state, FixedRouteState.SUCCEEDED)
         self.assertLess(decision.progress_blocks, 1.0)
 
-    def test_wrong_level_unverified_material_and_excess_speed_are_unsupported(self) -> None:
+    def test_level_and_speed_replan_but_unverified_material_is_unsupported(self) -> None:
         motion = profile()
         cases = (
             (FlatFixture(), PlanarBodyState(0, 0, 0, 0, 0), 2.0, "level"),
@@ -206,10 +206,14 @@ class FixedRouteWalkTests(unittest.TestCase):
                 controller.start(FixedRoute(label, (
                     RoutePoint(0, route_y, 0), RoutePoint(0, route_y, 3))), frame)
                 decision = controller.decide(frame)
-                self.assertEqual(decision.state, FixedRouteState.UNSUPPORTED)
+                self.assertEqual(
+                    decision.state,
+                    FixedRouteState.UNSUPPORTED if label == "material"
+                    else FixedRouteState.NEEDS_REPLAN,
+                )
                 self.assertEqual(decision.movement, MovementV1())
 
-    def test_candidate_does_not_enter_an_uncalibrated_floor_material(self) -> None:
+    def test_route_still_rejects_known_bare_ice(self) -> None:
         fixture, motion = FlatFixture(), profile()
         stamp = ObservationStamp(fixture.session, 1, 1, "test-clock", 50_000_000)
         fixture.world.observe_blocks(stamp, {
@@ -704,7 +708,11 @@ class FixedRouteWalkTests(unittest.TestCase):
                 controller = FixedRouteController(motion)
                 controller.start(FixedRoute(obstacle, (
                     RoutePoint(0, 1, 0), RoutePoint(0, 1, 4))), fixture.frame(0, body))
-                for sequence in range(1, 61):
+                # Accepted cost of rule ②: pit exits at tick 71; allow 20 extra ticks.
+                end_tick = 91 if obstacle == "pit" else 60
+                for sequence in range(1, end_tick + 1):
+                    if obstacle == "pit":
+                        self.assertLessEqual(body.z, maximum_z)
                     decision = controller.decide(fixture.frame(sequence, body))
                     if decision.state is FixedRouteState.BLOCKED:
                         break
@@ -712,7 +720,11 @@ class FixedRouteWalkTests(unittest.TestCase):
                 self.assertEqual(decision.state, FixedRouteState.BLOCKED)
                 self.assertLessEqual(body.z, maximum_z)
                 self.assertLessEqual(math.hypot(body.velocity_x, body.velocity_z), .1)
-                self.assertLess(sequence, 40)
+                if obstacle == "wall":
+                    self.assertLess(sequence, 40)
+                else:
+                    self.assertEqual(decision.reason, "fixed_route_stalled")
+                    self.assertLessEqual(sequence, 91)
 
     def test_one_hundred_parameterized_fixed_routes_close_the_loop(self) -> None:
         motion = profile()

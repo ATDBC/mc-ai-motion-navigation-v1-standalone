@@ -1,0 +1,9 @@
+test_d134_release_evidence_is_compact_and_non_recursive (tests.motion_nav.test_standalone_export.StandaloneExportTests.test_d134_release_evidence_is_compact_and_non_recursive) ... ok
+test_d135_exports_the_outer_decoder_red_and_targeted_result (tests.motion_nav.test_standalone_export.StandaloneExportTests.test_d135_exports_the_outer_decoder_red_and_targeted_result) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 22.785s
+
+OK
+
+Final manifest-required-path check: test_d135_exports_the_outer_decoder_red_and_targeted_result 1/1 PASS (23.358s).

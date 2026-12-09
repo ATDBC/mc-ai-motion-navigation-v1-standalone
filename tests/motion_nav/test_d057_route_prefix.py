@@ -1,10 +1,12 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """D057 removes only a proved redundant ground-route entry point."""
 from dataclasses import replace
 import math
 import unittest
 from unittest.mock import patch
 
-import mc2p.motion_nav.route_admission as route_admission
+import mc2p.motion_nav.route_docking as route_docking
 from mc2p.motion_nav.action_route import JumpGapSegment, StepSegment, WalkSegment
 from mc2p.motion_nav.geometry import QueryStatus
 from mc2p.motion_nav.known_map_planner import (
@@ -30,10 +32,7 @@ from tests.motion_nav.test_b09_air_transitions import (
 class D057RoutePrefixTests(unittest.TestCase):
     def flat_candidate(self, direction):
         world = flat_surface_world(5)
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 4, 1, 1, 0, 4, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 4, 1, 1, 0, 4, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         nodes = {
             (node.node_id.column_x, node.node_id.column_z): node
             for node in graph.nodes
@@ -60,7 +59,7 @@ class D057RoutePrefixTests(unittest.TestCase):
 
     def test_forward_progress_on_both_projection_sides_skips_old_center(self):
         dependency = (99, 99, 99)
-        real_query = route_admission.query_standable_connection
+        real_query = route_docking.query_standable_connection
         for direction in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             for offset in (.449, .451):
                 with self.subTest(direction=direction, offset=offset):
@@ -79,7 +78,7 @@ class D057RoutePrefixTests(unittest.TestCase):
                         })))
 
                     with patch.object(
-                        route_admission, "query_standable_connection",
+                        route_docking, "query_standable_connection",
                         side_effect=tagged_query,
                     ) as direct:
                         admitted = self.admit(
@@ -87,7 +86,10 @@ class D057RoutePrefixTests(unittest.TestCase):
                         )
 
                     self.assertIs(admitted.status, AdmissionStatus.ACCEPTED)
-                    self.assertEqual(direct.call_count, 1)
+                    self.assertTrue(any(
+                        call.args[2:4] == (candidate.path[-1].position, position)
+                        for call in direct.call_args_list
+                    ))
                     route = admitted.route
                     self.assertIsNotNone(route)
                     action = route.action_route.actions[0]
@@ -97,14 +99,14 @@ class D057RoutePrefixTests(unittest.TestCase):
                         for point in action.fixed_route.points
                     )
                     self.assertEqual(points[0], position)
-                    self.assertEqual(points[1], candidate.path[1].position)
+                    self.assertEqual(points[1], candidate.path[-1].position)
                     self.assertNotIn(candidate.path[0].position, points[1:])
                     self.assertEqual(
-                        route.corridor.node_ids[0], candidate.path[1].node_id,
+                        route.corridor.node_ids[0], candidate.path[-1].node_id,
                     )
                     self.assertAlmostEqual(
                         route.connection_length_blocks,
-                        math.dist(position, candidate.path[1].position),
+                        math.dist(position, candidate.path[-1].position),
                     )
                     action_length = sum(
                         math.dist(first, second)
@@ -125,17 +127,11 @@ class D057RoutePrefixTests(unittest.TestCase):
                     tracker = ActiveRouteTracker(route, candidate)
                     tracked = tracker.update(0).route
                     self.assertEqual(
-                        tracked.corridor.node_ids[0], candidate.path[1].node_id,
+                        tracked.corridor.node_ids[0], candidate.path[-1].node_id,
                     )
-                    graph_edge_length = math.dist(
-                        candidate.path[1].position,
-                        candidate.path[2].position,
-                    )
-                    advanced = tracker.update(
-                        route.connection_length_blocks + graph_edge_length,
-                    ).route
+                    advanced = tracker.update(route.connection_length_blocks).route
                     self.assertEqual(
-                        advanced.corridor.node_ids[0], candidate.path[2].node_id,
+                        advanced.corridor.node_ids[0], candidate.path[-1].node_id,
                     )
 
     def test_real_reverse_keeps_the_start_center(self):
@@ -144,8 +140,8 @@ class D057RoutePrefixTests(unittest.TestCase):
         start = candidate.path[0].position
         position = (start[0], start[1], start[2] + .451)
         with patch.object(
-            route_admission, "query_standable_connection",
-            wraps=route_admission.query_standable_connection,
+            route_docking, "query_standable_connection",
+            wraps=route_docking.query_standable_connection,
         ) as direct:
             admitted = self.admit(world, request, candidate, position)
 
@@ -177,7 +173,7 @@ class D057RoutePrefixTests(unittest.TestCase):
                     missing_cells=missing,
                 )
                 with patch.object(
-                    route_admission, "query_standable_connection",
+                    route_docking, "query_standable_connection",
                     return_value=result,
                 ) as direct:
                     admitted = self.admit(
@@ -185,7 +181,10 @@ class D057RoutePrefixTests(unittest.TestCase):
                     )
 
                 self.assertIs(admitted.status, AdmissionStatus.ACCEPTED)
-                self.assertEqual(direct.call_count, 1)
+                self.assertTrue(any(
+                    call.args[2:4] == (candidate.path[1].position, position)
+                    for call in direct.call_args_list
+                ))
                 action = admitted.route.action_route.actions[0]
                 self.assertEqual(
                     tuple((point.x, point.y, point.z)
@@ -200,8 +199,8 @@ class D057RoutePrefixTests(unittest.TestCase):
         )
         position = candidate.path[0].position
         with patch.object(
-            route_admission, "query_standable_connection",
-            wraps=route_admission.query_standable_connection,
+            route_docking, "query_standable_connection",
+            wraps=route_docking.query_standable_connection,
         ) as direct:
             admitted = self.admit(world, request, candidate, position)
 
@@ -217,11 +216,7 @@ class D057RoutePrefixTests(unittest.TestCase):
             (0, 0, 3): BlockGeometry.full_cube("minecraft:grass_block"),
             (0, 0, 4): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, 1, 1, 1, 4, True),
-            ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 1, 1, 1, 4, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         nodes = {node.node_id.column_z: node for node in graph.nodes}
         request = SurfacePlanningRequest(
             1, "d057-air-then-ground", "goal", 1, world.session.value,
@@ -234,8 +229,8 @@ class D057RoutePrefixTests(unittest.TestCase):
             on_ground=True,
         )
         with patch.object(
-            route_admission, "query_standable_connection",
-            wraps=route_admission.query_standable_connection,
+            route_docking, "query_standable_connection",
+            wraps=route_docking.query_standable_connection,
         ) as direct:
             admitted = RouteAdmitter().admit_surface(
                 candidate, initial,

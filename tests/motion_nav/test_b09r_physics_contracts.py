@@ -63,6 +63,27 @@ class B09RPhysicsContractsTests(unittest.TestCase):
         self.assertIs(result.status, StateBuildStatus.INVALID_INPUT)
         self.assertIn("game_mode", result.conflicts)
 
+    def test_body_dimensions_use_pose_height_and_observed_box_width(self):
+        from mc2p.motion_nav.body_state import POSE_HEIGHTS
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+
+        body = replace(self.frame.body, pose="standing", position=(.5, 64., .5),
+                       body_box=Aabb(.2, 64., .2, .8, 65.8, .8))
+        frame = replace(self.frame, body=body)
+        state = build_physics_state(
+            frame, JAVA_1_21_RULESET, self.assumptions).require_state()
+        self.assertEqual(state.body_height, POSE_HEIGHTS[body.pose])
+        self.assertEqual(state.body_width, body.body_box.max_x - body.body_box.min_x)
+        self.assertTrue(verified_start_state_matches(
+            state, replace(state, body_height=1.8)))
+
+    def test_food_sprint_eligibility_keeps_existing_threshold(self):
+        from mc2p.motion_nav.physics_types import food_allows_sprint
+
+        for food in range(21):
+            with self.subTest(food=food):
+                self.assertEqual(food_allows_sprint(food), food >= 7)
+
     def test_state_build_rejects_mixed_world_sessions(self):
         other = WorldSessionId("other-session")
         mixed_body = replace(self.frame.body, session=other)

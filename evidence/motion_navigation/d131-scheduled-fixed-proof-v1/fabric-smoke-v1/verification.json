@@ -1,0 +1,12 @@
+{
+  "schema": "mc2p.d131-fabric-smoke-verification.v1",
+  "status": "PASS",
+  "checks": {
+    "harness_semantic_hashes_match": true,
+    "production_raw_hashes_match": true,
+    "offline_preflight_pass": true,
+    "product_failure_typed": true,
+    "fabric_valid_completed_zero": true,
+    "matrix_not_run": true
+  }
+}

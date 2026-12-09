@@ -1,0 +1,20 @@
+{
+  "schema": "mc2p.d133-d1333-evidence-manifest.v1",
+  "files": [
+    {
+      "path": "component-gate.json",
+      "bytes": 3692,
+      "sha256": "8bf0adb8d30784ace0295a09161a62a16459e331e712173465cf498d2b5ab776"
+    },
+    {
+      "path": "verification-summary.json",
+      "bytes": 1063,
+      "sha256": "c8fe8347004fa4c4742a1580debec7a9cc5c904077d6a027d4628c7952f18e5d"
+    },
+    {
+      "path": "windows-admission-dispatch-timing.json",
+      "bytes": 16638,
+      "sha256": "7d0c9b529641a731b95d3f294cc29e954ccb8cf39e135349edbdeb0aba2659ef"
+    }
+  ]
+}

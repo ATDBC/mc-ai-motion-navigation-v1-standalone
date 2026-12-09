@@ -10,6 +10,7 @@ from mc2p.contracts.intent_source import (
     ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id,
 )
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.action_route_executor import ActionRouteState
 from mc2p.motion_nav.route_body_controller import RouteControl
 from tests.sim.runner import Event, _goal, run
@@ -79,13 +80,16 @@ class RouteHandoffTests(unittest.TestCase):
                 configured = replace(source, name=f"candidate_entry_{state.value}",
                     events=[Event("revise_forward", lambda c: c.tick >= 14, revise_forward)])
                 with patch.object(RouteControl, "advance", advance):
-                    result = run(configured, control_step=control)
+                    # This fixture exercises the moving ordinary-Walk interface.
+                    result = run(configured, control_step=control,
+                                 urgency=NavigationUrgency.UNHURRIED)
                 self.assertTrue(checked, "candidate never faced body selection")
                 self.assertEqual(result.outcome, "success", result.reason)
                 self.assertEqual(result.violations, [], result.reason)
 
     def test_ready_probe_first_route_input_loses_actual_runtime_arbitration(self):
-        source = next(s for s in SCENARIOS if s.name == "direct_drop_2")
+        # D167 walks off proved shallow ledges. A tall ledge still needs the probe.
+        source = next(s for s in SCENARIOS if s.name == "direct_drop_5_budget_2")
         injected = False
 
         def shared_control(context):
@@ -121,14 +125,14 @@ class RouteHandoffTests(unittest.TestCase):
                 injected = True
             return () if external_id is None else (external_id,)
 
-        result = run(replace(source, name="ready_probe_first_route_input_unselected"),
+        result = run(replace(source, name="ready_probe_first_route_input_unselected", landing_preview=False, require_landing_sight=True),
                      control_step=shared_control)
         self.assertTrue(injected)
         self.assertEqual(result.violations, [])
         self.assertEqual(result.outcome, "success", result.reason)
 
     def test_ready_probe_waits_for_selected_route_and_keeps_late_input_owner(self):
-        source = next(s for s in SCENARIOS if s.name == "direct_drop_2")
+        source = next(s for s in SCENARIOS if s.name == "direct_drop_5_budget_2")
         for late in (False, True):
             with self.subTest(late=late):
                 rejected = False
@@ -170,7 +174,7 @@ class RouteHandoffTests(unittest.TestCase):
                             self.assertIsNone(context.backend.applied_commands[-1][1])
                         transferred = True
 
-                result = run(replace(source, name=f"ready_probe_first_input_late_{late}"),
+                result = run(replace(source, name=f"ready_probe_first_input_late_{late}", landing_preview=False, require_landing_sight=True),
                              control_step=shared_control)
                 self.assertTrue(rejected, "READY probe boundary was not exercised")
                 self.assertTrue(transferred, "selected route did not receive probe responsibility")
@@ -184,7 +188,7 @@ class RouteHandoffTests(unittest.TestCase):
             events=[Event("revise_forward", lambda c: c.tick >= 14,
                           revise_forward)],
         )
-        result = run(scenario)
+        result = run(scenario, urgency=NavigationUrgency.UNHURRIED)
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertEqual(result.violations, [], result.reason)
         self.assertEqual(result.damage, 0.0)
@@ -253,7 +257,8 @@ class RouteHandoffTests(unittest.TestCase):
                 old_route_id = None
             return () if external_id is None else (external_id,)
 
-        result = run(configured, control_step=shared_control)
+        result = run(configured, control_step=shared_control,
+                     urgency=NavigationUrgency.UNHURRIED)
         self.assertTrue(injected, "successor candidate never faced arbitration")
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertEqual(result.violations, [], result.reason)
@@ -266,13 +271,14 @@ class RouteHandoffTests(unittest.TestCase):
                           revise_forward)],
             perturbations=Perturbations(late_ticks=frozenset({15})),
         )
-        result = run(configured)
+        result = run(configured, urgency=NavigationUrgency.UNHURRIED)
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertEqual(result.violations, [], result.reason)
         delayed = next(row for row in result.trace if row["tick"] == 15)
+        predecessor = next(row for row in result.trace if row["tick"] == 14)
         handoff = delayed["body_handoff"]
-        self.assertEqual(delayed["sample_state"], "lease_exhausted")
-        self.assertIsNone(delayed["applied_request"])
+        self.assertEqual(delayed["sample_state"], "leased")
+        self.assertEqual(delayed["applied_request"], predecessor["applied_request"])
         self.assertIsNotNone(handoff)
         self.assertEqual(handoff["disposition"], "transferable")
         self.assertEqual(handoff["successor"], delayed["route_id"])
@@ -321,7 +327,8 @@ class RouteHandoffTests(unittest.TestCase):
                     if driver.source is not None:
                         driver.tick(BehaviorProfileV0(), deadline)
 
-                result = run(configured, control_step=shared_control)
+                result = run(configured, control_step=shared_control,
+                             urgency=NavigationUrgency.UNHURRIED)
                 self.assertTrue(discarded)
                 self.assertEqual(
                     result.outcome,

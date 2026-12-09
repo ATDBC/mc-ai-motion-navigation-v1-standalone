@@ -294,6 +294,14 @@ class DamageKnockbackDetector:
         self._pending_residual: MotionResidualResult | None = None
         self._pending_damage: DamageFactV1 | None = None
 
+    @property
+    def has_pending_damage(self) -> bool:
+        """True when self-damage was detected and knockback attribution is pending."""
+        return (
+            self._pending_damage is not None
+            or self._damage._pending_damage_baseline is not None
+        )
+
     def observe(
         self,
         snapshot: ObservationSnapshotV3,

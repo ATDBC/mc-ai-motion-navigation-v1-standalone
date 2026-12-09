@@ -10,6 +10,8 @@ from mc2p.contracts.reset import ResetRequestV0
 from mc2p.motion_nav.async_work import AsyncWorkKind
 from mc2p.motion_nav.bridge_planner import BridgePlacementPolicy
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.air_motion import AirMotionProfile
 from mc2p.motion_nav.world_interaction import PlacementState
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
 from mc2p.skills.world_change_navigation_driver import RuntimeWorldChangeNavigationDriver
@@ -93,7 +95,11 @@ def placement_fixture(*, perturbations=None):
     seed_memory(runtime, scene)
     planner = InlinePlannerWorker()
     motion = InlineMotionWorker()
-    profiles = replace(NavigationSessionProfiles.load(Path("config/motion-navigation")), air=())
+    profiles = NavigationSessionProfiles.load(Path("config/motion-navigation"))
+    profiles = replace(profiles, action_profiles=ActionProfiles({
+        name: profile for name, profile in profiles.action_profiles.items()
+        if not isinstance(profile, AirMotionProfile)
+    }))
     session = NavigationSession("placement-sim", profiles, planner_worker=planner,
         motion_worker=motion, bridge_policy=BridgePlacementPolicy(maximum_blocks=1), clock_ns=lambda: clock[0])
     driver = RuntimeWorldChangeNavigationDriver(runtime, session, clock_ns=lambda: clock[0])

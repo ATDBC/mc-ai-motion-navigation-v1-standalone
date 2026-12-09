@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_public_manifest_cannot_redefine_a_full_manifest_file (tests.motion_nav.test_d129_invalid_harness.D129InvalidHarnessTests.test_public_manifest_cannot_redefine_a_full_manifest_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d129_invalid_harness.py", line 217, in test_public_manifest_cannot_redefine_a_full_manifest_file
+    with self.assertRaisesRegex(ValueError, "does not match full manifest"):
+AssertionError: ValueError not raised
+
+----------------------------------------------------------------------
+Ran 1 test in 0.062s
+
+FAILED (failures=1)

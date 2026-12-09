@@ -1,0 +1,46 @@
+{
+  "file_count": 8,
+  "files": [
+    {
+      "bytes": 851,
+      "path": "depth7-mutation.txt",
+      "sha256": "3e51e0ad8ba005dfa0a64a220d43768c36ab855fe276dbe5a5df7038bec31174"
+    },
+    {
+      "bytes": 446,
+      "path": "red.txt",
+      "sha256": "ae0e1acfa8fa1317707acc0fe577fb9ecf02f91130eb615fc7cceeaa8520e509"
+    },
+    {
+      "bytes": 1666,
+      "path": "semantic-hashes.json",
+      "sha256": "051e14c2f90d79e49b02bec2d56d94d33ede37b5a512327af52d4eae5b10feb8"
+    },
+    {
+      "bytes": 598,
+      "path": "standalone-tests.txt",
+      "sha256": "6e748b26a0ed16eaeb17d5c958b4b7fd7b89ef5ab831dfa2d71b6b8b7821d327"
+    },
+    {
+      "bytes": 1717,
+      "path": "summary.json",
+      "sha256": "3a1a9ffdc666312bf69b690f465b8b307b9a847fc7ca3d9cebc97cf181d0c286"
+    },
+    {
+      "bytes": 3855,
+      "path": "targeted-tests.txt",
+      "sha256": "7efc7566a88d9f6f1ff910de5efcac07171a5a78f7f4fe69f444511f1a65f3a6"
+    },
+    {
+      "bytes": 2472,
+      "path": "release-gates/summary.json",
+      "sha256": "56a6895816d610230ba63216d0e8146ac1bf285381fea2e41c75752b8bf4e0f3"
+    },
+    {
+      "bytes": 5278,
+      "path": "release-gates/manifest.json",
+      "sha256": "7212e37f694a96ff4c021b42ea1be6e865785895dba8efa6753493790590c7cc"
+    }
+  ],
+  "schema": "mc2p.d135-evidence-manifest.v1"
+}

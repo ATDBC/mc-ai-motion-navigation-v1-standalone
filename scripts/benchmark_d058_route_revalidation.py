@@ -1,6 +1,8 @@
 """Persist D058 route-revalidation and full F1-C preparation timings."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import argparse
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -245,9 +247,7 @@ def _tracker_case(
 
 
 def _route_control(route, initial) -> RouteControl:
-    executor = ActionRouteExecutor(
-        ordinary_profile(), jump_profile(), step_profile(),
-    )
+    executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
     executor.start(route.action_route, initial)
     return RouteControl(route, executor)
 

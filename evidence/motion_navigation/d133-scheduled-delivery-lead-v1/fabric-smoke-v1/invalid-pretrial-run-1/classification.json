@@ -1,0 +1,8 @@
+{
+  "fabric_started": false,
+  "classification": "INVALID_PRETRIAL_RUN/tool-launcher-import",
+  "schema": "mc2p.d133-invalid-pretrial.v1",
+  "repair": "use RepositoryJavaBinding.identity()",
+  "consumes_attempt": false,
+  "error": "launcher imported nonexistent repository_java_identity helper"
+}

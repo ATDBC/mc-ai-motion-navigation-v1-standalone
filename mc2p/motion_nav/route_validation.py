@@ -7,16 +7,22 @@ import math
 
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.async_work import AsyncWorkIdentity
-from mc2p.motion_nav.block_motion_traits import unsupported_motion_cells
-from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
+from mc2p.motion_nav.geometry import (
+    QueryStatus, occupied_cells_for_sweep, query_support,
+    required_cells_for_sweep, sweep,
+)
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
 from mc2p.motion_nav.ground_route_execution import GroundCompletionRegion
+from mc2p.motion_nav.standing_regions import CellKind, classify_cell
 from mc2p.motion_nav.support_surfaces import (
     SupportSurface,
     query_standable_connection,
+    query_subblock_walk_connection,
     query_support_surfaces,
+    subblock_walk_sweeps,
     validate_standable_region,
 )
+from mc2p.motion_nav.thin_snow import thin_snow_foundations_along, thin_snow_ground_view
 from mc2p.motion_nav.world_model import (
     Aabb,
     BlockPos,
@@ -147,6 +153,7 @@ class ActiveRouteValidation:
     refreshed_dependencies: tuple[BlockPos, ...] = ()
     missing_cells: tuple[BlockPos, ...] = ()
     queries_used: int = 0
+    current_action_affected: bool = True
 
     def __post_init__(self) -> None:
         if (type(self.disposition) is not ActiveRouteValidationDisposition
@@ -160,6 +167,8 @@ class ActiveRouteValidation:
         _sorted_positions(self.missing_cells, "missing validation cells")
         if type(self.queries_used) is not int or self.queries_used < 0:
             raise ContractViolation("validation query count must be nonnegative")
+        if type(self.current_action_affected) is not bool:
+            raise ContractViolation("current action impact must be boolean")
 
 
 @dataclass(slots=True)
@@ -563,6 +572,67 @@ class ActiveRouteValidationPlan:
         )
 
 
+def _ordinary_walk_reads(dx: int, dz: int) -> tuple[BlockPos, ...]:
+    body = Aabb(.2, 0., .2, .8, 1.8, .8)
+    direct = set(occupied_cells_for_sweep(body, (dx, 0., dz)))
+    reads = []
+    for position in required_cells_for_sweep(body, (dx, 0., dz)):
+        if position not in direct:
+            # The generic sweep tests the upper shadow before reading a
+            # lower owner. A blocked upper cell must trigger fallback here.
+            reads.append((position[0], position[1] + 1, position[2]))
+        reads.append(position)
+    return tuple(dict.fromkeys(reads))
+
+
+_ORDINARY_WALK_READS = {
+    direction: _ordinary_walk_reads(*direction)
+    for direction in ((-1, 0), (0, -1), (0, 1), (1, 0))
+}
+
+
+def _ordinary_surface_walk_edge(
+    world: WorldView, start: SupportSurface, end: SupportSurface, *,
+    body_height_blocks: float, query_cache: WorldQueryCache | None,
+    standing_query=None, track_bitmap_reads=False,
+) -> tuple[QueryStatus, tuple[BlockPos, ...]] | None:
+    if (type(world) is not WorldView or type(start) is not SupportSurface
+            or type(end) is not SupportSurface or body_height_blocks != 1.8
+            or query_cache is not None and (
+                type(query_cache) is not WorldQueryCache
+                or query_cache.world is not world)):
+        return None
+    sx, sy, sz = start.position
+    ex, ey, ez = end.position
+    cx, cz = start.node_id.column_x, start.node_id.column_z
+    tx, tz = end.node_id.column_x, end.node_id.column_z
+    direction = (tx - cx, tz - cz)
+    if (direction not in _ORDINARY_WALK_READS or sy != ey
+            or sy != math.floor(sy) or sx != cx + .5 or sz != cz + .5
+            or ex != tx + .5 or ez != tz + .5):
+        return None
+    dependencies = set(start.dependencies) | set(end.dependencies)
+    positions = tuple((cx + rx, int(sy) + ry, cz + rz)
+                      for rx, ry, rz in _ORDINARY_WALK_READS[direction])
+    get = world.cell if query_cache is None else query_cache.cell
+    if standing_query is None:
+        for position in positions:
+            required = CellKind.FULL if position[1] == sy - 1 else CellKind.AIR
+            if classify_cell(get(position)) is not required:
+                return None
+    else:
+        if track_bitmap_reads:
+            if query_cache is not None:
+                query_cache.record_dependencies(positions)
+            else:
+                for position in positions:
+                    world.cell(position)
+        if not standing_query.ordinary_walk(cx, int(sy), cz, tx, tz):
+            return None
+    dependencies.update(positions)
+    return QueryStatus.FEASIBLE, tuple(sorted(dependencies))
+
+
 def query_surface_walk_edge(
     world: WorldView,
     start: SupportSurface,
@@ -570,12 +640,36 @@ def query_surface_walk_edge(
     *,
     body_height_blocks: float = 1.8,
     query_cache: WorldQueryCache | None = None,
+    fast_path: bool = True,
+    standing_query=None,
+    track_bitmap_reads=False,
+    ground_profile: GroundMotionProfile | None = None,
 ) -> tuple[QueryStatus, tuple[BlockPos, ...]]:
-    """Replay the existing same-height edge proof with its four samples."""
-    if abs(end.position[1] - start.position[1]) > 1.0e-6:
-        return QueryStatus.UNSUPPORTED, tuple(sorted(
-            set(start.dependencies) | set(end.dependencies)
-        ))
+    """Prove a level leg or a short automatic step between adjacent surfaces."""
+    foundations = (*start.thin_snow_foundations, *end.thin_snow_foundations)
+    if foundations:
+        world = thin_snow_ground_view(world, foundations)
+        query_cache = WorldQueryCache(world)
+        fast_path = False
+    if fast_path and ground_profile is not None and body_height_blocks == 1.8:
+        cache = query_cache or WorldQueryCache(world)
+        cache.validate_for(world)
+        region = standing_query if standing_query is not None else cache.standing_query()
+        dependencies = region.prove(
+            start.position, end.position, .3, 0., ground_profile,
+            height=body_height_blocks, endpoints=(*start.dependencies, *end.dependencies),
+            query_cache=cache,
+        )
+        if dependencies is not None:
+            return QueryStatus.FEASIBLE, dependencies
+    elif fast_path:
+        ordinary = _ordinary_surface_walk_edge(
+            world, start, end, body_height_blocks=body_height_blocks,
+            query_cache=query_cache,
+            standing_query=standing_query, track_bitmap_reads=track_bitmap_reads,
+        )
+        if ordinary is not None:
+            return ordinary
     body = Aabb(
         start.position[0] - .3, start.position[1], start.position[2] - .3,
         start.position[0] + .3,
@@ -583,7 +677,23 @@ def query_surface_walk_edge(
         start.position[2] + .3,
     )
     dx = end.position[0] - start.position[0]
+    dy = end.position[1] - start.position[1]
     dz = end.position[2] - start.position[2]
+    if abs(dy) > 1.0e-6:
+        dependencies = set(start.dependencies) | set(end.dependencies)
+        cx, cz = start.node_id.column_x, start.node_id.column_z
+        tx, tz = end.node_id.column_x, end.node_id.column_z
+        if (abs(dy) > .6 + 1.e-9 or abs(cx - tx) + abs(cz - tz) != 1
+                or math.hypot(dx, dz) > 1.5 + 1.e-9
+                or ground_profile is not None and (
+                    not ground_profile.allows_support_materials(start.materials)
+                    or not ground_profile.allows_support_materials(end.materials))):
+            return QueryStatus.UNSUPPORTED, tuple(sorted(dependencies))
+        connection = query_subblock_walk_connection(
+            world, body, (dx, dy, dz), query_cache=query_cache, ground_profile=ground_profile,
+        )
+        dependencies.update(connection.dependencies)
+        return connection.status, tuple(sorted(dependencies))
     movement = sweep(
         body, (dx, 0.0, dz), world, query_cache=query_cache,
     )
@@ -593,11 +703,44 @@ def query_surface_walk_edge(
     )
     if movement.status is not QueryStatus.FEASIBLE:
         return movement.status, tuple(sorted(dependencies))
+    if ground_profile is not None and (
+            not ground_profile.allows_support_materials(start.materials)
+            or not ground_profile.allows_support_materials(end.materials)
+            or not ground_profile.allows_occupancy_cells(
+                world, occupied_cells_for_sweep(body, (dx, 0., dz)), query_cache)):
+        return QueryStatus.UNSUPPORTED, tuple(sorted(dependencies))
+    sx, sy, sz = start.position
+    ex, ey, ez = end.position
+    cx, cz = start.node_id.column_x, start.node_id.column_z
+    tx, tz = end.node_id.column_x, end.node_id.column_z
+    if (sy == ey and sy == math.floor(sy)
+            and abs(cx - tx) + abs(cz - tz) == 1
+            and cx <= sx < cx + 1 and cz <= sz < cz + 1
+            and tx <= ex < tx + 1 and tz <= ez < tz + 1
+            and min(sx, ex) - .3 >= min(cx, tx)
+            and max(sx, ex) + .3 <= max(cx, tx) + 1
+            and min(sz, ez) - .3 >= min(cz, tz)
+            and max(sz, ez) + .3 <= max(cz, tz) + 1):
+        floors = ((cx, int(sy) - 1, cz), (tx, int(sy) - 1, tz))
+        get_cell = world.cell if query_cache is None else query_cache.cell
+        facts = tuple(get_cell(position) for position in floors)
+        if all(fact.knowledge is CellKnowledge.BLOCK
+               and fact.block is not None and not fact.block.fluid
+               and fact.block.collision_kind == "full_cube" for fact in facts):
+            # The convex two-cell floor covers every intermediate footprint.
+            # Lower shape owners are shadowed by these same full cubes, so
+            # the sampled proof records only these floor dependencies too.
+            dependencies.update(floors)
+            if ground_profile is not None and not all(
+                    ground_profile.allows_support(fact.block) for fact in facts):
+                return QueryStatus.UNSUPPORTED, tuple(sorted(dependencies))
+            return QueryStatus.FEASIBLE, tuple(sorted(dependencies))
     for fraction in (.25, .5, .75, 1.0):
         support = query_support(
             body.moved(dx * fraction, 0.0, dz * fraction),
             world,
             query_cache=query_cache,
+            allows_support=(None if ground_profile is None else ground_profile.allows_support),
         )
         dependencies.update(support.dependencies)
         if support.status is not QueryStatus.FEASIBLE:
@@ -607,32 +750,23 @@ def query_surface_walk_edge(
     return QueryStatus.FEASIBLE, tuple(sorted(dependencies))
 
 
-def ground_profile_allows_dependency_blocks(
+def ground_profile_allows_walk_clearance(
     profile: GroundMotionProfile,
     world: WorldView,
-    dependencies: tuple[BlockPos, ...],
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+    *,
+    body_height_blocks: float = 1.8,
     query_cache: WorldQueryCache | None = None,
 ) -> bool:
-    """Apply the shared material capability rules to known dependency blocks."""
-    if profile.support_materials:
-        for position in dependencies:
-            fact = (
-                world.cell(position)
-                if query_cache is None else query_cache.cell(position)
-            )
-            if (fact.knowledge is CellKnowledge.BLOCK
-                    and fact.block is not None
-                    and fact.block.material_key not in profile.support_materials):
-                return False
-    if profile.motion_catalog is not None and profile.ground_model_id is not None:
-        return not unsupported_motion_cells(
-            profile.motion_catalog,
-            world,
-            dependencies,
-            profile.ground_model_id,
-            query_cache=query_cache,
-        )
-    return True
+    """Check the body clearance of a previously proved standing-width path."""
+    x, y, z = start
+    body = Aabb(x - .3, y, z - .3, x + .3, y + body_height_blocks, z + .3)
+    delta = (end[0] - x, end[1] - y, end[2] - z)
+    if 1.e-9 < abs(delta[1]) <= .6 + 1.e-9:
+        return all(profile.allows_occupancy_cells(world, occupied_cells_for_sweep(box, move), query_cache)
+                   for box, move in subblock_walk_sweeps(body, delta))
+    return profile.allows_occupancy_cells(world, occupied_cells_for_sweep(body, delta), query_cache)
 
 
 def replay_walk_validation_recipe(
@@ -656,6 +790,7 @@ def replay_walk_validation_recipe(
             args.end_surface,
             body_height_blocks=args.body_height_blocks,
             query_cache=cache,
+            ground_profile=recipe.ground_profile,
         )
     elif recipe.query_kind is WalkValidationQueryKind.STANDABLE_CONNECTION:
         assert recipe.standable_connection is not None
@@ -669,6 +804,8 @@ def replay_walk_validation_recipe(
             body_height=args.body_height_blocks,
             observed_start_minimum_support=args.observed_start_minimum_support,
             query_cache=cache,
+            ground_profile=recipe.ground_profile,
+            allow_thin_snow=True,
         )
         status, dependencies = result.status, result.dependencies
     else:
@@ -678,20 +815,32 @@ def replay_walk_validation_recipe(
         current = query_support_surfaces(world, node.column_x, node.column_z,
             args.expected_region.support_height, args.expected_region.support_height,
             body_width=args.body_width_blocks, body_height=args.body_height_blocks,
-            minimum_support_fraction=args.minimum_support_fraction)
+            minimum_support_fraction=args.minimum_support_fraction, allow_thin_snow=True)
         surface = next((s for s in current.surfaces if s.node_id == node), None)
         if current.status is not QueryStatus.FEASIBLE or surface is None:
             return (current.status if current.status is not QueryStatus.FEASIBLE else QueryStatus.BLOCKED,
                     current.dependencies)
-        result = validate_standable_region(
-            world, surface, args.goal_region, args.expected_region,
-            body_width=args.body_width_blocks,
-            body_height=args.body_height_blocks, minimum_support_fraction=args.minimum_support_fraction,
-            allowed_materials=recipe.ground_profile.support_materials, query_cache=cache)
+        def check_region(view, view_cache):
+            return validate_standable_region(
+                view, surface, args.goal_region, args.expected_region,
+                body_width=args.body_width_blocks,
+                body_height=args.body_height_blocks, minimum_support_fraction=args.minimum_support_fraction,
+                ground_profile=recipe.ground_profile, query_cache=view_cache)
+
+        result = check_region(world, cache)
         status, dependencies = result.status, result.dependencies
-    if (status is QueryStatus.FEASIBLE
-            and not ground_profile_allows_dependency_blocks(
-                recipe.ground_profile, world, dependencies, cache
-            )):
-        status = QueryStatus.UNSUPPORTED
+        if status is QueryStatus.NEEDS_INFORMATION:
+            bounds = args.expected_region.bounds
+            y = args.expected_region.support_height
+            foundations = thin_snow_foundations_along(
+                world, (bounds.min_x, y, bounds.min_z), (bounds.max_x, y, bounds.max_z),
+                half_width=args.body_width_blocks / 2,
+            )
+            if foundations:
+                projected = thin_snow_ground_view(world, foundations)
+                result = check_region(projected, WorldQueryCache(projected))
+                proof_dependencies = set(result.dependencies)
+                proof_dependencies.update(source.snow_cell for source in foundations
+                                          if source.floor_cell in proof_dependencies)
+                status, dependencies = result.status, tuple(sorted(proof_dependencies))
     return status, dependencies

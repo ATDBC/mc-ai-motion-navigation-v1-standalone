@@ -1,0 +1,13 @@
+{
+  "files": {
+    "README.md": "beebdb020997bb7b769eafd8f8c67b09e5bba0e1377ff0e477f76067636f8a7a",
+    "adjacent.txt": "340e4199267fd42a62319760fee185e2efa16513e3ecede8394d4fbaf852c96c",
+    "green-adjacent.txt": "648b434c6c5309a326979a9cb29c6bf7f805fa5010d3b222bfed5544a00709e2",
+    "green.txt": "93d9d365c43cf9fad5d6a171dfa7344002bcb75559e11cccb78f389921ad0385",
+    "harness-semantic-hashes.json": "769151da11dc13c0707f0ad1227c60c0c19c1e78f0b175d31ac18f752b53f6ca",
+    "red.txt": "7191314f02aa8478f0d35b3ea6fa5b8e7efc3b0b02566df7f182066481a6efb8",
+    "standalone-config.txt": "edd69a3da43e8396e0f4915bf7c0781826c194d25dcce3d1320f4bb0719f2d22",
+    "summary.json": "33263d1e34171e1f0647ddff48cfe683a16ec747fae1d497e203687ba6806ac6"
+  },
+  "schema_version": "mc2p.d130-evidence-manifest.v1"
+}

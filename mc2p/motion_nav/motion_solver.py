@@ -6,7 +6,6 @@ from enum import StrEnum
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import (
@@ -17,39 +16,97 @@ from mc2p.motion_nav.online_motion import (
     project_movement_command,
 )
 from mc2p.motion_nav.motion_chain import (
-    FallbackCandidate, FallbackTailProof, FixedSuccessorSpec, SuccessorFeasibilityBinding,
-    fallback_release_witness_body_ready, fallback_requires_continuous_support,
-    fallback_terminal_body_ready, main_suffix_digest, preserve_current_neutral_fallback,
+    FallbackCandidate, FallbackTailProof, PreloadedMotionTail,
+    _optional_pickle_state, _restore_optional_pickle_state,
+    fallback_terminal_body_ready, preserve_current_neutral_fallback,
     validate_fallback_candidates,
 )
-from mc2p.motion_nav.geometry import QueryStatus, query_support
 from mc2p.motion_nav.motion_risk import (
     TaskDamageBudget, conservative_plain_fall_damage_points,
 )
 from mc2p.motion_nav.physics_1_21 import step
-from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds, PhysicsWorldView
+from mc2p.motion_nav.physics_adapter import PhysicsWorldView
 from mc2p.motion_nav.physics_types import (
-    CalculationStatus, JAVA_1_21_RULESET, PhysicsState, TickInput,
+    CalculationStatus, JAVA_1_21_RULESET, PhysicsState, TickInput, food_allows_sprint,
 )
 from mc2p.motion_nav.world_model import BlockPos
-from mc2p.motion_nav.segment_entry import MotionContinuationRequirement
-
-if TYPE_CHECKING:
-    from mc2p.motion_nav.prepared_motion import PreparedComputeResult, PreparedMotionRequest
-    from mc2p.motion_nav.world_snapshot import SealedSnapshot
+from mc2p.motion_nav.segment_entry import MotionContinuationRequirement, TURN_SUCCESSOR_ENTRY
 
 
 SOLVER_ID = "r4-moving-one-cell-gap-command-search-v1"
 _PROJECTION_ID = "mc2p.input-projection.v1"
 _CARDINAL_DIRECTIONS = frozenset({(0, 1), (1, 0), (0, -1), (-1, 0)})
+_MAX_PREPARED_ENTRY_PREFIX_TICKS = 5
+# D139 modeled courses: 3 improves continuity; the fourth replay costs more
+# than its extra delivery margin saves. JumpUp and ControlledDrop share it.
+SAFE_ACTION_START_TICKS = 3
 _STABLE_SPEED_LIMIT_PER_TICK = 0.01
-_HEADING_TOLERANCE_RADIANS = math.radians(1.0)
+HEADING_TOLERANCE_RADIANS = math.radians(1.0)
 
 
-class MotionSolveKind(StrEnum):
-    JUMP_GAP = "jump_gap"
-    JUMP_UP = "jump_up"
-    CONTROLLED_DROP = "controlled_drop"
+def _memoized_step():
+    """Share complete step results only within one solve or revalidation.
+
+    State, input and ruleset use their complete immutable dataclass keys.
+    PhysicsWorldView uses object identity, so distinct snapshots stay distinct.
+    Recovery deadlines, accumulated damage and proof assembly remain local to
+    each boundary; none of those decisions is cached here.
+    """
+    results = {}
+
+    def calculate(state, tick_input, world, ruleset):
+        key = (state, tick_input, world, ruleset)
+        result = results.get(key)
+        if result is None:
+            result = step(state, tick_input, world, ruleset)
+            results[key] = result
+        return result
+
+    def read_cells():
+        return tuple(sorted({p for result in results.values() for p in result.dependencies}))
+
+    return calculate, read_cells
+
+
+def _registered_solve_kind(kind) -> bool:
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    return type(kind) is str and solving_action_spec(kind) is not None
+
+
+def _allows_extended_start_window(kind: str) -> bool:
+    return maximum_start_ticks(kind) > 2
+
+
+def minimum_prewarm_prefix_ticks(kind: str) -> int:
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    return solving_action_spec(kind).minimum_prewarm_prefix_ticks
+
+
+def entry_state_can_settle(kind: str) -> bool:
+    """D138 T8: kinds whose transient entry speed/yaw may settle on the ground."""
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    spec = solving_action_spec(kind)
+    return spec is not None and spec.can_settle_on_ground_before_start
+
+
+def widest_start_window_ticks() -> int:
+    """The widest proved start window of any kind; per-kind limits stay below."""
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
+    return max(spec.maximum_start_ticks for spec in ACTION_REGISTRY.specs)
+
+
+def maximum_start_ticks(kind: str) -> int:
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    return solving_action_spec(kind).maximum_start_ticks
+
+
+def _allows_ground_wall_contact(request) -> bool:
+    """D139: only JumpUp may wait/prepare against its step face while grounded
+    at its anchor height. A wider drop window grants no wall-contact permission.
+    """
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    return (type(request) is AirTransitionSolveRequest
+            and solving_action_spec(request.kind).allows_wall_contact_while_preparing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +118,13 @@ class AirTransitionCommandTemplate:
     post_action_axis: int
     post_action_ticks: int
     post_action_sprint: bool | None = None
+    post_action_until_landing: bool = field(default=False, kw_only=True)
+
+    def __getstate__(self):
+        return _optional_pickle_state(self, "post_action_until_landing", False)
+
+    def __setstate__(self, state):
+        _restore_optional_pickle_state(self, state, "post_action_until_landing", False)
 
     def __post_init__(self) -> None:
         if (type(self.pre_action_forward_ticks) is not int
@@ -79,19 +143,33 @@ class AirTransitionCommandTemplate:
             raise ContractViolation("air transition post-action command is invalid")
         if self.post_action_sprint is not None and type(self.post_action_sprint) is not bool:
             raise ContractViolation("post-action sprint must be explicit or inherited")
+        if (type(self.post_action_until_landing) is not bool
+                or self.post_action_until_landing and (
+                    self.post_action_axis != 1 or not self.jump
+                    or self.post_action_sprint is not True)):
+            raise ContractViolation("until-landing input requires an explicit forward sprint jump")
 
 
 @dataclass(frozen=True, slots=True)
 class AirTransitionSolverPolicy:
-    kind: MotionSolveKind
+    kind: str
     solver_id: str
     maximum_entry_speed_blocks_per_second: float
     direction_check_minimum_speed_blocks_per_second: float
     maximum_velocity_heading_error_degrees: float
     templates: tuple[AirTransitionCommandTemplate, ...]
+    preloaded_air_tail: bool = False
+
+    def __getstate__(self):
+        return _optional_pickle_state(self, "preloaded_air_tail", False)
+
+    def __setstate__(self, state):
+        _restore_optional_pickle_state(self, state, "preloaded_air_tail", False)
 
     def __post_init__(self) -> None:
-        if type(self.kind) is not MotionSolveKind:
+        if type(self.preloaded_air_tail) is not bool:
+            raise ContractViolation("preloaded airborne tail declaration must be boolean")
+        if not _registered_solve_kind(self.kind):
             raise ContractViolation("air transition policy requires a solve kind")
         require_identifier(self.solver_id, "air transition solver policy id")
         values = (
@@ -116,110 +194,18 @@ class AirTransitionSolverPolicy:
             raise ContractViolation("air transition templates must be bounded and unique")
 
 
-@dataclass(frozen=True, slots=True)
-class GapCommandTemplate:
-    pre_jump_forward_ticks: int
-    post_jump_axis: int
-    post_jump_ticks: int
-
-    def __post_init__(self) -> None:
-        if (type(self.pre_jump_forward_ticks) is not int
-                or not 0 <= self.pre_jump_forward_ticks <= 4):
-            raise ContractViolation("gap pre-jump ticks must be within 0..4")
-        if type(self.post_jump_axis) is not int or self.post_jump_axis not in {-1, 0, 1}:
-            raise ContractViolation("gap post-jump axis must be -1, 0 or 1")
-        if (type(self.post_jump_ticks) is not int
-                or not 0 <= self.post_jump_ticks <= 6
-                or (self.post_jump_axis == 0) != (self.post_jump_ticks == 0)):
-            raise ContractViolation("gap post-jump axis and duration disagree")
-
-
-@dataclass(frozen=True, slots=True)
-class GapSolverPolicy:
-    solver_id: str
-    maximum_entry_speed_blocks_per_second: float
-    direction_check_minimum_speed_blocks_per_second: float
-    maximum_velocity_heading_error_degrees: float
-    templates: tuple[GapCommandTemplate, ...]
-
-    def __post_init__(self) -> None:
-        require_identifier(self.solver_id, "gap solver policy id")
-        values = (
-            self.maximum_entry_speed_blocks_per_second,
-            self.direction_check_minimum_speed_blocks_per_second,
-            self.maximum_velocity_heading_error_degrees,
-        )
-        if any(type(value) not in (int, float) or not math.isfinite(float(value))
-               for value in values):
-            raise ContractViolation("gap solver policy values must be finite")
-        if (self.maximum_entry_speed_blocks_per_second <= 0
-                or self.direction_check_minimum_speed_blocks_per_second < 0
-                or self.direction_check_minimum_speed_blocks_per_second
-                   > self.maximum_entry_speed_blocks_per_second
-                or not 0 < self.maximum_velocity_heading_error_degrees <= 45):
-            raise ContractViolation("gap solver policy speed or direction range is invalid")
-        if (type(self.templates) is not tuple or not self.templates
-                or len(self.templates) > 64
-                or any(type(value) is not GapCommandTemplate for value in self.templates)
-                or len(set(self.templates)) != len(self.templates)):
-            raise ContractViolation("gap solver policy templates must be bounded and unique")
-
-
-DEFAULT_GAP_SOLVER_POLICY = GapSolverPolicy(
-    SOLVER_ID,
-    3.0,
-    0.5,
-    5.0,
-    (
-        GapCommandTemplate(0, 1, 1),
-        GapCommandTemplate(0, 0, 0),
-        GapCommandTemplate(0, -1, 1),
-        GapCommandTemplate(0, -1, 2),
-        GapCommandTemplate(0, -1, 3),
-        GapCommandTemplate(0, -1, 4),
-        GapCommandTemplate(0, -1, 5),
-        GapCommandTemplate(1, 0, 0),
-        GapCommandTemplate(1, -1, 1),
-        GapCommandTemplate(1, -1, 2),
-        GapCommandTemplate(1, -1, 3),
-        GapCommandTemplate(1, -1, 4),
-    ),
-)
-
-
-def load_gap_solver_policy(path: Path) -> GapSolverPolicy:
-    if not isinstance(path, Path):
-        raise ContractViolation("gap solver policy path must be a Path")
-    try:
-        value = json.loads(path.read_text("utf-8"))["verified_gap_solver"]
-        return GapSolverPolicy(
-            value["solver_id"],
-            value["maximum_entry_speed_blocks_per_second"],
-            value["direction_check_minimum_speed_blocks_per_second"],
-            value["maximum_velocity_heading_error_degrees"],
-            tuple(GapCommandTemplate(
-                item["pre_jump_forward_ticks"],
-                item["post_jump_axis"],
-                item["post_jump_ticks"],
-            ) for item in value["templates"]),
-        )
-    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-        if isinstance(error, ContractViolation):
-            raise
-        raise ContractViolation("gap solver policy document is invalid") from error
-
-
 def load_air_transition_solver_policies(
-        path: Path) -> dict[MotionSolveKind, AirTransitionSolverPolicy]:
+        path: Path) -> dict[str, AirTransitionSolverPolicy]:
     if not isinstance(path, Path):
         raise ContractViolation("air transition policy path must be a Path")
+    from mc2p.motion_nav.actions.registry import ACTION_REGISTRY
     try:
         root = json.loads(path.read_text("utf-8"))
         if root["schema"] != "mc2p.verified-height-transitions.v1":
             raise ContractViolation("unsupported air transition policy schema")
-        policies: dict[MotionSolveKind, AirTransitionSolverPolicy] = {}
+        policies: dict[str, AirTransitionSolverPolicy] = {}
         for raw_kind, value in root["air_transition_solvers"].items():
-            kind = MotionSolveKind(raw_kind)
+            kind = raw_kind
             policy = AirTransitionSolverPolicy(
                 kind,
                 value["solver_id"],
@@ -233,12 +219,15 @@ def load_air_transition_solver_policies(
                     item["sprint"],
                     item["post_action_axis"],
                     item["post_action_ticks"],
+                    item.get("post_action_sprint"),
+                    post_action_until_landing=item.get("post_action_until_landing", False),
                 ) for item in value["templates"]),
+                preloaded_air_tail=value.get("preloaded_air_tail", False),
             )
             if kind in policies:
                 raise ContractViolation("duplicate air transition solve kind")
             policies[kind] = policy
-        if set(policies) != set(MotionSolveKind):
+        if set(policies) != {spec.kind_name for spec in ACTION_REGISTRY.specs if spec.needs_solving}:
             raise ContractViolation("air transition policies must cover all solve kinds")
         return policies
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -247,10 +236,7 @@ def load_air_transition_solver_policies(
         raise ContractViolation("air transition policy document is invalid") from error
 
 
-DEFAULT_AIR_TRANSITION_POLICIES = load_air_transition_solver_policies(
-    Path(__file__).parents[2]
-    / "config" / "motion-navigation" / "verified-height-transitions-v1.json"
-)
+
 
 
 class SolveStatus(StrEnum):
@@ -263,6 +249,20 @@ class SolveStatus(StrEnum):
     NO_SOLUTION_WITHIN_SEARCH = "no_solution_within_search"
     INVALID_INPUT = "invalid_input"
     INTERNAL_ERROR = "internal_error"
+
+
+_TRAJECTORY_UNSUPPORTED_REASONS = frozenset({
+    "pose_clearance_shape_not_supported",
+    "surface_motion_rule_not_supported",
+    "sneak_support_shape_not_supported",
+    "collision_shape_not_supported",
+    "contact_material_motion_rule_not_supported",
+})
+
+
+def _trajectory_is_unsupported(reasons: tuple[str, ...]) -> bool:
+    # Unsupported body, effects and input projection apply to every template.
+    return bool(reasons) and _TRAJECTORY_UNSUPPORTED_REASONS.issuperset(reasons)
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,117 +282,23 @@ class LandingRegion:
             raise ContractViolation("landing region must have positive area")
 
     def contains(self, state: PhysicsState, *, epsilon: float = 1.0e-7) -> bool:
+        return self._contains_with_forward_exit(state, (0, 0), epsilon=epsilon)
+
+    def _contains_with_forward_exit(
+            self, state: PhysicsState, forward_exit: tuple[int, int],
+            *, epsilon: float = 1.0e-7) -> bool:
         x, y, z = state.position
-        return (self.min_x - epsilon <= x <= self.max_x + epsilon
-                and self.min_z - epsilon <= z <= self.max_z + epsilon
+        dx, dz = forward_exit
+        return ((dx == -1 or self.min_x - epsilon <= x)
+                and (dx == 1 or x <= self.max_x + epsilon)
+                and (dz == -1 or self.min_z - epsilon <= z)
+                and (dz == 1 or z <= self.max_z + epsilon)
                 and math.isclose(y, self.surface_y, abs_tol=epsilon))
 
 
 @dataclass(frozen=True, slots=True)
-class GapSolveRequest:
-    direction: tuple[int, int]
-    landing: LandingRegion
-    execution_window: CandidateExecutionWindow
-    max_candidates: int = 12
-    max_ticks: int = 20
-    exit_direction: tuple[int, int] | None = None
-    exit_motion_ticks: int = 0
-    policy: GapSolverPolicy = DEFAULT_GAP_SOLVER_POLICY
-    recovery_horizon_ticks: int | None = None
-    continuation: MotionContinuationRequirement | None = None
-    fallback_candidates: tuple[FallbackCandidate, ...] | None = None
-    allow_committed_main_suffix: bool = field(default=False, kw_only=True)
-    fixed_successor_spec: FixedSuccessorSpec | None = field(default=None, kw_only=True)
-
-    def __post_init__(self) -> None:
-        if self.fixed_successor_spec is not None and type(self.fixed_successor_spec) is not FixedSuccessorSpec:
-            raise ContractViolation("fixed successor declaration must be typed")
-        if type(self.allow_committed_main_suffix) is not bool:
-            raise ContractViolation("committed main suffix permission must be boolean")
-        if self.direction not in _CARDINAL_DIRECTIONS:
-            raise ContractViolation("B10 gap solver requires a cardinal direction")
-        if type(self.landing) is not LandingRegion:
-            raise ContractViolation("gap solver requires a landing region")
-        if self.continuation is not None and type(self.continuation) is not MotionContinuationRequirement:
-            raise ContractViolation("gap continuation must be typed")
-        if type(self.execution_window) is not CandidateExecutionWindow:
-            raise ContractViolation("gap solver requires an execution window")
-        if (self.execution_window.latest_start_tick
-                - self.execution_window.earliest_start_tick > 1):
-            raise ContractViolation(
-                "gap solver start window must cover at most two movement ticks"
-            )
-        if type(self.policy) is not GapSolverPolicy:
-            raise ContractViolation("gap solver requires a typed policy")
-        if type(self.max_candidates) is not int or not 1 <= self.max_candidates <= 64:
-            raise ContractViolation("gap solver candidate budget must be within 1..64")
-        if type(self.max_ticks) is not int or not 12 <= self.max_ticks <= 60:
-            raise ContractViolation("gap solver tick budget must be within 12..60")
-        recovery_ticks = (
-            self.max_ticks if self.recovery_horizon_ticks is None
-            else self.recovery_horizon_ticks
-        )
-        if type(recovery_ticks) is not int or not 1 <= recovery_ticks <= 60:
-            raise ContractViolation("gap recovery horizon must be within 1..60")
-        object.__setattr__(self, "recovery_horizon_ticks", recovery_ticks)
-        fallbacks = self.fallback_candidates
-        if fallbacks is None:
-            fallbacks = (preserve_current_neutral_fallback(),)
-            object.__setattr__(self, "fallback_candidates", fallbacks)
-        validate_fallback_candidates(fallbacks)
-        if self.exit_direction is None:
-            if self.exit_motion_ticks != 0:
-                raise ContractViolation("stable gap exit cannot request exit motion")
-        elif (self.exit_direction not in _CARDINAL_DIRECTIONS
-              or type(self.exit_motion_ticks) is not int
-              or not 1 <= self.exit_motion_ticks <= 4):
-            raise ContractViolation(
-                "moving gap exit requires a cardinal direction and 1..4 ticks"
-            )
-
-    def as_air_transition(self) -> AirTransitionSolveRequest:
-        templates = tuple(AirTransitionCommandTemplate(
-            value.pre_jump_forward_ticks, 1, True, True,
-            value.post_jump_axis, value.post_jump_ticks,
-        ) for value in self.policy.templates)
-        if self.continuation is not None:
-            # Replace two templates within the same twelve-candidate budget;
-            # sustain forward only within the existing 20-tick rollout.
-            templates = (
-                AirTransitionCommandTemplate(0, 1, True, True, 1, 19, False),
-                AirTransitionCommandTemplate(0, 1, True, True, 1, 19, True),
-                *templates[:10],
-            )
-        policy = AirTransitionSolverPolicy(
-            MotionSolveKind.JUMP_GAP,
-            self.policy.solver_id,
-            self.policy.maximum_entry_speed_blocks_per_second,
-            self.policy.direction_check_minimum_speed_blocks_per_second,
-            self.policy.maximum_velocity_heading_error_degrees,
-            templates,
-        )
-        return AirTransitionSolveRequest(
-            MotionSolveKind.JUMP_GAP,
-            self.direction,
-            self.landing,
-            self.execution_window,
-            TaskDamageBudget(),
-            self.max_candidates,
-            self.max_ticks,
-            self.exit_direction,
-            self.exit_motion_ticks,
-            policy,
-            recovery_horizon_ticks=self.recovery_horizon_ticks,
-            continuation=self.continuation,
-            fallback_candidates=self.fallback_candidates,
-            allow_committed_main_suffix=self.allow_committed_main_suffix,
-            fixed_successor_spec=self.fixed_successor_spec,
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class AirTransitionSolveRequest:
-    kind: MotionSolveKind
+    kind: str
     direction: tuple[int, int]
     landing: LandingRegion
     execution_window: CandidateExecutionWindow
@@ -405,15 +311,24 @@ class AirTransitionSolveRequest:
     recovery_horizon_ticks: int | None = None
     continuation: MotionContinuationRequirement | None = None
     fallback_candidates: tuple[FallbackCandidate, ...] | None = None
-    allow_committed_main_suffix: bool = field(default=False, kw_only=True)
-    fixed_successor_spec: FixedSuccessorSpec | None = field(default=None, kw_only=True)
+    walk_off_first_all_drop_heights: bool = field(default=True, kw_only=True)
+    allow_stable_exit_fallback: bool = field(default=False, kw_only=True)
+
+    def __getstate__(self):
+        return _optional_pickle_state(self, "allow_stable_exit_fallback", False)
+
+    def __setstate__(self, state):
+        _restore_optional_pickle_state(self, state, "allow_stable_exit_fallback", False)
 
     def __post_init__(self) -> None:
-        if self.fixed_successor_spec is not None and type(self.fixed_successor_spec) is not FixedSuccessorSpec:
-            raise ContractViolation("fixed successor declaration must be typed")
-        if type(self.allow_committed_main_suffix) is not bool:
-            raise ContractViolation("committed main suffix permission must be boolean")
-        if type(self.kind) is not MotionSolveKind:
+        if type(self.walk_off_first_all_drop_heights) is not bool:
+            raise ContractViolation("walk-off ordering option must be boolean")
+        if type(self.allow_stable_exit_fallback) is not bool:
+            raise ContractViolation("stable exit fallback option must be boolean")
+        if self.allow_stable_exit_fallback and (
+                self.continuation is not None or self.exit_direction is None):
+            raise ContractViolation("stable exit fallback requires an uncontinued exit direction")
+        if not _registered_solve_kind(self.kind):
             raise ContractViolation("air transition request requires a solve kind")
         if self.direction not in _CARDINAL_DIRECTIONS:
             raise ContractViolation("air transition requires a cardinal direction")
@@ -424,12 +339,12 @@ class AirTransitionSolveRequest:
         if type(self.execution_window) is not CandidateExecutionWindow:
             raise ContractViolation("air transition requires an execution window")
         if (self.execution_window.latest_start_tick
-                - self.execution_window.earliest_start_tick > 1):
-            raise ContractViolation("air transition window covers at most two ticks")
+                - self.execution_window.earliest_start_tick >= maximum_start_ticks(self.kind)):
+            raise ContractViolation("air transition window exceeds its kind's start tick limit")
         if type(self.damage_budget) is not TaskDamageBudget:
             raise ContractViolation("air transition damage budget must be typed")
         if (type(self.policy) is not AirTransitionSolverPolicy
-                or self.policy.kind is not self.kind):
+                or self.policy.kind != self.kind):
             raise ContractViolation("air transition request policy is detached")
         if type(self.max_candidates) is not int or not 1 <= self.max_candidates <= 64:
             raise ContractViolation("air transition candidate budget is invalid")
@@ -447,6 +362,12 @@ class AirTransitionSolveRequest:
             fallbacks = (preserve_current_neutral_fallback(),)
             object.__setattr__(self, "fallback_candidates", fallbacks)
         validate_fallback_candidates(fallbacks)
+        if self.policy.preloaded_air_tail and any(
+                candidate.tick_input.forward != 0.0
+                or candidate.tick_input.strafe != 0.0
+                or candidate.tick_input.jump or candidate.tick_input.sneak
+                or candidate.tick_input.sprint for candidate in fallbacks):
+            raise ContractViolation("preloaded airborne tail must release to neutral")
         if self.exit_direction is None:
             if self.exit_motion_ticks != 0:
                 raise ContractViolation("stable air transition cannot carry exit ticks")
@@ -483,6 +404,13 @@ class VerifiedMotionStartVariant:
     world_dependencies: tuple[BlockPos, ...]
     resource_incomplete_reasons: tuple[str, ...]
     fallback_tails: tuple[FallbackTailProof, ...] = ()
+    preloaded_tail: PreloadedMotionTail | None = field(default=None, kw_only=True)
+
+    def __getstate__(self):
+        return _optional_pickle_state(self, "preloaded_tail")
+
+    def __setstate__(self, state):
+        _restore_optional_pickle_state(self, state, "preloaded_tail")
 
     def __post_init__(self) -> None:
         require_nonnegative_int(self.start_tick, "verified start tick")
@@ -506,33 +434,41 @@ class VerifiedMotionStartVariant:
                 != tuple(sorted(set(self.resource_incomplete_reasons)))):
             raise ContractViolation("verified start resource reasons must be unique")
         _validate_fallback_references(
-            self.tick_inputs, self.trajectory, self.fallback_tails,
+            self.trajectory, self.fallback_tails,
             self.world_dependencies, self.resource_incomplete_reasons,
-            self.release_safe_command_indices)
+            self.release_safe_command_indices, self.preloaded_tail, self.tick_inputs)
 
 
 def _validate_fallback_references(
-        inputs, trajectory, tails, dependencies, resource_reasons, release_safe_indices):
+        trajectory, tails, dependencies, resource_reasons, release_safe_indices,
+        preloaded_tail=None, tick_inputs=()):
     if (type(tails) is not tuple or len(tails) != len(trajectory)
             or any(state.session != trajectory[0].session
                    or state.movement_tick_id != trajectory[0].movement_tick_id + index
                    for index, state in enumerate(trajectory))):
         raise ContractViolation("verified main trajectory or fallback references are incomplete")
+    if preloaded_tail is not None:
+        if (type(preloaded_tail) is not PreloadedMotionTail
+                or preloaded_tail.jump_command_index >= len(trajectory) - 1
+                or not trajectory[preloaded_tail.jump_command_index].on_ground
+                or trajectory[preloaded_tail.jump_command_index + 1].on_ground
+                or preloaded_tail.end_boundary_index >= len(trajectory)
+                or not trajectory[preloaded_tail.end_boundary_index].on_ground
+                or any(state.on_ground for state in trajectory[
+                    preloaded_tail.jump_command_index + 1:preloaded_tail.end_boundary_index])):
+            raise ContractViolation("preloaded tail must finish at the first landing")
     for index, tail in enumerate(tails):
+        if type(tail) is not FallbackTailProof:
+            raise ContractViolation("verified fallback must be typed")
+        remaining = 0 if preloaded_tail is None else preloaded_tail.remaining_ticks(index)
+        if tail.preloaded_inputs != tuple(tick_inputs[index:index + remaining]):
+            raise ContractViolation("fallback preloaded prefix differs from the parent's remaining tail")
         if (type(tail) is not FallbackTailProof or tail.boundary_index != index
-                or not index <= tail.recovery_boundary_index < len(trajectory)
+                or tail.recovery_boundary_index != index
                 or tail.trajectory[0] != trajectory[tail.recovery_boundary_index]
                 or not set(tail.dependencies).issubset(dependencies)
                 or not set(tail.resource_incomplete_reasons).issubset(resource_reasons)):
             raise ContractViolation("verified fallback is detached from its parent")
-        recovered = tail.recovery_boundary_index
-        if recovered > index:
-            if (not trajectory[recovered].on_ground
-                    or tail.main_suffix_digest != main_suffix_digest(
-                        inputs[index:recovered], trajectory[index:recovered + 1])
-                    or replace(tail, boundary_index=recovered, main_suffix_digest=None)
-                       != tails[recovered]):
-                raise ContractViolation("committed fallback differs from its parent suffix or exit tail")
     if release_safe_indices != _immediate_release_indices(tails):
         raise ContractViolation("release-safe indices must name only immediate fallback boundaries")
 
@@ -572,7 +508,8 @@ class VerifiedMotionPreparation:
     def __post_init__(self) -> None:
         count = len(self.commands)
         if (type(self.source_anchor) is not StateAnchor
-                or type(self.commands) is not tuple or not 1 <= count <= 5
+                or type(self.commands) is not tuple
+                or not 1 <= count <= _MAX_PREPARED_ENTRY_PREFIX_TICKS
                 or any(type(command) is not MotionCommandTick
                        for command in self.commands)
                 or type(self.tick_inputs) is not tuple
@@ -608,7 +545,7 @@ class VerifiedMotionPreparation:
 @dataclass(frozen=True, slots=True)
 class VerifiedMotionResult:
     solver_id: str
-    solver_policy: GapSolverPolicy | AirTransitionSolverPolicy
+    solver_policy: AirTransitionSolverPolicy
     ruleset_id: str
     input_projection_version: str
     anchor_observation_sequence_id: int
@@ -628,7 +565,7 @@ class VerifiedMotionResult:
     exit_direction: tuple[int, int] | None
     exit_motion_ticks: int
     delayed_start_variants: tuple[VerifiedMotionStartVariant, ...] = ()
-    kind: MotionSolveKind = MotionSolveKind.JUMP_GAP
+    kind: str = 'jump_gap'
     maximum_expected_damage_points: float = 0.0
     damage_budget: TaskDamageBudget = TaskDamageBudget()
     recovery_horizon_ticks: int = field(kw_only=True)
@@ -636,13 +573,16 @@ class VerifiedMotionResult:
     continuation: MotionContinuationRequirement | None = field(default=None, kw_only=True)
     fallback_candidates: tuple[FallbackCandidate, ...] = field(default=(), kw_only=True)
     fallback_tails: tuple[FallbackTailProof, ...] = field(default=(), kw_only=True)
-    allow_committed_main_suffix: bool = field(default=False, kw_only=True)
-    successor_binding: SuccessorFeasibilityBinding | None = field(default=None, kw_only=True)
     world_dependency_versions: tuple[tuple[BlockPos, int], ...] = field(default=(), kw_only=True)
+    preloaded_tail: PreloadedMotionTail | None = field(default=None, kw_only=True)
+
+    def __getstate__(self):
+        return _optional_pickle_state(self, "preloaded_tail")
+
+    def __setstate__(self, state):
+        _restore_optional_pickle_state(self, state, "preloaded_tail")
 
     def __post_init__(self) -> None:
-        if type(self.allow_committed_main_suffix) is not bool:
-            raise ContractViolation("committed main suffix permission must be boolean")
         require_identifier(self.solver_id, "solver id")
         if self.continuation is not None:
             if type(self.continuation) is not MotionContinuationRequirement:
@@ -652,14 +592,12 @@ class VerifiedMotionResult:
         if (type(self.recovery_horizon_ticks) is not int
                 or not 1 <= self.recovery_horizon_ticks <= 80):
             raise ContractViolation("verified recovery horizon must be within 1..80")
-        if (type(self.solver_policy) not in {
-                GapSolverPolicy, AirTransitionSolverPolicy}
+        if (type(self.solver_policy) is not AirTransitionSolverPolicy
                 or self.solver_policy.solver_id != self.solver_id):
             raise ContractViolation("verified motion solver policy is detached")
-        if type(self.kind) is not MotionSolveKind:
+        if not _registered_solve_kind(self.kind):
             raise ContractViolation("verified motion kind must be typed")
-        if (type(self.solver_policy) is AirTransitionSolverPolicy
-                and self.solver_policy.kind is not self.kind):
+        if self.solver_policy.kind != self.kind:
             raise ContractViolation("verified motion kind and policy disagree")
         if (type(self.maximum_expected_damage_points) not in (int, float)
                 or not math.isfinite(float(self.maximum_expected_damage_points))
@@ -705,16 +643,18 @@ class VerifiedMotionResult:
             raise ContractViolation("world dependencies must be sorted and unique")
         if type(self.world_dependency_versions) is not tuple:
             raise ContractViolation("world dependency versions must be immutable")
-        if self.world_dependency_versions or self.successor_binding is not None:
+        if self.world_dependency_versions:
             if tuple(pos for pos, _ in self.world_dependency_versions) != self.world_dependencies:
                 raise ContractViolation("bound world versions must cover the exact parent dependencies")
             for _, version in self.world_dependency_versions:
                 require_nonnegative_int(version, "parent world semantic version")
         validate_fallback_candidates(self.fallback_candidates)
         _validate_fallback_references(
-            self.tick_inputs, self.trajectory, self.fallback_tails,
+            self.trajectory, self.fallback_tails,
             self.world_dependencies, self.resource_incomplete_reasons,
-            self.release_safe_command_indices)
+            self.release_safe_command_indices, self.preloaded_tail, self.tick_inputs)
+        if self.solver_policy.preloaded_air_tail != (self.preloaded_tail is not None):
+            raise ContractViolation("preloaded airborne tail and policy declaration must agree")
         expected_delayed_ticks = tuple(range(
             self.execution_window.earliest_start_tick + 1,
             self.execution_window.latest_start_tick + 1,
@@ -735,8 +675,19 @@ class VerifiedMotionResult:
         ):
             raise ContractViolation("verified delayed start is detached")
         for variant in (self, *self.delayed_start_variants):
-            if (not self.allow_committed_main_suffix
-                    and len(variant.release_safe_command_indices) != count):
+            if (variant.preloaded_tail is None) != (self.preloaded_tail is None):
+                raise ContractViolation("delayed start preloaded tail is missing")
+            if variant.preloaded_tail is not None:
+                tail = variant.preloaded_tail
+                jump = tail.jump_command_index
+                if (self.commands[jump].movement != MovementV1(forward=1, jump=True, sprint=True)
+                        or any(command.movement.jump for index, command in enumerate(self.commands)
+                               if index != jump)
+                        or any(command.movement != tail.movement
+                               or command.required_movement_yaw_radians != tail.movement_yaw_radians
+                               for command in self.commands[jump + 1:tail.end_boundary_index])):
+                    raise ContractViolation("preloaded tail differs from the proved commands")
+            if len(variant.release_safe_command_indices) != count:
                 raise ContractViolation("ordinary verified motion requires immediate fallback at every boundary")
             for index, command in enumerate(self.commands):
                 projected = project_movement_command(
@@ -763,8 +714,6 @@ class VerifiedMotionResult:
               or type(self.exit_motion_ticks) is not int
               or not 1 <= self.exit_motion_ticks <= 4):
             raise ContractViolation("verified moving exit is invalid")
-        if self.successor_binding is not None:
-            _validate_bound_parent(self, self.successor_binding)
 
     def start_variant(self, start_tick: int) -> VerifiedMotionStartVariant | None:
         require_nonnegative_int(start_tick, "verified start tick")
@@ -780,6 +729,7 @@ class VerifiedMotionResult:
                 self.world_dependencies,
                 self.resource_incomplete_reasons,
                 self.fallback_tails,
+                preloaded_tail=self.preloaded_tail,
             )
         return next((
             variant for variant in self.delayed_start_variants
@@ -794,6 +744,7 @@ class SolveResult:
     candidates_evaluated: int = 0
     missing_cells: tuple[BlockPos, ...] = ()
     reasons: tuple[str, ...] = ()
+    read_cells: tuple[BlockPos, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.status) is not SolveStatus:
@@ -802,174 +753,6 @@ class SolveResult:
             raise ContractViolation("only a solved result can carry a proof")
         if type(self.candidates_evaluated) is not int or self.candidates_evaluated < 0:
             raise ContractViolation("invalid evaluated candidate count")
-
-
-def prepare_fixed_motion(request: PreparedMotionRequest,
-                         snapshot: SealedSnapshot) -> PreparedComputeResult:
-    """Use the existing compute surface for a separately authorized fixed proof.
-
-    A SOLVE result remains a selected candidate; it is not this complete
-    preparation and does not establish registered execution authority.
-    """
-    from mc2p.motion_nav.prepared_motion_proof import prepare_fixed_motion as prepare
-    return prepare(request, snapshot)
-
-
-def _validate_bound_parent(proof, binding) -> None:
-    from mc2p.motion_nav.prepared_motion_proof import canonical_motion_digest
-    if (type(binding) is not SuccessorFeasibilityBinding
-            or proof.delayed_start_variants
-            or binding.first_start_tick != proof.execution_window.earliest_start_tick
-            or proof.execution_window.latest_start_tick != binding.first_start_tick
-            or binding.exit_boundary_index != len(proof.commands)
-            or binding.entry_state != proof.exit_state
-            or binding.input_projection_version != proof.input_projection_version
-            or binding.ruleset != JAVA_1_21_RULESET
-            or binding.ruleset.ruleset_id != proof.ruleset_id
-            or tuple(pos for pos, _ in binding.parent_dependency_versions) != proof.world_dependencies
-            or binding.parent_dependency_versions != proof.world_dependency_versions
-            or binding.parent_main_digest != canonical_motion_digest((
-                proof.commands, proof.tick_inputs, proof.trajectory, proof.world_dependency_versions))
-            or binding.exit_fallback_digest != canonical_motion_digest(proof.fallback_tails[-1])
-            or proof.fallback_tails[-1].boundary_index != len(proof.commands)
-            or proof.fallback_tails[-1].recovery_boundary_index != len(proof.commands)):
-        raise ContractViolation("successor binding is detached from its exact parent branch or exit fallback")
-
-
-def _fixed_parent_request_matches(proof, request) -> bool:
-    return (type(request) in (GapSolveRequest, AirTransitionSolveRequest)
-        and request.execution_window == proof.execution_window
-        and request.direction == proof.direction and request.landing == proof.landing
-        and request.policy == proof.solver_policy and request.continuation == proof.continuation
-        and request.exit_direction == proof.exit_direction and request.exit_motion_ticks == proof.exit_motion_ticks
-        and request.recovery_horizon_ticks == proof.recovery_horizon_ticks
-        and len(proof.commands) <= request.max_ticks
-        and proof.execution_window.earliest_start_tick == proof.entry_state.movement_tick_id + 1
-        and getattr(request, "kind", MotionSolveKind.JUMP_GAP) is proof.kind
-        and getattr(request, "damage_budget", TaskDamageBudget()) == proof.damage_budget
-        and request.fallback_candidates == proof.fallback_candidates
-        and request.allow_committed_main_suffix == proof.allow_committed_main_suffix)
-
-
-def validate_fixed_successor_parent(proof, request, spec) -> None:
-    """Independent caller input comparison, only at explicit preparation."""
-    from mc2p.motion_nav.prepared_motion_proof import canonical_motion_digest
-    binding = proof.successor_binding
-    if (type(request) not in (GapSolveRequest, AirTransitionSolveRequest)
-            or type(spec) is not FixedSuccessorSpec or binding is None
-            or request.fixed_successor_spec != spec or binding.spec != spec
-            or binding.parent_request_digest != canonical_motion_digest(request)
-            or not _fixed_parent_request_matches(proof, request)):
-        raise ContractViolation("fixed successor differs from the independently retained parent request")
-    _validate_bound_parent(proof, binding)
-    binding.__post_init__()
-
-
-def bind_fixed_successor(proof: VerifiedMotionResult,
-                         request: GapSolveRequest | AirTransitionSolveRequest,
-                         spec: FixedSuccessorSpec, snapshot: SealedSnapshot, *,
-                         damage_remaining_points: float) -> SolveResult:
-    """Replay one fixed successor, discard its trajectory, attach feasibility.
-
-    This explicit preparation entry cannot select alternatives, register a
-    handle, or authorize either action. Full safety tails still need PREPARE.
-    damage_remaining_points is the balance BEFORE reserving the current
-    action; reserve that action exactly once here.
-    """
-    from mc2p.motion_nav.prepared_motion_proof import canonical_motion_digest
-    from mc2p.motion_nav.world_snapshot import SealedSnapshot
-    if (type(proof) is not VerifiedMotionResult or type(spec) is not FixedSuccessorSpec
-            or type(request) not in (GapSolveRequest, AirTransitionSolveRequest)
-            or type(snapshot) is not SealedSnapshot or request.fixed_successor_spec != spec):
-        raise ContractViolation("fixed successor requires an independently selected native parent request")
-    if (proof.successor_binding is not None or proof.delayed_start_variants
-            or proof.execution_window.earliest_start_tick != proof.execution_window.latest_start_tick
-            or not _fixed_parent_request_matches(proof, request)):
-        raise ContractViolation("fixed successor parent input or branch is detached")
-    if (type(damage_remaining_points) not in (int, float)
-            or not math.isfinite(damage_remaining_points) or damage_remaining_points < 0
-            or damage_remaining_points > proof.damage_budget.maximum_expected_damage_points):
-        raise ContractViolation("fixed successor damage balance exceeds its task budget")
-    available = damage_remaining_points - proof.maximum_expected_damage_points
-    if available < 0:
-        return SolveResult(SolveStatus.HARD_CONFLICT, reasons=("successor_damage_balance",))
-    if len(spec.commands) > spec.maximum_replay_steps:
-        return SolveResult(SolveStatus.BUDGET_EXHAUSTED, reasons=("fixed_successor_step_budget",))
-    if (snapshot.identity.ruleset != JAVA_1_21_RULESET
-            or snapshot.identity.world_session_id != proof.entry_state.session.value):
-        return SolveResult(SolveStatus.INVALID_INPUT, reasons=("successor_snapshot_rules",))
-    versions = dict(snapshot.dependency_versions)
-    if any(pos not in versions for pos in proof.world_dependencies):
-        return SolveResult(SolveStatus.NEEDS_WORLD, reasons=("parent_snapshot_dependency_missing",))
-    parent_versions = tuple((pos, versions[pos]) for pos in proof.world_dependencies)
-    if proof.world_dependency_versions and proof.world_dependency_versions != parent_versions:
-        return SolveResult(SolveStatus.NEEDS_WORLD, reasons=("parent_snapshot_versions_mismatch",))
-    world = PhysicsWorldView.from_snapshot(snapshot)
-    # Check the existing selected branch and its exact exit tail against this
-    # same immutable source; this is preparation, never a control-frame scan.
-    for controls, states in ((proof.tick_inputs, proof.trajectory),
-                             (proof.fallback_tails[-1].inputs, proof.fallback_tails[-1].trajectory)):
-        for index, control in enumerate(controls):
-            calculated = step(states[index], control, world, JAVA_1_21_RULESET)
-            if calculated.status is not CalculationStatus.OK or calculated.next_state != states[index + 1]:
-                return SolveResult(SolveStatus.NEEDS_WORLD, reasons=("parent_snapshot_replay_mismatch",))
-    parent_steps = len(proof.tick_inputs) + len(proof.fallback_tails[-1].inputs)
-    tail = proof.fallback_tails[-1]
-    if tail.release_witness_input is not None:
-        witnessed = step(tail.trajectory[-1], tail.release_witness_input, world, JAVA_1_21_RULESET)
-        parent_steps += 1
-        if witnessed.status is not CalculationStatus.OK or witnessed.next_state != tail.release_witness_state:
-            return SolveResult(SolveStatus.NEEDS_WORLD, reasons=("parent_snapshot_witness_mismatch",))
-    current = proof.exit_state
-    states, events, inputs = [current], [], []
-    dependencies, resources = set(), set()
-    for command in spec.commands:
-        projected = project_movement_command(current, command.movement,
-            movement_yaw_radians=command.required_movement_yaw_radians)
-        if projected.status is not ProjectionStatus.READY or projected.tick_input is None:
-            return SolveResult(SolveStatus.UNSUPPORTED, reasons=projected.reasons)
-        calculated = step(current, projected.tick_input, world, JAVA_1_21_RULESET)
-        dependencies.update(calculated.dependencies)
-        if calculated.status is CalculationStatus.NEEDS_WORLD:
-            return SolveResult(SolveStatus.NEEDS_WORLD, missing_cells=calculated.missing_cells,
-                               reasons=("fixed_successor_world_incomplete",))
-        if calculated.status is CalculationStatus.UNSUPPORTED:
-            return SolveResult(SolveStatus.UNSUPPORTED, reasons=calculated.unsupported_reasons)
-        if calculated.status is not CalculationStatus.OK or calculated.next_state is None:
-            return SolveResult(SolveStatus.INVALID_INPUT, reasons=calculated.invalid_reasons)
-        inputs.append(projected.tick_input)
-        events.append(calculated.events)
-        resources.update(calculated.resource_update.incomplete_reasons)
-        current = calculated.next_state
-        states.append(current)
-    validation_request = AirTransitionSolveRequest(spec.kind, spec.direction, spec.landing,
-        CandidateExecutionWindow(proof.exit_state.movement_tick_id + 1, proof.exit_state.movement_tick_id + 1),
-        proof.damage_budget, policy=DEFAULT_AIR_TRANSITION_POLICIES[spec.kind],
-        fallback_candidates=spec.fallback_candidates)
-    validation = validate_gap_trajectory(tuple(states), tuple(events), validation_request)
-    if not validation.accepted:
-        return SolveResult(SolveStatus.NEEDS_STATE, reasons=validation.reasons)
-    damage = _trajectory_damage_points(tuple(states))
-    if damage > available:
-        return SolveResult(SolveStatus.HARD_CONFLICT, reasons=("successor_damage_balance",))
-    if any(pos not in versions for pos in dependencies):
-        return SolveResult(SolveStatus.NEEDS_WORLD, reasons=("successor_dependency_version_missing",))
-    # A bounded margin around actual swept cells also covers the original
-    # producer's fallbacks; missing information stays a typed PREPARE failure.
-    bounds = PhysicsWorldBounds(
-        min(pos[0] for pos in dependencies) - 1, max(pos[0] for pos in dependencies) + 1,
-        min(pos[1] for pos in dependencies) - 1, max(pos[1] for pos in dependencies) + 1,
-        min(pos[2] for pos in dependencies) - 1, max(pos[2] for pos in dependencies) + 1)
-    dependency_versions = tuple((pos, versions[pos]) for pos in sorted(dependencies))
-    binding = SuccessorFeasibilityBinding(spec, canonical_motion_digest(request),
-        canonical_motion_digest((proof.commands, proof.tick_inputs, proof.trajectory, parent_versions)),
-        canonical_motion_digest(proof.fallback_tails[-1]), proof.execution_window.earliest_start_tick,
-        len(proof.commands), proof.exit_state, tuple(inputs), canonical_motion_digest(tuple(inputs)),
-        current, validation_request.execution_window, JAVA_1_21_RULESET, proof.input_projection_version,
-        canonical_motion_digest(dependency_versions), dependency_versions, parent_versions,
-        tuple(sorted(resources)), damage, available, len(inputs), parent_steps, bounds)
-    return SolveResult(SolveStatus.SOLVED, replace(proof, successor_binding=binding,
-                                                 world_dependency_versions=parent_versions))
 
 
 def _angle_error(a: float, b: float) -> float:
@@ -998,15 +781,15 @@ def gap_entry_heading_is_aligned(
     """Use the same heading rule for entry preparation and the solver."""
     return abs(gap_entry_heading_delta_radians(
         yaw_radians, direction,
-    )) <= _HEADING_TOLERANCE_RADIANS
+    )) <= HEADING_TOLERANCE_RADIANS
 
 
 def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
-                 request: GapSolveRequest | AirTransitionSolveRequest
+                 request: AirTransitionSolveRequest
                  ) -> SolveResult | None:
     """Cheap necessary conditions shared by solving and current-state admission."""
     if (type(anchor) is not StateAnchor or type(world) is not PhysicsWorldView
-            or type(request) not in {GapSolveRequest, AirTransitionSolveRequest}):
+            or type(request) is not AirTransitionSolveRequest):
         raise ContractViolation("motion solving requires an anchor, world and request")
     state = anchor.physics_state
     if (world.session != anchor.session or state.session != anchor.session
@@ -1017,18 +800,12 @@ def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
     if anchor.input_projection_version != _PROJECTION_ID:
         return SolveResult(SolveStatus.UNSUPPORTED,
                            reasons=("input_projection_version",))
-    if state.is_using_item:
-        return SolveResult(SolveStatus.UNSUPPORTED,
-                           reasons=("item_slowdown_not_supported",))
-    kind = (MotionSolveKind.JUMP_GAP if type(request) is GapSolveRequest
-            else request.kind)
-    supported_pose = (
-        state.pose == "standing"
-        or (
-            kind is MotionSolveKind.CONTROLLED_DROP
-            and state.pose == "crouching"
-            and state.sneaking
-        )
+    kind = request.kind
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    spec = solving_action_spec(kind)
+    supported_pose = any(
+        state.pose == pose and (sneaking is None or state.sneaking == sneaking)
+        for pose, sneaking in spec.entry_poses
     )
     if (not supported_pose or state.swimming or state.climbing
             or state.fall_flying or state.flying):
@@ -1037,8 +814,7 @@ def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
     if not state.on_ground or state.jumping_cooldown_ticks != 0:
         return SolveResult(SolveStatus.NEEDS_STATE,
                            reasons=("grounded_jump_ready",))
-    if kind in {MotionSolveKind.JUMP_GAP, MotionSolveKind.JUMP_UP} \
-            and state.food_points < 7:
+    if spec.requires_sprint_food and not food_allows_sprint(state.food_points):
         return SolveResult(SolveStatus.NEEDS_STATE,
                            reasons=("sprint_eligibility",))
     horizontal_speed = math.hypot(
@@ -1049,7 +825,10 @@ def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
               + 1.0e-9):
         return SolveResult(SolveStatus.NEEDS_STATE,
                            reasons=("entry_speed_outside_trial",))
-    if (horizontal_speed
+    # JumpUp 和 LongJump 的横向速度由完整轨迹验证、落点、
+    # 释放恢复与延迟启动证明兜底。
+    # JumpGap 和 ControlledDrop 保留入口速度方向预检。
+    if (spec.checks_entry_velocity_direction and horizontal_speed
             >= request.policy.direction_check_minimum_speed_blocks_per_second
                / 20.0 - 1.0e-9):
         velocity_yaw = math.atan2(
@@ -1067,15 +846,7 @@ def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
         return SolveResult(SolveStatus.NEEDS_STATE,
                            reasons=("heading_alignment",))
     landing_delta = request.landing.surface_y - state.position[1]
-    landing_level_valid = (
-        math.isclose(landing_delta, 0.0, abs_tol=1.0e-7)
-        if kind is MotionSolveKind.JUMP_GAP else
-        math.isclose(landing_delta, 1.0, abs_tol=1.0e-7)
-        if kind is MotionSolveKind.JUMP_UP else
-        landing_delta <= -1.0 + 1.0e-7
-        and landing_delta >= -16.0 - 1.0e-7
-        and math.isclose(landing_delta, round(landing_delta), abs_tol=1.0e-7)
-    )
+    landing_level_valid = spec.landing_height_matches(landing_delta)
     if not landing_level_valid:
         return SolveResult(SolveStatus.HARD_CONFLICT,
                            reasons=("landing_level",))
@@ -1085,27 +856,27 @@ def check_motion_entry(anchor: StateAnchor, world: PhysicsWorldView,
 def validate_gap_trajectory(
         trajectory: tuple[PhysicsState, ...],
         step_events: tuple[tuple[str, ...], ...],
-        request: GapSolveRequest | AirTransitionSolveRequest,
+        request: AirTransitionSolveRequest,
         ) -> TrajectoryValidation:
     if (type(trajectory) is not tuple or not trajectory
             or any(type(state) is not PhysicsState for state in trajectory)
             or type(step_events) is not tuple
             or any(type(events) is not tuple for events in step_events)
             or len(step_events) != len(trajectory) - 1
-            or type(request) not in {GapSolveRequest, AirTransitionSolveRequest}):
+            or type(request) is not AirTransitionSolveRequest):
         raise ContractViolation("invalid trajectory validation input")
     reasons: list[str] = []
     flattened = tuple(event for events in step_events for event in events)
-    kind = (MotionSolveKind.JUMP_GAP if type(request) is GapSolveRequest
-            else request.kind)
-    if (kind in {MotionSolveKind.JUMP_GAP, MotionSolveKind.JUMP_UP}
-            and "takeoff" not in flattened):
+    kind = request.kind
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    spec = solving_action_spec(kind)
+    if spec.requires_observed_takeoff and "takeoff" not in flattened:
         reasons.append("no_observed_takeoff")
     if "left_ground" not in flattened:
         reasons.append("no_observed_left_ground")
     if "landed" not in flattened:
         reasons.append("no_observed_landing")
-    if (kind is not MotionSolveKind.JUMP_UP
+    if (not spec.allows_horizontal_collision
             and any(state.horizontal_collision for state in trajectory[1:])):
         reasons.append("horizontal_collision")
     if any(
@@ -1118,8 +889,15 @@ def validate_gap_trajectory(
     if not exit_state.on_ground:
         reasons.append("not_grounded_at_exit")
     if request.continuation is not None:
-        if not request.continuation.accepts(exit_state):
+        continuation = request.continuation
+        if not continuation.accepts(exit_state):
             reasons.append("successor_entry")
+        elif continuation.entry_window.profile_id == TURN_SUCCESSOR_ENTRY:
+            # The successor window owns the forward bound of a turning exit.
+            forward = (request.exit_direction if request.exit_direction
+                       == continuation.entry_window.horizontal_approach_direction else (0, 0))
+            if not request.landing._contains_with_forward_exit(exit_state, forward):
+                reasons.append("landing_recovery_margin")
     elif not request.landing.contains(exit_state):
         reasons.append("landing_recovery_margin")
     speed = math.hypot(
@@ -1135,7 +913,7 @@ def validate_gap_trajectory(
     if (request.exit_direction is not None
             and _angle_error(exit_state.yaw_radians,
                              _required_yaw(request.exit_direction))
-            > _HEADING_TOLERANCE_RADIANS):
+            > HEADING_TOLERANCE_RADIANS):
         reasons.append("exit_heading")
     return TrajectoryValidation(not reasons, tuple(reasons))
 
@@ -1159,27 +937,13 @@ class _ReleaseRecoveryEvidence:
     reasons: tuple[str, ...] = ()
 
 
-def _fallback_support_fraction(state, world, dependencies):
-    support = query_support(state.body_box, world._world)
-    dependencies.update(support.dependencies)
-    if support.missing_cells:
-        return None, _FallbackAttempt(
-            None, SolveStatus.NEEDS_WORLD, support.missing_cells,
-            ("release_recovery_world_incomplete",),
-        )
-    if support.status is QueryStatus.UNSUPPORTED:
-        return None, _FallbackAttempt(
-            None, SolveStatus.UNSUPPORTED, (),
-            ("release_recovery_support_unsupported",),
-        )
-    return (support.support_fraction
-            if support.status is QueryStatus.FEASIBLE else 0.0), None
-
-
 def _prove_fallback_candidate(
         boundary_index, release_state, candidate, world, request,
-        minimum_support_y, normal_damage,
+        minimum_support_y, normal_damage, preloaded_tail=None,
+        *, physics_step=None,
 ):
+    if physics_step is None:
+        physics_step = step
     current = release_state
     states = [current]
     inputs = []
@@ -1187,23 +951,21 @@ def _prove_fallback_candidate(
     resource_reasons = set()
     maximum_fall = current.fall_distance_blocks
     settled = False
-    edge_mode = fallback_requires_continuous_support(candidate)
-    if edge_mode:
-        support, failure = _fallback_support_fraction(
-            current, world, dependencies)
-        if failure is not None:
-            return failure
-        if not current.on_ground or support <= 0.0:
-            return _FallbackAttempt(
-                None, SolveStatus.NO_SOLUTION_WITHIN_SEARCH, (),
-                ("release_recovery_not_safe",),
-            )
+    remaining = 0 if preloaded_tail is None else preloaded_tail.remaining_ticks(boundary_index)
     horizon = min(candidate.maximum_ticks, 2 * request.recovery_horizon_ticks)
     for recovery_tick in range(horizon):
         if recovery_tick >= request.recovery_horizon_ticks and not settled:
             break
-        command = candidate.materialize(current)
-        calculated = step(current, command, world, JAVA_1_21_RULESET)
+        if recovery_tick < remaining:
+            projected = project_movement_command(
+                current, preloaded_tail.movement,
+                movement_yaw_radians=preloaded_tail.movement_yaw_radians)
+            if projected.status is not ProjectionStatus.READY or projected.tick_input is None:
+                return _FallbackAttempt(None, SolveStatus.UNSUPPORTED, (), projected.reasons)
+            command = projected.tick_input
+        else:
+            command = candidate.materialize(current)
+        calculated = physics_step(current, command, world, JAVA_1_21_RULESET)
         dependencies.update(calculated.dependencies)
         if calculated.status is CalculationStatus.NEEDS_WORLD:
             return _FallbackAttempt(
@@ -1227,56 +989,17 @@ def _prove_fallback_candidate(
         damage = conservative_plain_fall_damage_points(maximum_fall)
         if current.position[1] < minimum_support_y - 1.0e-7 or damage > normal_damage + 1.0e-9:
             break
-        support = None
-        if edge_mode:
-            support, failure = _fallback_support_fraction(current, world, dependencies)
-            if failure is not None:
-                return failure
-            if not current.on_ground or support <= 0.0:
-                break
         speed = math.hypot(
             current.velocity_blocks_per_tick[0],
             current.velocity_blocks_per_tick[2],
         )
         if current.on_ground and speed <= _STABLE_SPEED_LIMIT_PER_TICK + 1.0e-9:
             settled = True
-        if fallback_terminal_body_ready(candidate, current):
-            witness_input = witness_state = None
-            if edge_mode:
-                if not current.sneaking:
-                    continue
-                witness_input = TickInput(
-                    0.0, 0.0, False, False, False, current.yaw_radians)
-                released = step(current, witness_input, world, JAVA_1_21_RULESET)
-                dependencies.update(released.dependencies)
-                if released.status is CalculationStatus.NEEDS_WORLD:
-                    return _FallbackAttempt(
-                        None, SolveStatus.NEEDS_WORLD, released.missing_cells,
-                        ("release_recovery_world_incomplete",),
-                    )
-                if released.status is CalculationStatus.UNSUPPORTED:
-                    return _FallbackAttempt(
-                        None, SolveStatus.UNSUPPORTED, (), released.unsupported_reasons)
-                if released.status is not CalculationStatus.OK or released.next_state is None:
-                    return _FallbackAttempt(
-                        None, SolveStatus.INVALID_INPUT, (),
-                        released.invalid_reasons or ("release_recovery_physics_invalid",),
-                    )
-                assert released.resource_update is not None
-                resource_reasons.update(released.resource_update.incomplete_reasons)
-                witness_state = released.next_state
-                witness_support, failure = _fallback_support_fraction(
-                    witness_state, world, dependencies)
-                if failure is not None:
-                    return failure
-                if (witness_support <= 0.0
-                        or not fallback_release_witness_body_ready(
-                            candidate, current, witness_input, witness_state)):
-                    continue
+        if recovery_tick + 1 >= remaining and fallback_terminal_body_ready(candidate, current):
             proof = FallbackTailProof(
                 boundary_index, boundary_index, candidate, tuple(inputs), tuple(states),
                 tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-                damage, witness_input, witness_state,
+                damage, preloaded_inputs=tuple(inputs[:remaining]),
             )
             return _FallbackAttempt(proof, None)
     return _FallbackAttempt(
@@ -1287,12 +1010,11 @@ def _prove_fallback_candidate(
 
 def _release_recovery_evidence(
         trajectory: tuple[PhysicsState, ...], world: PhysicsWorldView,
-        request: GapSolveRequest | AirTransitionSolveRequest,
-        *, tick_inputs: tuple[TickInput, ...],
+        request: AirTransitionSolveRequest,
+        preloaded_tail: PreloadedMotionTail | None = None,
+        *, physics_step=None,
 ) -> _ReleaseRecoveryEvidence:
-    """Prove immediate tails or one bounded main suffix to supported recovery."""
-    if len(tick_inputs) + 1 != len(trajectory):
-        raise ContractViolation("fallback proof requires the exact parent input horizon")
+    """Prove the remaining preloaded input, then fallback, at each boundary."""
     safe = []
     tails = []
     dependencies = set()
@@ -1305,7 +1027,8 @@ def _release_recovery_evidence(
         for candidate in request.fallback_candidates:
             attempt = _prove_fallback_candidate(
                 index, release_state, candidate, world, request,
-                minimum_support_y, normal_damage,
+                minimum_support_y, normal_damage, preloaded_tail,
+                physics_step=physics_step,
             )
             if attempt.proof is not None:
                 selected = attempt.proof
@@ -1319,7 +1042,7 @@ def _release_recovery_evidence(
             }))
             if missing:
                 return _ReleaseRecoveryEvidence(
-                    tuple(safe), tuple(tail for tail in tails if tail is not None),
+                    tuple(safe), tuple(tails),
                     tuple(sorted(dependencies)),
                     tuple(sorted(resource_reasons)), SolveStatus.NEEDS_WORLD,
                     missing, ("release_recovery_world_incomplete",),
@@ -1335,45 +1058,16 @@ def _release_recovery_evidence(
                        else ("final_exit_stop_tail_not_safe",)
                        if index == len(trajectory) - 1
                        else ("release_recovery_not_safe",))
-            if (failure is not None or index == len(trajectory) - 1
-                    or not request.allow_committed_main_suffix):
-                return _ReleaseRecoveryEvidence(
-                    tuple(safe), tuple(tail for tail in tails if tail is not None),
-                    tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-                    status, (), reasons,
-                )
-            tails.append(None)
-            continue
+            return _ReleaseRecoveryEvidence(
+                tuple(safe), tuple(tails),
+                tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
+                status, (), reasons,
+            )
         tails.append(selected)
         dependencies.update(selected.dependencies)
         resource_reasons.update(selected.resource_incomplete_reasons)
         if index < len(trajectory) - 1:
             safe.append(index)
-    intervals, first = [], None
-    for index, tail in enumerate(tails):
-        if tail is None and first is None:
-            first = index
-        elif tail is not None and first is not None and trajectory[index].on_ground:
-            support, failure = _fallback_support_fraction(
-                trajectory[index], world, dependencies)
-            if failure is not None:
-                return _ReleaseRecoveryEvidence(
-                    (), (), tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-                    failure.status, failure.missing_cells, failure.reasons)
-            if support < .15 - 1.0e-9:
-                continue
-            intervals.append((first, index))
-            first = None
-    if first is not None or len(intervals) > 1:
-        return _ReleaseRecoveryEvidence(
-            (), (), tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-            SolveStatus.NO_SOLUTION_WITHIN_SEARCH, (), ("release_recovery_not_safe",))
-    for first, recovered in intervals:
-        for index in range(first, recovered):
-            tails[index] = replace(
-                tails[recovered], boundary_index=index,
-                main_suffix_digest=main_suffix_digest(
-                    tick_inputs[index:recovered], trajectory[index:recovered + 1]))
     if any(tail.recovery_boundary_index - tail.boundary_index + len(tail.inputs)
            > 2 * request.recovery_horizon_ticks for tail in tails):
         return _ReleaseRecoveryEvidence(
@@ -1383,16 +1077,35 @@ def _release_recovery_evidence(
         _immediate_release_indices(tails), tuple(tails), tuple(sorted(dependencies)),
         tuple(sorted(resource_reasons)))
 
+def _preloaded_tail_for_commands(trajectory, commands, request):
+    if not request.policy.preloaded_air_tail:
+        return None
+    jump = next((index for index, command in enumerate(commands)
+                 if command.movement.jump), None)
+    if jump is None or trajectory[jump + 1].on_ground:
+        return None
+    landing = next((index for index in range(jump + 2, len(trajectory))
+                    if trajectory[index].on_ground), None)
+    if landing is None or not 1 <= landing - jump - 1 <= 20:
+        return None
+    return PreloadedMotionTail(
+        MovementV1(forward=1, sprint=True), jump, landing - jump - 1,
+        commands[jump].required_movement_yaw_radians)
+
+
 def _replay_verified_commands(
         entry_state: PhysicsState,
         commands: tuple[MotionCommandTick, ...],
         world: PhysicsWorldView,
-        request: GapSolveRequest | AirTransitionSolveRequest,
+        request: AirTransitionSolveRequest,
         *, start_tick: int,
         inherited_dependencies: tuple[BlockPos, ...] = (),
         inherited_resource_reasons: tuple[str, ...] = (),
+        physics_step=None,
 ) -> tuple[VerifiedMotionStartVariant | None, SolveResult | None]:
     """Replay one immutable command list from one concrete pre-start state."""
+    if physics_step is None:
+        physics_step = step
     current = entry_state
     states = [current]
     inputs: list[TickInput] = []
@@ -1408,7 +1121,7 @@ def _replay_verified_commands(
             return None, SolveResult(
                 SolveStatus.UNSUPPORTED, reasons=projected.reasons,
             )
-        calculated = step(current, projected.tick_input, world, JAVA_1_21_RULESET)
+        calculated = physics_step(current, projected.tick_input, world, JAVA_1_21_RULESET)
         dependencies.update(calculated.dependencies)
         if calculated.status is CalculationStatus.NEEDS_WORLD:
             return None, SolveResult(
@@ -1440,7 +1153,12 @@ def _replay_verified_commands(
             SolveStatus.NEEDS_STATE,
             reasons=("start_window_commands_failed", *validation.reasons),
         )
-    recovery = _release_recovery_evidence(trajectory, world, request, tick_inputs=tuple(inputs))
+    preloaded_tail = _preloaded_tail_for_commands(trajectory, commands, request)
+    if request.policy.preloaded_air_tail and preloaded_tail is None:
+        return None, SolveResult(SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
+                                 reasons=("preloaded_tail_not_bounded",))
+    recovery = _release_recovery_evidence(
+        trajectory, world, request, preloaded_tail, physics_step=physics_step)
     if recovery.status is not None:
         return None, SolveResult(
             recovery.status,
@@ -1450,8 +1168,7 @@ def _replay_verified_commands(
                      else recovery.reasons),
         )
     if (len(recovery.fallback_tails) != len(trajectory)
-            or (not request.allow_committed_main_suffix
-                and len(recovery.safe_indices) != len(commands))):
+            or len(recovery.safe_indices) != len(commands)):
         return None, SolveResult(
             SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
             reasons=("start_window_release_recovery_not_safe",),
@@ -1469,6 +1186,7 @@ def _replay_verified_commands(
         tuple(sorted(dependencies)),
         tuple(sorted(resource_reasons)),
         recovery.fallback_tails,
+        preloaded_tail=preloaded_tail,
     ), None
 
 
@@ -1476,11 +1194,14 @@ def _prove_delayed_starts(
         anchor: StateAnchor,
         commands: tuple[MotionCommandTick, ...],
         world: PhysicsWorldView,
-        request: GapSolveRequest | AirTransitionSolveRequest,
+        request: AirTransitionSolveRequest,
+        *, physics_step=None, reject_unsupported_trajectory=False,
 ) -> tuple[
         tuple[VerifiedMotionStartVariant, ...],
         tuple[BlockPos, ...], tuple[str, ...], SolveResult | None,
 ]:
+    if physics_step is None:
+        physics_step = step
     window = request.execution_window
     if window.earliest_start_tick != anchor.movement_tick_id + 1:
         return (), (), (), SolveResult(
@@ -1488,9 +1209,30 @@ def _prove_delayed_starts(
             reasons=("execution_window_detached_from_anchor",),
         )
     current = anchor.physics_state
+    # D139 separates window truncation from permission to contact a wall.
+    # Support, height and full delayed replay/recovery remain mandatory.
+    extended_window = _allows_extended_start_window(
+        request.kind)
+    ground_wall_contact = _allows_ground_wall_contact(request)
     prelude_dependencies: set[BlockPos] = set()
     prelude_resource_reasons: set[str] = set()
     variants: list[VerifiedMotionStartVariant] = []
+
+    def finish(failure: SolveResult | None = None):
+        # Keep only a continuous, fully proved prefix. The original two starts
+        # remain mandatory; strict kinds retain their original failure path.
+        if failure is not None and not (extended_window and variants):
+            return (), (), (), failure
+        dependencies = tuple(sorted({
+            dependency for variant in variants
+            for dependency in variant.world_dependencies
+        }))
+        resource_reasons = tuple(sorted({
+            reason for variant in variants
+            for reason in variant.resource_incomplete_reasons
+        }))
+        return tuple(variants), dependencies, resource_reasons, None
+
     for start_tick in range(
             window.earliest_start_tick + 1,
             window.latest_start_tick + 1):
@@ -1501,70 +1243,66 @@ def _prove_delayed_starts(
                 movement_yaw_radians=current.yaw_radians,
             )
             if projected.status is not ProjectionStatus.READY or projected.tick_input is None:
-                return (), (), (), SolveResult(
+                return finish(SolveResult(
                     SolveStatus.UNSUPPORTED, reasons=projected.reasons,
-                )
-            calculated = step(
+                ))
+            calculated = physics_step(
                 current, projected.tick_input, world, JAVA_1_21_RULESET,
             )
             prelude_dependencies.update(calculated.dependencies)
             if calculated.status is CalculationStatus.NEEDS_WORLD:
-                return (), (), (), SolveResult(
+                return finish(SolveResult(
                     SolveStatus.NEEDS_WORLD,
                     missing_cells=calculated.missing_cells,
                     reasons=("start_window_world_incomplete",),
-                )
+                ))
             if calculated.status is CalculationStatus.UNSUPPORTED:
-                return (), (), (), SolveResult(
+                return finish(SolveResult(
                     SolveStatus.UNSUPPORTED,
                     reasons=calculated.unsupported_reasons,
-                )
+                ))
             if (calculated.status is not CalculationStatus.OK
                     or calculated.next_state is None):
-                return (), (), (), SolveResult(
+                return finish(SolveResult(
                     SolveStatus.INVALID_INPUT,
                     reasons=calculated.invalid_reasons
                     or ("start_window_physics_invalid",),
-                )
+                ))
             assert calculated.resource_update is not None
             prelude_resource_reasons.update(
                 calculated.resource_update.incomplete_reasons
             )
             current = calculated.next_state
-            if (not current.on_ground or current.horizontal_collision
+            if (not current.on_ground
+                    or (current.horizontal_collision and not ground_wall_contact)
                     or not math.isclose(
                         current.position[1], anchor.physics_state.position[1],
                         abs_tol=1.0e-7,
                     )):
-                return (), (), (), SolveResult(
+                return finish(SolveResult(
                     SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
                     reasons=("start_window_neutral_prelude_not_safe",),
-                )
+                ))
         variant, failure = _replay_verified_commands(
             current, commands, world, request,
             start_tick=start_tick,
             inherited_dependencies=tuple(sorted(prelude_dependencies)),
             inherited_resource_reasons=tuple(sorted(prelude_resource_reasons)),
+            physics_step=physics_step,
         )
         if failure is not None:
-            return (), (), (), failure
+            if (reject_unsupported_trajectory
+                    and failure.status is SolveStatus.UNSUPPORTED
+                    and _trajectory_is_unsupported(failure.reasons)):
+                failure = replace(failure, status=SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
+            return finish(failure)
         assert variant is not None
         variants.append(variant)
-    dependencies = tuple(sorted({
-        dependency
-        for variant in variants
-        for dependency in variant.world_dependencies
-    }))
-    resource_reasons = tuple(sorted({
-        reason
-        for variant in variants
-        for reason in variant.resource_incomplete_reasons
-    }))
-    return tuple(variants), dependencies, resource_reasons, None
+    return finish()
 
 
 def _candidate_templates(
-        request: GapSolveRequest | AirTransitionSolveRequest):
+        request: AirTransitionSolveRequest):
     yield from request.policy.templates
 
 
@@ -1573,6 +1311,23 @@ def _trajectory_damage_points(
     return conservative_plain_fall_damage_points(max(
         state.fall_distance_blocks for state in trajectory
     ))
+
+
+def _revalidation_request(
+        proof: VerifiedMotionResult,
+        execution_window: CandidateExecutionWindow,
+) -> AirTransitionSolveRequest:
+    return AirTransitionSolveRequest(
+        proof.kind, proof.direction, proof.landing, execution_window,
+        proof.damage_budget,
+        max_candidates=1, max_ticks=max(12, len(proof.commands)),
+        exit_direction=proof.exit_direction,
+        exit_motion_ticks=proof.exit_motion_ticks,
+        policy=proof.solver_policy,
+        recovery_horizon_ticks=proof.recovery_horizon_ticks,
+        continuation=proof.continuation,
+        fallback_candidates=proof.fallback_candidates,
+    )
 
 
 def revalidate_gap_motion(
@@ -1600,32 +1355,7 @@ def revalidate_gap_motion(
             SolveStatus.INVALID_INPUT,
             reasons=("revalidation_identity_changed",),
         )
-    if type(proof.solver_policy) is AirTransitionSolverPolicy:
-        request: GapSolveRequest | AirTransitionSolveRequest = \
-            AirTransitionSolveRequest(
-                proof.kind, proof.direction, proof.landing, execution_window,
-                proof.damage_budget,
-                max_candidates=1, max_ticks=max(12, len(proof.commands)),
-                exit_direction=proof.exit_direction,
-                exit_motion_ticks=proof.exit_motion_ticks,
-                policy=proof.solver_policy,
-                recovery_horizon_ticks=proof.recovery_horizon_ticks,
-                continuation=proof.continuation,
-                fallback_candidates=proof.fallback_candidates,
-                allow_committed_main_suffix=proof.allow_committed_main_suffix,
-            )
-    else:
-        request = GapSolveRequest(
-            proof.direction, proof.landing, execution_window,
-            max_candidates=1, max_ticks=max(12, len(proof.commands)),
-            exit_direction=proof.exit_direction,
-            exit_motion_ticks=proof.exit_motion_ticks,
-            policy=proof.solver_policy,
-            recovery_horizon_ticks=proof.recovery_horizon_ticks,
-            continuation=proof.continuation,
-            fallback_candidates=proof.fallback_candidates,
-            allow_committed_main_suffix=proof.allow_committed_main_suffix,
-        )
+    request = _revalidation_request(proof, execution_window)
     if entry_prefix:
         return _prepare_air_transition(
             anchor, world, request, entry_prefix, revalidate_proof=proof,
@@ -1633,12 +1363,14 @@ def revalidate_gap_motion(
     rejected = check_motion_entry(anchor, world, request)
     if rejected is not None:
         return rejected
+    physics_step, read_cells = _memoized_step()
     primary, failure = _replay_verified_commands(
         anchor.physics_state,
         proof.commands,
         world,
         request,
         start_tick=execution_window.earliest_start_tick,
+        physics_step=physics_step,
     )
     if failure is not None:
         if failure.status in {
@@ -1652,15 +1384,17 @@ def revalidate_gap_motion(
                     "revalidated_commands_failed",
                     *failure.reasons,
                 ),
+                read_cells=read_cells(),
             )
-        return failure
+        return replace(failure, read_cells=read_cells())
     assert primary is not None
     (delayed_variants, delayed_dependencies, delayed_resource_reasons,
      delayed_failure) = _prove_delayed_starts(
         anchor, proof.commands, world, request,
+        physics_step=physics_step,
     )
     if delayed_failure is not None:
-        return delayed_failure
+        return replace(delayed_failure, read_cells=read_cells())
     dependencies = set(primary.world_dependencies)
     dependencies.update(delayed_dependencies)
     resource_reasons = set(primary.resource_incomplete_reasons)
@@ -1673,7 +1407,9 @@ def revalidate_gap_motion(
         primary.trajectory, primary.step_events, primary.exit_state,
         proof.landing, primary.release_safe_command_indices,
         tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-        execution_window, proof.direction, proof.exit_direction,
+        CandidateExecutionWindow(execution_window.earliest_start_tick,
+                                 execution_window.earliest_start_tick + len(delayed_variants)),
+        proof.direction, proof.exit_direction,
         proof.exit_motion_ticks, delayed_variants, proof.kind,
         max((
             _trajectory_damage_points(primary.trajectory),
@@ -1684,7 +1420,7 @@ def revalidate_gap_motion(
         continuation=proof.continuation,
         fallback_candidates=proof.fallback_candidates,
         fallback_tails=primary.fallback_tails,
-        allow_committed_main_suffix=proof.allow_committed_main_suffix,
+        preloaded_tail=primary.preloaded_tail,
     )
     return SolveResult(SolveStatus.SOLVED, refreshed, candidates_evaluated=0)
 
@@ -1710,7 +1446,10 @@ class _AirRollout:
     failure: SolveResult | None
 
 
-def _rollout_air_template(anchor, world, request, template) -> _AirRollout:
+def _rollout_air_template(
+        anchor, world, request, template, *, physics_step=None) -> _AirRollout:
+    if physics_step is None:
+        physics_step = step
     current = anchor.physics_state
     commands: list[MotionCommandTick] = []
     inputs: list[TickInput] = []
@@ -1738,8 +1477,11 @@ def _rollout_air_template(anchor, world, request, template) -> _AirRollout:
                     jump=template.jump,
                     sprint=template.sprint,
                 )
-            elif (tick <= template.pre_action_forward_ticks
-                          + template.post_action_ticks):
+            elif ((template.post_action_until_landing and not observed_landing
+                   and tick <= template.pre_action_forward_ticks + 20)
+                  or (not template.post_action_until_landing
+                      and tick <= template.pre_action_forward_ticks
+                                  + template.post_action_ticks)):
                 movement = MovementV1(
                     forward=template.post_action_axis,
                     sprint=(template.sprint if template.post_action_sprint is None
@@ -1762,7 +1504,7 @@ def _rollout_air_template(anchor, world, request, template) -> _AirRollout:
                 reasons=projected.reasons,
             )
             break
-        calculated = step(current, projected.tick_input, world, JAVA_1_21_RULESET)
+        calculated = physics_step(current, projected.tick_input, world, JAVA_1_21_RULESET)
         dependencies.update(calculated.dependencies)
         if (observed_landing and request.continuation is not None
                 and calculated.status is CalculationStatus.OK
@@ -1778,7 +1520,7 @@ def _rollout_air_template(anchor, world, request, template) -> _AirRollout:
             if projected.status is not ProjectionStatus.READY or projected.tick_input is None:
                 incomplete = SolveResult(SolveStatus.UNSUPPORTED, reasons=projected.reasons)
                 break
-            calculated = step(current, projected.tick_input, world, JAVA_1_21_RULESET)
+            calculated = physics_step(current, projected.tick_input, world, JAVA_1_21_RULESET)
             dependencies.update(calculated.dependencies)
         if calculated.status is CalculationStatus.NEEDS_WORLD:
             incomplete = SolveResult(
@@ -1824,18 +1566,48 @@ def _rollout_air_template(anchor, world, request, template) -> _AirRollout:
                        tuple(sorted(dependencies)), tuple(sorted(resource_reasons)), incomplete)
 
 
-def _ranked_air_rollouts(anchor, world, request):
+def _ranked_air_rollouts(anchor, world, request, *, physics_step=None):
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    from mc2p.motion_nav.actions.contracts import AirTemplateOrder
+    order = solving_action_spec(request.kind).template_order
     templates = request.policy.templates
-    if request.continuation is None or request.kind is not MotionSolveKind.JUMP_GAP:
-        for template in templates:
-            yield _rollout_air_template(anchor, world, request, template)
+    # Try walk-off first at every drop height, independent of landing sight.
+    # False preserves the legacy order for drops higher than one block.
+    if (order is AirTemplateOrder.FORWARD_FIRST
+            or (order is AirTemplateOrder.WALK_OFF_FIRST
+                and (request.walk_off_first_all_drop_heights
+                     or math.isclose(anchor.physics_state.position[1] - request.landing.surface_y,
+                                     1.0, abs_tol=1.0e-7)))):
+        # Sort templates only; each rollout and its full proof stay lazy.
+        # Python's stable sort preserves configuration order for equal keys.
+        templates = sorted(templates, key=lambda template: (
+            template.pre_action_forward_ticks,
+            {1: 0, 0: 1, -1: 2}[template.post_action_axis],
+            -template.post_action_ticks if template.post_action_axis == 1
+            else template.post_action_ticks if template.post_action_axis == -1
+            else 0,
+        ))
+        for template in templates[:request.max_candidates]:
+            yield _rollout_air_template(
+                anchor, world, request, template, physics_step=physics_step)
+        return
+    if request.continuation is None or order is not AirTemplateOrder.CONTINUATION:
+        for template in templates[:request.max_candidates]:
+            yield _rollout_air_template(
+                anchor, world, request, template, physics_step=physics_step)
         return
     # Ranking is pure, deterministic and bounded. Unknown or unsafe candidates
     # are not promoted into proofs. Full release/late-start proofs follow rank.
     continuation = request.continuation
     ranked = []
     for index, template in enumerate(templates[:request.max_candidates]):
-        rollout = _rollout_air_template(anchor, world, request, template)
+        rollout = _rollout_air_template(
+            anchor, world, request, template, physics_step=physics_step)
+        if (rollout.failure is not None
+                and rollout.failure.status is SolveStatus.UNSUPPORTED
+                and not _trajectory_is_unsupported(rollout.failure.reasons)):
+            yield rollout
+            return
         valid = rollout.failure is None and validate_gap_trajectory(
             rollout.states, rollout.events, request).accepted
         progress = continuation.progress(rollout.states[-1].position)
@@ -1854,6 +1626,33 @@ def solve_air_transition(
         request: AirTransitionSolveRequest) -> SolveResult:
     if type(request) is not AirTransitionSolveRequest:
         raise ContractViolation("air transition solver requires a typed request")
+    physics_step, read_cells = _memoized_step()
+    result = _solve_air_transition(anchor, world, request, physics_step)
+    if result.status is SolveStatus.SOLVED:
+        return result
+    return replace(result, read_cells=read_cells())
+
+
+def _solve_air_transition(anchor, world, request, physics_step):
+    primary = _solve_air_transition_once(anchor, world, request, physics_step)
+    if (request.allow_stable_exit_fallback
+            and primary.status is SolveStatus.NO_SOLUTION_WITHIN_SEARCH
+            and primary.reasons
+            and primary.reasons[0] in ("validated_candidates_failed", "release_recovery_not_safe")):
+        fallback_request = replace(
+            request, exit_direction=None, exit_motion_ticks=0, allow_stable_exit_fallback=False,
+        )
+        fallback = _solve_air_transition_once(anchor, world, fallback_request, physics_step)
+        if fallback.status is SolveStatus.SOLVED:
+            return replace(fallback, candidates_evaluated=(
+                primary.candidates_evaluated + fallback.candidates_evaluated))
+    return primary
+
+
+def _solve_air_transition_once(anchor, world, request, physics_step):
+    from mc2p.motion_nav.actions.registry import solving_action_spec
+    from mc2p.motion_nav.actions.contracts import AirTemplateOrder
+    spec = solving_action_spec(request.kind)
     rejected = check_motion_entry(anchor, world, request)
     if rejected is not None:
         return rejected
@@ -1862,15 +1661,20 @@ def solve_air_transition(
     saw_release_recovery_failure = False
     saw_damage_budget_failure = False
     saw_missing_cells: set[BlockPos] = set()
-    for template in _ranked_air_rollouts(anchor, world, request):
-        if evaluated >= request.max_candidates:
-            return SolveResult(
-                SolveStatus.BUDGET_EXHAUSTED,
-                candidates_evaluated=evaluated,
-                reasons=("candidate_budget",),
-            )
+    candidate_failures: list[tuple[str, ...]] = []
+
+    def failed_search(status, reason, missing_cells=()):
+        details = tuple(
+            f"candidate_{index}:{detail}"
+            for index, reasons in enumerate(candidate_failures, 1)
+            for detail in reasons
+        )
+        return SolveResult(status, candidates_evaluated=evaluated,
+                           missing_cells=missing_cells, reasons=(reason, *details))
+
+    for rollout in _ranked_air_rollouts(
+            anchor, world, request, physics_step=physics_step):
         evaluated += 1
-        rollout = template
         commands, inputs = rollout.commands, rollout.inputs
         trajectory, step_events = rollout.states, rollout.events
         dependencies, resource_reasons = set(rollout.dependencies), set(rollout.resource_reasons)
@@ -1878,11 +1682,18 @@ def solve_air_transition(
         if incomplete is not None:
             if incomplete.status is SolveStatus.NEEDS_WORLD:
                 saw_missing_cells.update(incomplete.missing_cells)
+                candidate_failures.append(incomplete.reasons)
+                continue
+            if (incomplete.status is SolveStatus.UNSUPPORTED
+                    and _trajectory_is_unsupported(incomplete.reasons)):
+                saw_validation_failure = True
+                candidate_failures.append(incomplete.reasons)
                 continue
             return replace(incomplete, candidates_evaluated=evaluated)
         validation = validate_gap_trajectory(trajectory, step_events, request)
         if not validation.accepted:
             saw_validation_failure = True
+            candidate_failures.append(validation.reasons)
             continue
         maximum_expected_damage = _trajectory_damage_points(trajectory)
         if not request.damage_budget.allows(
@@ -1890,10 +1701,20 @@ def solve_air_transition(
                 health_points=anchor.health_points,
                 absorption_points=anchor.absorption_points):
             saw_damage_budget_failure = True
+            candidate_failures.append(("damage_budget_exceeded",))
             continue
-        recovery = _release_recovery_evidence(trajectory, world, request, tick_inputs=tuple(inputs))
-        if recovery.status is SolveStatus.NO_SOLUTION_WITHIN_SEARCH:
+        preloaded_tail = _preloaded_tail_for_commands(trajectory, commands, request)
+        if request.policy.preloaded_air_tail and preloaded_tail is None:
+            saw_validation_failure = True
+            candidate_failures.append(("preloaded_tail_not_bounded",))
+            continue
+        recovery = _release_recovery_evidence(
+            trajectory, world, request, preloaded_tail, physics_step=physics_step)
+        if (recovery.status is SolveStatus.NO_SOLUTION_WITHIN_SEARCH
+                or (recovery.status is SolveStatus.UNSUPPORTED
+                    and _trajectory_is_unsupported(recovery.reasons))):
             saw_release_recovery_failure = True
+            candidate_failures.append(recovery.reasons)
             continue
         if recovery.status is not None:
             return SolveResult(
@@ -1901,21 +1722,23 @@ def solve_air_transition(
                 missing_cells=recovery.missing_cells, reasons=recovery.reasons,
             )
         if (len(recovery.fallback_tails) != len(trajectory)
-                or (not request.allow_committed_main_suffix
-                    and len(recovery.safe_indices) != len(commands))):
+                or len(recovery.safe_indices) != len(commands)):
             saw_release_recovery_failure = True
+            candidate_failures.append(("release_recovery_not_safe",))
             continue
         dependencies.update(recovery.dependencies)
         resource_reasons.update(recovery.resource_incomplete_reasons)
         (delayed_variants, delayed_dependencies, delayed_resource_reasons,
          delayed_failure) = _prove_delayed_starts(
             anchor, tuple(commands), world, request,
+            physics_step=physics_step, reject_unsupported_trajectory=True,
         )
         if delayed_failure is not None:
             if delayed_failure.status in {
                     SolveStatus.NEEDS_STATE,
                     SolveStatus.NO_SOLUTION_WITHIN_SEARCH}:
                 saw_validation_failure = True
+                candidate_failures.append(delayed_failure.reasons)
                 continue
             return SolveResult(
                 delayed_failure.status,
@@ -1935,6 +1758,7 @@ def solve_air_transition(
                 health_points=anchor.health_points,
                 absorption_points=anchor.absorption_points):
             saw_damage_budget_failure = True
+            candidate_failures.append(("damage_budget_exceeded",))
             continue
         proof = VerifiedMotionResult(
             request.policy.solver_id, request.policy,
@@ -1944,7 +1768,9 @@ def solve_air_transition(
             step_events, trajectory[-1], request.landing,
             recovery.safe_indices,
             tuple(sorted(dependencies)), tuple(sorted(resource_reasons)),
-            request.execution_window, request.direction,
+            CandidateExecutionWindow(request.execution_window.earliest_start_tick,
+                                     request.execution_window.earliest_start_tick + len(delayed_variants)),
+            request.direction,
             request.exit_direction, request.exit_motion_ticks,
             delayed_variants, request.kind, maximum_expected_damage,
             request.damage_budget,
@@ -1952,53 +1778,34 @@ def solve_air_transition(
             continuation=request.continuation,
             fallback_candidates=request.fallback_candidates,
             fallback_tails=recovery.fallback_tails,
-            allow_committed_main_suffix=request.allow_committed_main_suffix,
+            preloaded_tail=preloaded_tail,
         )
         return SolveResult(
             SolveStatus.SOLVED, proof=proof,
             candidates_evaluated=(min(len(request.policy.templates), request.max_candidates)
                                   if request.continuation is not None
-                                  and request.kind is MotionSolveKind.JUMP_GAP else evaluated),
+                                  and spec.template_order is AirTemplateOrder.CONTINUATION else evaluated),
         )
     if evaluated < len(request.policy.templates) and evaluated >= request.max_candidates:
-        return SolveResult(SolveStatus.BUDGET_EXHAUSTED, candidates_evaluated=evaluated,
-                           reasons=("candidate_budget",))
+        return failed_search(SolveStatus.BUDGET_EXHAUSTED, "candidate_budget")
     if saw_damage_budget_failure:
-        return SolveResult(
-            SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
-            candidates_evaluated=evaluated,
-            reasons=("damage_budget_exceeded",),
-        )
+        return failed_search(SolveStatus.NO_SOLUTION_WITHIN_SEARCH, "damage_budget_exceeded")
     if saw_missing_cells:
-        return SolveResult(
-            SolveStatus.NEEDS_WORLD,
-            candidates_evaluated=evaluated,
-            missing_cells=tuple(sorted(saw_missing_cells)),
-            reasons=("trajectory_world_incomplete",),
+        return failed_search(
+            SolveStatus.NEEDS_WORLD, "trajectory_world_incomplete",
+            tuple(sorted(saw_missing_cells)),
         )
-    return SolveResult(
+    return failed_search(
         SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
-        candidates_evaluated=evaluated,
-        reasons=(
-            ("release_recovery_not_safe",)
-            if saw_release_recovery_failure else
-            ("validated_candidates_failed",)
-            if saw_validation_failure else ("empty_candidate_space",)
-        ),
+        ("release_recovery_not_safe" if saw_release_recovery_failure else
+         "validated_candidates_failed" if saw_validation_failure else "empty_candidate_space"),
     )
-
-
-def solve_one_cell_gap(anchor: StateAnchor, world: PhysicsWorldView,
-                       request: GapSolveRequest) -> SolveResult:
-    if type(request) is not GapSolveRequest:
-        raise ContractViolation("gap solver requires a GapSolveRequest")
-    return solve_air_transition(anchor, world, request.as_air_transition())
 
 
 def solve_prepared_air_transition(
         anchor: StateAnchor,
         world: PhysicsWorldView,
-        request: GapSolveRequest | AirTransitionSolveRequest,
+        request: AirTransitionSolveRequest,
         entry_prefix: tuple[MotionCommandTick, ...]) -> SolveResult:
     """Solve at the entry predicted by one already-selected short ground prefix."""
     return _prepare_air_transition(anchor, world, request, entry_prefix)
@@ -2007,7 +1814,7 @@ def solve_prepared_air_transition(
 def _prepare_air_transition(
         anchor: StateAnchor,
         world: PhysicsWorldView,
-        request: GapSolveRequest | AirTransitionSolveRequest,
+        request: AirTransitionSolveRequest,
         entry_prefix: tuple[MotionCommandTick, ...], *,
         revalidate_proof: VerifiedMotionResult | None = None) -> SolveResult:
     """Predict one prefix for either search or unchanged-command revalidation.
@@ -2016,33 +1823,34 @@ def _prepare_air_transition(
     below is local to pure calculation and never authorizes the prefix.
     """
     if (type(anchor) is not StateAnchor or type(world) is not PhysicsWorldView
-            or type(request) not in {GapSolveRequest, AirTransitionSolveRequest}
-            or type(entry_prefix) is not tuple or len(entry_prefix) > 5
+            or type(request) is not AirTransitionSolveRequest
+            or type(entry_prefix) is not tuple
+            or len(entry_prefix) > _MAX_PREPARED_ENTRY_PREFIX_TICKS
             or any(type(command) is not MotionCommandTick
                    for command in entry_prefix)):
-        raise ContractViolation("motion preparation requires typed inputs and at most five ticks")
+        raise ContractViolation("motion preparation requires typed bounded inputs")
     entry_check = check_motion_entry(anchor, world, request)
     if entry_check is not None:
         return entry_check
     earliest = anchor.movement_tick_id + len(entry_prefix) + 1
     if (request.execution_window.earliest_start_tick != earliest
-            or request.execution_window.latest_start_tick > earliest + 1):
+            or request.execution_window.latest_start_tick >= earliest + maximum_start_ticks(
+                request.kind)):
         return SolveResult(
             SolveStatus.INVALID_INPUT,
             reasons=("preparation_execution_window_detached",),
         )
     if not entry_prefix:
-        return (solve_one_cell_gap(anchor, world, request)
-                if type(request) is GapSolveRequest else
-                solve_air_transition(anchor, world, request))
+        return solve_air_transition(anchor, world, request)
     current = anchor.physics_state
     trajectory = [current]
     inputs: list[TickInput] = []
     dependencies: set[BlockPos] = set()
     resource_reasons: set[str] = set()
-    # Releasing all keys may coast into a step side and stop. Only an entirely
-    # neutral, fixed-look prefix can use that contact; all physics and support
-    # checks still apply, and the complete prefix is replayed below.
+    # As in the delayed-start prelude, JumpUp may slide along a step side
+    # while grounded at its anchor height. Other kinds retain only their
+    # neutral, fixed-look stopped-contact exception. All later checks remain.
+    ground_wall_contact = _allows_ground_wall_contact(request)
     neutral_fixed_look = all(
         command.movement == MovementV1()
         and _angle_error(command.required_movement_yaw_radians,
@@ -2073,6 +1881,7 @@ def _prepare_air_transition(
         if calculated.status is CalculationStatus.UNSUPPORTED:
             return SolveResult(
                 SolveStatus.UNSUPPORTED, reasons=calculated.unsupported_reasons,
+                read_cells=tuple(sorted(dependencies)),
             )
         if calculated.status is not CalculationStatus.OK or calculated.next_state is None:
             return SolveResult(
@@ -2084,14 +1893,19 @@ def _prepare_air_transition(
             return SolveResult(
                 SolveStatus.NEEDS_STATE,
                 reasons=("preparation_left_ground_support",),
+                read_cells=tuple(sorted(dependencies)),
             )
         if (current.horizontal_collision
-                and not (neutral_fixed_look and math.hypot(
+                and not (math.isclose(
+                    current.position[1], anchor.physics_state.position[1],
+                    abs_tol=1.0e-7,
+                ) if ground_wall_contact else neutral_fixed_look and math.hypot(
                     current.velocity_blocks_per_tick[0],
                     current.velocity_blocks_per_tick[2]) <= 1.0e-9)):
             return SolveResult(
                 SolveStatus.HARD_CONFLICT,
                 reasons=("preparation_horizontal_collision",),
+                read_cells=tuple(sorted(dependencies)),
             )
         assert calculated.resource_update is not None
         resource_reasons.update(calculated.resource_update.incomplete_reasons)
@@ -2109,11 +1923,9 @@ def _prepare_air_transition(
     solved = (revalidate_air_transition(
                   revalidate_proof, predicted_entry, world, request.execution_window)
               if revalidate_proof is not None else
-              solve_one_cell_gap(predicted_entry, world, request)
-              if type(request) is GapSolveRequest else
               solve_air_transition(predicted_entry, world, request))
     if solved.status is not SolveStatus.SOLVED:
-        return solved
+        return replace(solved, read_cells=tuple(sorted(dependencies | set(solved.read_cells))))
     assert solved.proof is not None
     proof = replace(
         solved.proof,
@@ -2126,3 +1938,9 @@ def _prepare_air_transition(
         )),
     )
     return replace(solved, proof=proof)
+
+
+DEFAULT_AIR_TRANSITION_POLICIES = load_air_transition_solver_policies(
+    Path(__file__).parents[2]
+    / "config" / "motion-navigation" / "verified-height-transitions-v1.json"
+)

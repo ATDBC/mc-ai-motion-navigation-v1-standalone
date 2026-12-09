@@ -1,0 +1,19 @@
+{
+  "schema": "mc2p.d130-tooling-repair-manifest.v1",
+  "status": "PASS",
+  "files": {
+    "baseline-adjacent-known-failure.txt": "eb81f00918331b1c339f33d93aab281848f0f80ad84d23bfd6c5a3edca4fed3b",
+    "green-adjacent.txt": "04711507963c36c3d49ec1811e99bb65239e5778a76908315362d2b4cc6a3fc9",
+    "green-direct.txt": "80d1030f2dc17b68f998d842be0cbf363f2406e8d90d75b29ef263297882ad1b",
+    "green-standalone-config.txt": "a917ee531809514f0243997c23a08c756cb41f5870fae47a49ce234e7ba096cc",
+    "green-standalone-required.txt": "6c8be453e0ab035104f7cb56cae6ef1ecab78765d30c7009626035a21d8b29be",
+    "README.md": "e3e3d61ca4311f833e5a22c50d3eee683069c5424050fd822babec403d3f713b",
+    "red-public-full-binding.txt": "05d45154d576d9b0b1f59832d71cf7bae33578aeebd8fe1439958a863b142f93",
+    "red-public-manifest.txt": "c6997633384b53cbdaaa94039278221dc38e238fd3afbeb188226687ab0c7ee2",
+    "red-standalone-required.txt": "d24acf4a533b144b0512c2a93231d08c919e0768c354032b78a212d133fa1211",
+    "red-timing-order.txt": "d8883aab3468c8ff627790184bda74608c7d887a787aebcbf2a0a759b3983426",
+    "standalone-pre-d129.txt": "15aa24ce632610081b01a913b1127147b5bbf0dcf24ad9467d780f5f3cf99ab0",
+    "standalone-pre-verify.txt": "f6846fefa56549882f05e283d9c2491052d93a958488469b3a3d8f296e3f40b0",
+    "summary.json": "a1e4d76ad051d9474bed0af340bf23f3b66eee3fd8000a4a641e9e6e6dd1f7ad"
+  }
+}

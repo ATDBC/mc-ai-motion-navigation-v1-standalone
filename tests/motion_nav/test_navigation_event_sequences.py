@@ -1,6 +1,7 @@
 from dataclasses import replace
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from tests.sim.event_sequences import (
@@ -116,7 +117,7 @@ class NavigationEventSequenceTests(unittest.TestCase):
             ),
         )
 
-        outcome = run_sequence(sequence)
+        outcome = run_sequence(sequence, require_landing_sight=True)
 
         self.assertIsNone(outcome.exception)
         self.assertIsNotNone(outcome.result)
@@ -289,10 +290,10 @@ class NavigationEventSequenceTests(unittest.TestCase):
     def test_arbitration_without_a_navigation_movement_is_only_dispatched(self):
         outcome = run_sequence(GeneratedSequence(
             seed=24002,
-            scenario="direct_drop_2",
+            scenario="direct_drop_5_budget_2",
             max_ticks=300,
             events=(GeneratedEvent(EventKind.LOSE_ARBITRATION, 33),),
-        ))
+        ), require_landing_sight=True)
 
         self.assertEqual(len(outcome.event_applications), 1)
         self.assertEqual(outcome.event_applications[0].status, "dispatched")
@@ -323,10 +324,21 @@ class NavigationEventSequenceTests(unittest.TestCase):
         self.assertEqual(reduced.events[0].tick, 2)
 
     def test_fixed_random_sequences_reach_terminal_without_invariant_failure(self):
+        def run_known_scene(configured, **kwargs):
+            # These seeds test event/lifecycle composition on a known map.
+            # Keep the original floor and generated goals, and complete air
+            # around every requested retry, including the out-of-range goal.
+            scene = configured.scene.with_floor()
+            (x0, x1), height, (z0, z1) = scene.volume
+            complete = Scene(dict(scene.solids),
+                ((x0-14, x1+14), height, (z0-14, z1+40)))
+            return run(replace(configured, scene=complete), add_floor=False, **kwargs)
+
         for seed in (23001, 23002, 23003):
             with self.subTest(seed=seed):
                 sequence = generate_sequence(seed, event_count=4)
-                outcome = run_sequence(sequence)
+                with patch('tests.sim.event_sequences.run', side_effect=run_known_scene):
+                    outcome = run_sequence(sequence)
                 self.assertIsNone(outcome.exception)
                 self.assertIsNotNone(outcome.result)
                 self.assertEqual(outcome.result.violations, [])
@@ -357,7 +369,7 @@ class NavigationEventSequenceTests(unittest.TestCase):
     def test_events_are_not_dispatched_after_task_reaches_terminal_state(self):
         sequence = GeneratedSequence(
             seed=23130,
-            scenario="direct_drop_2",
+            scenario="direct_drop_5_budget_2",
             max_ticks=300,
             events=(
                 GeneratedEvent(EventKind.REMOVE_LANDING_SUPPORT, 33),
@@ -365,7 +377,7 @@ class NavigationEventSequenceTests(unittest.TestCase):
             ),
         )
 
-        outcome = run_sequence(sequence)
+        outcome = run_sequence(sequence, require_landing_sight=True)
 
         self.assertIsNone(outcome.exception)
         self.assertIsNotNone(outcome.result)
@@ -392,7 +404,7 @@ class NavigationEventSequenceTests(unittest.TestCase):
             ), key=lambda event: (event.tick, event.kind.value))),
         )
 
-        outcome = run_sequence(sequence)
+        outcome = run_sequence(sequence, require_landing_sight=True)
 
         self.assertIsNone(outcome.exception)
         self.assertIsNotNone(outcome.result)

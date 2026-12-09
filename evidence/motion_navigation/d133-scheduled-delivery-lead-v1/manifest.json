@@ -1,0 +1,165 @@
+{
+  "schema": "mc2p.d133-evidence-manifest.v1",
+  "baseline": "dfda0598",
+  "d133_0_2_commit": "0658516d",
+  "status": "d133-0-through-d133-4-release-gates-pass-awaiting-independent-review",
+  "fabric_ran": false,
+  "matrix_ran": false,
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "bytes": 105970,
+      "sha256": "1287d3dabfb656c54c70ff9f9361e68272a2a08e54463cc417090b2db5820432"
+    },
+    {
+      "path": "config/motion-navigation/standalone-export-v1.json",
+      "bytes": 87164,
+      "sha256": "22a01f1e0efdbb011a89e7776990ca794cf900c9ef25a614d4659a07fb1314b8"
+    },
+    {
+      "path": "docs/motion_navigation/acceptance/d133-scheduled-delivery-lead.md",
+      "bytes": 6576,
+      "sha256": "f5dc98f537bc0f8c0df9d278f8c2fa515fa462ca844aa5bc11dee8932b9e5033"
+    },
+    {
+      "path": "docs/motion_navigation/architecture/scheduled-delivery-lead-v1.md",
+      "bytes": 4289,
+      "sha256": "d47cb20614add8e76e25d386bb75ef0e79241fdd5cd9f5662c19d017aab21eb7"
+    },
+    {
+      "path": "docs/motion_navigation/decisions/0133-dispatch-scheduled-motion-with-proven-lead.md",
+      "bytes": 8044,
+      "sha256": "be7c69906f136b2a817213ff131d9fa335a6cd228fcbf68b06469d683b35953a"
+    },
+    {
+      "path": "docs/motion_navigation/stages/d133-scheduled-delivery-lead-plan.md",
+      "bytes": 7312,
+      "sha256": "6e708e951652949ecd2aa9f41164f093d3ab469f664267ada3fbfb0cc6a06406"
+    },
+    {
+      "path": "mc2p/motion_nav/action_route_executor.py",
+      "bytes": 98205,
+      "sha256": "f08beb35ec257fcaacd52ae69dc8c8c509ee984c255ccd10f23bac694ab77bfc"
+    },
+    {
+      "path": "mc2p/motion_nav/motion_candidate.py",
+      "bytes": 87610,
+      "sha256": "3e091e58fa7357650cc571af7133fc44a1ec09f0a045ed28b4d0601461d0cd41"
+    },
+    {
+      "path": "mc2p/motion_nav/motion_coordination.py",
+      "bytes": 109123,
+      "sha256": "9083e3be5f4e739f582893f920317d526a40469c33f3718dfbad17cfac2341d5"
+    },
+    {
+      "path": "mc2p/motion_nav/online_motion.py",
+      "bytes": 50461,
+      "sha256": "78568c7b5fc58860363277e9c4da5ffeab43b888dc12870629a044b116c9e32e"
+    },
+    {
+      "path": "mc2p/motion_nav/route_admission.py",
+      "bytes": 154401,
+      "sha256": "50dc73e41e2df12fb8487751cda45192edfcce54c24967bd363deeaef8eead08"
+    },
+    {
+      "path": "scripts/d122_fabric_timing.py",
+      "bytes": 93059,
+      "sha256": "d40ee62200789620777da4d1f8cf72025e64884304a15ea3cea5842c7e98f65e"
+    },
+    {
+      "path": "scripts/d130_scheduled_trial.py",
+      "bytes": 55452,
+      "sha256": "f98651701cbec1a908a2dff91cda953c289d358fcf87f674a0a579d51fc20220"
+    },
+    {
+      "path": "scripts/d133_component_gate.py",
+      "bytes": 4625,
+      "sha256": "2149e53c0f43ec50b21506a9690afe238c3f73a20ff1fbe8f1ffae26a4da1814"
+    },
+    {
+      "path": "scripts/d133_delivery_lead.py",
+      "bytes": 12288,
+      "sha256": "10be45cd663703e3a3cba77dffb080bf57f1b1b4a9272e88319a5295650f1493"
+    },
+    {
+      "path": "scripts/d133_windows_timing.py",
+      "bytes": 4215,
+      "sha256": "7ec28b565c09fee164cb2b051e861e70768b32f60b21b7f6faffa9641b397c2c"
+    },
+    {
+      "path": "tests/motion_nav/test_d122_fabric_timing.py",
+      "bytes": 34078,
+      "sha256": "417708e10cee751008ef466d63444651d2209fa738da2f83f60841e4b540cc6d"
+    },
+    {
+      "path": "tests/motion_nav/test_d133_scheduled_delivery_lead.py",
+      "bytes": 2464,
+      "sha256": "d66ba76b0c5c480f22b3abaa8acb909b7781ec6b1bc9c78e135f72a7ea6e6b4d"
+    },
+    {
+      "path": "tests/motion_nav/test_d133_scheduled_dispatch.py",
+      "bytes": 12921,
+      "sha256": "c26a966689a11a4214a0c1acc0724c4c70abd808deda39ecd83afb4ff3c2b02c"
+    },
+    {
+      "path": "tests/motion_nav/test_standalone_export.py",
+      "bytes": 78994,
+      "sha256": "63bb1f92389180857239be58ea43ad079b6a187681cda0b9e91e049b3dceded1"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-0/delivery-lead-report.json",
+      "bytes": 123831,
+      "sha256": "1fe48c92582fb92c860284f4f1fe4204039ad38a2934f9a31d6246ad6c039aba"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-0/manifest.json",
+      "bytes": 236,
+      "sha256": "7710e13dcbecde1d587f4e28ef57f915901c06f85d91b6b659d786c10292290c"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-1-2/component-gate.json",
+      "bytes": 1704,
+      "sha256": "839bff3b8cc25c5ef653717acae2882e19c40c1aea56bf5114a48098eb63dfd6"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-1-2/independent-review.json",
+      "bytes": 815,
+      "sha256": "6f7b4c18635b1d71d5e2d65e22f08ba5f3097dc40570a3de070d098f0f216440"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-1-2/targeted-and-adjacent-tests.txt",
+      "bytes": 198,
+      "sha256": "c9aa58e3701439f661bb75b993e2567a5e1782795a62b014f93c059608eb76a9"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-1-2/targeted-tests.txt",
+      "bytes": 159,
+      "sha256": "8e77acf1b8feba6519eab5586df3777005d9594762ea38f80ee451721bdb6aa6"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-3/component-gate.json",
+      "bytes": 3692,
+      "sha256": "8bf0adb8d30784ace0295a09161a62a16459e331e712173465cf498d2b5ab776"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-3/manifest.json",
+      "bytes": 560,
+      "sha256": "9a3b813c8cf7c418874eb34875a8dfe504e35e657329957301cc0a5b1ae62f32"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-3/verification-summary.json",
+      "bytes": 1063,
+      "sha256": "c8fe8347004fa4c4742a1580debec7a9cc5c904077d6a027d4628c7952f18e5d"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/d133-3/windows-admission-dispatch-timing.json",
+      "bytes": 16638,
+      "sha256": "7d0c9b529641a731b95d3f294cc29e954ccb8cf39e135349edbdeb0aba2659ef"
+    },
+    {
+      "path": "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/published-production-semantic-hashes.json",
+      "bytes": 879,
+      "sha256": "a6dce677ddab6e3d429123a839588f026283b1d9e9ecbaee0684bb6d5fecedf4"
+    }
+  ]
+}

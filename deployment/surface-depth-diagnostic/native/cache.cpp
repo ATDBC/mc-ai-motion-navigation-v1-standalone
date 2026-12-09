@@ -63,14 +63,14 @@ struct Cache{
   for(int i=0;i<no;++i){ids[2*i]=denseSlots[i];ids[2*i+1]=generation[denseSlots[i]];}
   auto end=Clock::now();double s[8]={double(added),double(removed),double(changed),double(dirty.size()),double(tiles.size()),double(scene.faces.size()),ms(start,compared),ms(compared,end)};std::copy(s,s+8,stats);
  }
- int frame(const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,bool posed=false,const int* airPositions=nullptr,int airCount=-1,double airDistance=0,unsigned char* airOutput=nullptr){
+ int frame(const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,bool posed=false,const int* airPositions=nullptr,int airCount=-1,double airDistance=0,unsigned char* airOutput=nullptr,double* profile=nullptr,int explicitCount=-1,int automaticBudget=-1,int64_t* airStats=nullptr,unsigned char* decisionTrace=nullptr){
   if(!valid||no!=int(denseSlots.size()))throw std::invalid_argument("invalid cache or output count");
   for(int i=0;i<(posed?5:4);++i)if(!std::isfinite(cam[i]))throw std::invalid_argument("nonfinite camera");
   double pose[5]={cam[0],cam[1],cam[2],cam[3],posed?cam[4]:0};if(std::abs(pose[4])>90)throw std::invalid_argument("pitch outside -90..90");
   std::fill(scene.query.begin(),scene.query.end(),-1);for(int i=0;i<no;++i)scene.query[denseSlots[i]]=query[i]?i:-1;
   scratchOut.resize(scene.centers.size());scratchArea.resize(scene.centers.size());
   if(airCount<0)center_frame_pose(&scene,pose,fast?3:4,scratchOut.data(),scratchArea.data(),times,stats);
-  else center_frame_pose_air(&scene,pose,fast?3:4,scratchOut.data(),scratchArea.data(),times,stats,airPositions,airCount,airDistance,airOutput);int count=0;
+  else center_frame_pose_impl(&scene,pose,fast?3:4,scratchOut.data(),scratchArea.data(),times,stats,airPositions,airCount,airDistance,airOutput,profile,explicitCount,automaticBudget,airStats,decisionTrace);int count=0;
   for(int i=0;i<no;++i){output[i]=scratchOut[denseSlots[i]];areas[i]=fast?0.:scratchArea[denseSlots[i]];count+=output[i];}return count;
  }
  int visibleBoxes(const double* cam,const double* boxes,int count,double maxDistance,unsigned char* output){
@@ -90,6 +90,24 @@ __declspec(dllexport) int cache_frame_pose(void* ptr,const double* cam,const uns
  try{if(!ptr)throw std::invalid_argument("null cache");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true);}catch(const std::exception& e){error=e.what();return -1;}}
 __declspec(dllexport) int cache_frame_pose_air(void* ptr,const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,const int* airPositions,int airCount,double airDistance,unsigned char* airOutput){
  try{if(!ptr)throw std::invalid_argument("null cache");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true,airPositions,airCount,airDistance,airOutput);}catch(const std::exception& e){error=e.what();return -1;}}
+// Explicit prefix retains complete status and lower-region evidence. Automatic
+// suffix stops at the first face meeting the same exposure and distance tests.
+__declspec(dllexport) int cache_frame_pose_air_split(void* ptr,const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,const int* airPositions,int airCount,int explicitCount,double airDistance,unsigned char* airOutput){
+ try{if(!ptr||airCount<0||explicitCount<0||explicitCount>airCount)throw std::invalid_argument("invalid explicit-air prefix");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true,airPositions,airCount,airDistance,airOutput,nullptr,explicitCount);}catch(const std::exception& e){error=e.what();return -1;}}
+// One view, conservative automatic occlusion, then a bounded exact suffix.
+// Air stats: precheck occluded, exact automatic, deferred, real automatic
+// surfaces, followed by build/query/exact-automatic/explicit nanoseconds.
+__declspec(dllexport) int cache_frame_pose_air_budget(void* ptr,const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,const int* airPositions,int airCount,int explicitCount,int automaticBudget,double airDistance,unsigned char* airOutput,int64_t* airStats){
+ try{if(!ptr||!airStats||airCount<0||explicitCount<0||explicitCount>airCount||automaticBudget< -1)throw std::invalid_argument("invalid air budget");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true,airPositions,airCount,airDistance,airOutput,nullptr,explicitCount,automaticBudget,airStats);}catch(const std::exception& e){error=e.what();return -1;}}
+// Diagnostic decisions occupy the high nibble; uncertain precheck reasons the
+// low nibble. Status output and all eight air-stat slots retain their grammar.
+__declspec(dllexport) int cache_frame_pose_air_budget_trace(void* ptr,const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,const int* airPositions,int airCount,int explicitCount,int automaticBudget,double airDistance,unsigned char* airOutput,int64_t* airStats,unsigned char* decisionTrace){
+ try{if(!ptr||!airStats||!decisionTrace||airCount<0||explicitCount<0||explicitCount>airCount||automaticBudget< -1)throw std::invalid_argument("invalid air trace");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true,airPositions,airCount,airDistance,airOutput,nullptr,explicitCount,automaticBudget,airStats,decisionTrace);}catch(const std::exception& e){error=e.what();return -1;}}
+// Eight diagnostic values: index/exclusion/query milliseconds, excluded cells,
+// indexed blocker candidates, overlaps, Clipper calls, hypothetical faces.
+// The formal JNI frame is unchanged.
+__declspec(dllexport) int cache_frame_pose_air_profile(void* ptr,const double* cam,const unsigned char* query,int no,int fast,unsigned char* output,double* areas,double* times,int64_t* stats,const int* airPositions,int airCount,double airDistance,unsigned char* airOutput,double* profile){
+ try{if(!ptr||!profile)throw std::invalid_argument("null profile query");return static_cast<Cache*>(ptr)->frame(cam,query,no,fast,output,areas,times,stats,true,airPositions,airCount,airDistance,airOutput,profile);}catch(const std::exception& e){error=e.what();return -1;}}
 __declspec(dllexport) int cache_visible_boxes(void* ptr,const double* cam,const double* boxes,int count,double maxDistance,unsigned char* output){
  try{if(!ptr)throw std::invalid_argument("null cache");return static_cast<Cache*>(ptr)->visibleBoxes(cam,boxes,count,maxDistance,output);}catch(const std::exception& e){error=e.what();return -1;}}
 }

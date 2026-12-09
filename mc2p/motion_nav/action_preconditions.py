@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.actions.registry import action_spec
+from mc2p.motion_nav.actions.contracts import EntryObservationContext
 from mc2p.motion_nav.landing_edge_probe import LandingEdgeProbe
 from mc2p.motion_nav.route_admission import ActiveRoute
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
@@ -26,6 +27,7 @@ def check_action_precondition(
     task_id: str,
     edge_probe: LandingEdgeProbe | None = None,
     acquisition_grant: AcquisitionGrant | None = None,
+    require_landing_sight: bool = False,
 ) -> ActionPreconditionResult:
     """Check facts that are meaningful only at the current action boundary."""
     if type(route) is not ActiveRoute or type(frame) is not NavigationFrame:
@@ -39,7 +41,7 @@ def check_action_precondition(
         )
     return action_spec(route.action_route.actions[action_index]).precondition(
         route, action_index, frame, task_id=task_id, edge_probe=edge_probe,
-        acquisition_grant=acquisition_grant,
+        acquisition_grant=acquisition_grant, require_landing_sight=require_landing_sight,
     )
 
 
@@ -62,13 +64,15 @@ def select_current_boundary(route, current_index, requested_index, frame, *,
     return ActionBoundarySelection(index)
 
 
-def select_upcoming_boundary(route, current_index, frame, *, probe_binding, grant):
+def select_upcoming_boundary(route, current_index, frame, *, probe_binding, grant,
+                             require_landing_sight=False):
     """Keep an existing acquisition binding or choose an observed next entry."""
     index = current_index + 1
     if not 0 <= index < len(route.action_route.actions):
         return None
     action = route.action_route.actions[index]
-    entry = action_spec(action).entry_observation(action, frame)
+    entry = action_spec(action).entry_observation(
+        action, EntryObservationContext(frame, require_landing_sight))
     if entry is None or not entry.needs_acquisition_before_solve:
         return None
     binding = (route.route_id, route.route_revision, index)

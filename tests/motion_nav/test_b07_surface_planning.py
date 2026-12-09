@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import unittest
 from dataclasses import replace
 import time
@@ -97,10 +99,7 @@ def partially_known_corridor_world(
 class B07SurfacePlanningTests(unittest.TestCase):
     def test_planning_information_is_capped_and_marks_truncation(self):
         world = WorldKnowledge(WorldSessionId("r25-blocker-cap"))
-        expander = _SurfaceExpander(
-            world.view(), KnownMapBounds(0, 129, 1, 1, 0, 0, False),
-            ordinary_profile(), step_profile(),
-        )
+        expander = _SurfaceExpander(world.view(), KnownMapBounds(0, 129, 1, 1, 0, 0, False), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         dependencies = tuple((x, 2, 0) for x in range(130))
 
         expander._record_blockers(
@@ -139,9 +138,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(2, 0, 1, 0),
         )
 
-        candidate = plan_known_surface_snapshot(
-            snapshot, ordinary_profile(), step_profile(), request,
-        )
+        candidate = plan_known_surface_snapshot(snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.NO_KNOWN_ROUTE)
         self.assertIsNotNone(candidate.information_need)
@@ -165,9 +162,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(2, 0, 1, 0),
         )
 
-        candidate = plan_known_surface_snapshot(
-            progress.snapshot, ordinary_profile(), step_profile(), request,
-        )
+        candidate = plan_known_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.NO_KNOWN_ROUTE)
         self.assertIsNotNone(candidate.information_need)
@@ -187,10 +182,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
         world.observe_blocks(observed, {
             (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
         })
-        expander = _SurfaceExpander(
-            world.view(), KnownMapBounds(0, 0, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        expander = _SurfaceExpander(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
 
         surfaces = expander.column(0, 0)
 
@@ -214,10 +206,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             ordinary_profile(),
             support_materials=frozenset({"minecraft:dirt_path"}),
         )
-        expander = _SurfaceExpander(
-            world.view(), KnownMapBounds(0, 0, 1, 1, 0, 0, True),
-            motion, step_profile(),
-        )
+        expander = _SurfaceExpander(world.view(), KnownMapBounds(0, 0, 1, 1, 0, 0, True), motion, ActionProfiles({'step': step_profile()}))
 
         surfaces = expander.column(0, 0)
 
@@ -246,10 +235,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
 
     def test_parallel_motion_edges_keep_distinct_planner_states(self):
         world = mixed_height_world()
-        base = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        base = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         forward = next(
             edge for edge in base.edges
             if edge.start.column_x == 0 and edge.end.column_x == 1
@@ -311,9 +297,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             "mc2p.motion_nav.known_map_planner.build_surface_graph",
             side_effect=AssertionError("snapshot planning must stay lazy"),
         ):
-            candidate = plan_known_surface_snapshot(
-                progress.snapshot, ordinary_profile(), step_profile(), request,
-            )
+            candidate = plan_known_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         self.assertLessEqual(candidate.expanded_nodes, 2 * size)
@@ -331,19 +315,13 @@ class B07SurfacePlanningTests(unittest.TestCase):
             SurfaceNodeId(99, 33, 1, 0), maximum_planning_seconds=5.0,
         )
 
-        candidate = plan_known_surface_snapshot(
-            progress.snapshot, ordinary_profile(), step_profile(), request,
-        )
+        candidate = plan_known_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         self.assertLessEqual(candidate.expanded_nodes, 150)
 
     def test_adjacent_columns_with_same_representative_keep_positive_walk_cost(self):
         world = flat_surface_world(2)
-        expander = _SurfaceExpander(
-            world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
         region = HorizontalRegion(0, 0, 1, 1)
         first = SurfaceNode(SupportSurface(
             SurfaceNodeId(0, 0, 1, 0), (1.0, 1.0, .5), region,
@@ -358,6 +336,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             "mc2p.motion_nav.known_map_planner._surface_walk_query",
             return_value=(QueryStatus.FEASIBLE, ()),
         ):
+            expander = _SurfaceExpander(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
             edge = expander._build_edge(first, second)
 
         self.assertGreater(edge.cost_seconds, 0.0)
@@ -369,7 +348,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             root / "config/motion-navigation/environment-v1.json"
         )
         catalog = BlockMotionCatalog.load(
-            root / "config/motion-navigation/block-motion-traits-v1.json",
+            root / "config/motion-navigation/block-motion-facts-1_21.json",
             root / "config/motion-navigation/vanilla-block-registry-1_21.json",
         )
         motion = load_ground_motion_profile(
@@ -396,10 +375,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             support_materials=frozenset({"minecraft:oak_stairs"}),
         )
 
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, 0, 1, 0, 0, True),
-            motion, step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 0, True), motion, ActionProfiles({'step': step_profile()}))
 
         self.assertEqual(tuple(node.position[1] for node in graph.nodes), (.5, 1.0))
         self.assertEqual(
@@ -409,10 +385,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
 
     def test_graph_keeps_fractional_surfaces_and_typed_step_edges(self):
         world = mixed_height_world()
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
 
         heights = {node.surface.node_id: node.surface.position[1]
                    for node in graph.nodes}
@@ -424,10 +397,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
 
     def test_surface_astar_matches_independent_dijkstra(self):
         world = mixed_height_world()
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         start = next(node.node_id for node in graph.nodes
                      if node.surface.position[0] == .5)
         goal = next(node.node_id for node in graph.nodes
@@ -449,26 +419,23 @@ class B07SurfacePlanningTests(unittest.TestCase):
         world = mixed_height_world()
         world.invalidate(world.view().cell((0, 0, 0)).stamp, ((1, 1, 0),))
 
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
 
         self.assertFalse(graph.complete_scope)
 
     def test_surface_search_runs_in_the_existing_background_worker(self):
         world = mixed_height_world()
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         request = SurfacePlanningRequest(
             2, "surface-worker", "surface-goal", 1, world.session.value,
             graph.nodes[0].node_id, graph.nodes[-1].node_id,
         )
         worker = PlannerWorker()
         try:
-            worker.submit_surface(graph, request)
+            snapshot = KnownMapSnapshotBuilder(world.view(), graph.bounds).advance(
+                world.view(), 10_000,
+            ).snapshot
+            worker.submit_surface_snapshot(snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
             result = None
             deadline = time.perf_counter() + 3
             while result is None and time.perf_counter() < deadline:
@@ -482,9 +449,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
     def test_surface_snapshot_graph_construction_also_runs_in_worker(self):
         world = mixed_height_world()
         bounds = KnownMapBounds(0, 1, 0, 1, 0, 0, True)
-        graph = build_surface_graph(
-            world.view(), bounds, ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), bounds, ordinary_profile(), ActionProfiles({'step': step_profile()}))
         builder = KnownMapSnapshotBuilder(world.view(), bounds)
         progress = builder.advance(world.view(), 10_000)
         self.assertIs(progress.status, SnapshotBuildStatus.COMPLETE)
@@ -494,9 +459,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
         )
         worker = PlannerWorker(debug_delay_seconds=.1)
         try:
-            worker.submit_surface_snapshot(
-                progress.snapshot, ordinary_profile(), step_profile(), request,
-            )
+            worker.submit_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
             result = None
             deadline = time.perf_counter() + 3
             while result is None and time.perf_counter() < deadline:
@@ -512,10 +475,7 @@ class B07SurfacePlanningTests(unittest.TestCase):
             (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
             (1, 1, 0): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 1, 2, 0, 0, True),
-            ground_profile(), step_profile(), jump_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 2, 0, 0, True), ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
 
         jumps = [edge for edge in graph.edges if type(edge) is SurfaceJumpUpEdge]
         self.assertEqual(len(jumps), 1)

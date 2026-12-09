@@ -49,7 +49,7 @@ def assert_dependency_recovery_entered(result):
 
 def run_fault_case(name, *, dependency_material=SLAB_ID):
     base = next(s for s in SCENARIOS if s.name == (
-        "half_steps_up_down" if name == "ground_stall_retry" else "flat_walk"))
+        "stair_descent_4" if name == "ground_stall_retry" else "flat_walk"))
     if name == "worker_death":
         result = run(replace(base, expect="failed"), planner_factory=DeadPlanner)
         expected = "failed", "planner_worker_died_retry_exhausted"

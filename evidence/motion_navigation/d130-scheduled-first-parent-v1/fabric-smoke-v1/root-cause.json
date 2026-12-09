@@ -1,0 +1,16 @@
+{
+  "schema": "mc2p.d130-smoke-root-cause.v1",
+  "fabric_required": false,
+  "nominal_anchor_tick": 0,
+  "scheduled_tick": 12,
+  "prelude_ticks": 11,
+  "exact_parent_jump_command_index": 14,
+  "policy_maximum_pre_action_forward_ticks": 1,
+  "request_max_candidates": 1,
+  "solve_status": "budget_exhausted",
+  "solve_reasons": [
+    "candidate_budget"
+  ],
+  "candidates_evaluated": 1,
+  "conclusion": "the frozen D120 fixed parent cannot be reconstructed by the scheduled template search used by the Fabric adapter"
+}

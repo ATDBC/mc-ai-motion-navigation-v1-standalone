@@ -1,0 +1,306 @@
+{
+  "classification": "PRODUCT_FAILURE/committed_suffix_delivery_missed",
+  "consumes_attempt": true,
+  "evidence": {
+    "cleanup": [
+      "raw/client-cleanup.json",
+      "raw/supervision.json"
+    ],
+    "ftick": "raw/ftick-events",
+    "health": "raw/client-trace.jsonl and raw/result.json",
+    "launch": "launch.json",
+    "owner": "raw/client-trace.jsonl",
+    "physics": "raw/physics-tick-events",
+    "result": "raw/result.json",
+    "trace": "raw/client-trace.jsonl"
+  },
+  "failure": {
+    "close_report": {
+      "driver_source_released": false,
+      "prewarm_closed": true,
+      "runtime_closed": true,
+      "session_closed": true,
+      "source_released": true,
+      "worker_closed": true
+    },
+    "detail": "fixture/terminal_not_reached",
+    "driver_source_released": false,
+    "reason_code": "committed_input_rejected",
+    "stage_status": "invalid_harness",
+    "terminal_reached": false
+  },
+  "formal_chain": {
+    "committed_suffix_continuous": false,
+    "d120_fixed_proof_ready": true,
+    "d131_revalidation_succeeded": true,
+    "d132_committed_admission_succeeded": true,
+    "d133_parent_dispatched_at_d": true,
+    "parent_applied_exactly_at_s": true,
+    "parent_pending_before_s": true,
+    "prestart_to_main_observed": true,
+    "successor_reached": false
+  },
+  "matrix_authorized": false,
+  "navigation_decisions": [
+    {
+      "observation_sequence_id": 14,
+      "reason_code": "committed_scheduled_prestart",
+      "record_type": "navigation_session_decision",
+      "selected_action_index": null,
+      "state": "executing",
+      "submit_input": true
+    },
+    {
+      "observation_sequence_id": 14,
+      "reason_code": "committed_scheduled_prestart",
+      "record_type": "navigation_route_decision",
+      "selected_action_index": 0,
+      "state": "running",
+      "submit_input": true
+    },
+    {
+      "observation_sequence_id": 15,
+      "reason_code": "committed_main",
+      "record_type": "navigation_session_decision",
+      "selected_action_index": null,
+      "state": "executing",
+      "submit_input": true
+    },
+    {
+      "observation_sequence_id": 15,
+      "reason_code": "committed_main",
+      "record_type": "navigation_route_decision",
+      "selected_action_index": 0,
+      "state": "running",
+      "submit_input": true
+    },
+    {
+      "observation_sequence_id": 16,
+      "reason_code": "committed_input_rejected",
+      "record_type": "navigation_session_decision",
+      "selected_action_index": null,
+      "state": "executing",
+      "submit_input": false
+    },
+    {
+      "observation_sequence_id": 16,
+      "reason_code": "committed_input_rejected",
+      "record_type": "navigation_route_decision",
+      "selected_action_index": 0,
+      "state": "cancelling",
+      "submit_input": false
+    }
+  ],
+  "safety": {
+    "damage_events": [],
+    "final_grounded": true,
+    "final_health": 20.0,
+    "final_position": {
+      "x": 0.5,
+      "y": 64.0,
+      "z": -4.89344259976033
+    },
+    "start_health": 20.0
+  },
+  "schema": "mc2p.d133-fabric-smoke-product-failure.v1",
+  "steps": [
+    {
+      "first_effect_window": {
+        "earliest_tick": 38,
+        "latest_tick": 38
+      },
+      "health": 20.0,
+      "input_applications": [
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 35,
+          "request_sequence_id": 13,
+          "sampled_at_jvm_ns": 1854959600,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "neutral",
+          "strafe": 0.0
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 36,
+          "request_sequence_id": 13,
+          "sampled_at_jvm_ns": 1896705900,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "neutral",
+          "strafe": 0.0
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 37,
+          "request_sequence_id": 13,
+          "sampled_at_jvm_ns": 1948135900,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "neutral",
+          "strafe": 0.0
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 1.0,
+          "jump": false,
+          "movement_tick_id": 38,
+          "request_sequence_id": 14,
+          "sampled_at_jvm_ns": 1998171800,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": true,
+          "state": "leased",
+          "strafe": 0.0
+        }
+      ],
+      "movement": {
+        "forward": 1,
+        "jump": false,
+        "sneak": false,
+        "sprint": true,
+        "strafe": 0
+      },
+      "observation_sequence_id": 14,
+      "receipt_reason": "controls_applied",
+      "receipt_status": "executed",
+      "request_sequence_id": 14,
+      "result_movement_tick_id": 38,
+      "result_observation_sequence_id": 15,
+      "timing_events": [
+        {
+          "episode_id": "fabric-21001-0",
+          "movement_tick_id": 34,
+          "request_sequence_id": 14,
+          "status": "window_pending"
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "movement_tick_id": 38,
+          "request_sequence_id": 14,
+          "status": "window_applied"
+        }
+      ]
+    },
+    {
+      "first_effect_window": {
+        "earliest_tick": 39,
+        "latest_tick": 39
+      },
+      "health": 20.0,
+      "input_applications": [
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 39,
+          "request_sequence_id": 14,
+          "sampled_at_jvm_ns": 2049326600,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "lease_exhausted",
+          "strafe": 0.0
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 40,
+          "request_sequence_id": 14,
+          "sampled_at_jvm_ns": 2099904900,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "expired",
+          "strafe": 0.0
+        }
+      ],
+      "movement": {
+        "forward": 1,
+        "jump": false,
+        "sneak": false,
+        "sprint": true,
+        "strafe": 0
+      },
+      "observation_sequence_id": 15,
+      "receipt_reason": "window_pending",
+      "receipt_status": "pending_confirmation",
+      "request_sequence_id": 15,
+      "result_movement_tick_id": 40,
+      "result_observation_sequence_id": 16,
+      "timing_events": [
+        {
+          "episode_id": "fabric-21001-0",
+          "movement_tick_id": 39,
+          "request_sequence_id": 15,
+          "status": "window_pending"
+        },
+        {
+          "episode_id": "fabric-21001-0",
+          "movement_tick_id": 40,
+          "request_sequence_id": 15,
+          "status": "window_missed"
+        }
+      ]
+    },
+    {
+      "first_effect_window": null,
+      "health": 20.0,
+      "input_applications": [
+        {
+          "episode_id": "fabric-21001-0",
+          "forward": 0.0,
+          "jump": false,
+          "movement_tick_id": 41,
+          "request_sequence_id": 16,
+          "sampled_at_jvm_ns": 2149785200,
+          "schema_version": "mc2p.input-application.v1",
+          "sneak": false,
+          "sprint": false,
+          "state": "neutral",
+          "strafe": 0.0
+        }
+      ],
+      "movement": {
+        "forward": 0,
+        "jump": false,
+        "sneak": false,
+        "sprint": false,
+        "strafe": 0
+      },
+      "observation_sequence_id": 16,
+      "receipt_reason": "neutral",
+      "receipt_status": "executed",
+      "request_sequence_id": 16,
+      "result_movement_tick_id": 41,
+      "result_observation_sequence_id": 17,
+      "timing_events": []
+    }
+  ],
+  "stop_further_smoke": true,
+  "timeline": {
+    "anchor_tick": 26,
+    "delivery_lead_ticks": 4,
+    "dispatch_tick": 34,
+    "next_request_sequence_id": 15,
+    "next_window": [
+      39,
+      39
+    ],
+    "next_window_result": "window_missed_at_tick_40",
+    "parent_first_application_tick": 38,
+    "parent_request_sequence_id": 14,
+    "scheduled_tick": 38
+  }
+}

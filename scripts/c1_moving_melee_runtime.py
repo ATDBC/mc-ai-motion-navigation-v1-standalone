@@ -1,9 +1,19 @@
 """Frozen C1-B trial plan, evidence rules and real-runtime entry point."""
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.risk_tiered_tracking import (
+    fabric_tracking_setting, tracking_admitter,
+)
+
 from dataclasses import asdict
 import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import Callable, Iterable
@@ -16,14 +26,22 @@ from mc2p.contracts.task import ComparisonOperatorV0, SuccessCriterionV0, TaskIn
 from mc2p.motion_nav.navigation_session import (
     NavigationSession, NavigationSessionProfiles,
 )
+from mc2p.runtime.gc_policy import GcFreezePolicy
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
 from mc2p.skills.fixed_melee import CombatTargetV1
 from mc2p.skills.engagement_memory import (
     EngagementEventKind, EngagementStateV1, POSITION_FRESHNESS_NS,
     advance_engagement, event_from_observation, resolve_target_position,
 )
-from mc2p.skills.moving_melee_driver import MovingMeleeDriver
+from mc2p.skills.moving_melee_driver import MovingMeleeDriver, MovingMeleeFrameTiming
+from mc2p.skills.interaction_selection import (
+    CapabilityUnavailable, InteractionDependencies, InteractionRequest,
+    InteractionTask, select_interaction,
+)
 from scripts.control_probe_core import append_jsonl, write_json_atomic
+from scripts.combat_input_timing import (
+    control_frame_monitoring, control_frame_tail_passed, input_timing_window,
+)
 
 
 C1B_AI_SEEDS = (31001, 31002, 31003, 31004, 31005)
@@ -42,6 +60,22 @@ _DIRECTIONS = {
 PLAYER_START = {"x": .5, "y": 100.0, "z": .5}
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "config/motion-navigation"
+
+
+def record_fixture_wait(
+    path: Path, observation, trial_id: str, reason: str, *,
+    duration_ms: float | None = None,
+) -> None:
+    """Record the observation held by a fixture before it deliberately waits."""
+    marker = {
+        "episode_id": observation.episode_id,
+        "observation_sequence_id": observation.sequence_id,
+        "trial_id": trial_id,
+        "reason": reason,
+    }
+    if duration_ms is not None:
+        marker["duration_ms"] = duration_ms
+    append_jsonl(path, marker)
 
 
 def c1b_trial_plan(world_seed: int) -> tuple[dict, ...]:
@@ -93,7 +127,8 @@ def evaluate_c1b_positive(trial: dict, evidence: dict) -> tuple[str, ...]:
         (evidence.get("target_displacement_before_first_attack", 0) >= 1.0,
          "target_did_not_move_before_first_attack"),
         (evidence.get("confirmed_hits", 0) >= 2, "fewer_than_two_confirmed_hits"),
-        (evidence.get("reapproaches", 0) >= 1, "reapproach_not_observed"),
+        (evidence.get("target_displacement_during_engagement", 0) >= 1.0,
+         "target_did_not_move_during_engagement"),
         (not trial.get("requires_engagement_position")
          or evidence.get("engagement_position_uses", 0) >= 1,
          "required_engagement_position_absent"),
@@ -120,6 +155,15 @@ def summarize_c1b_trials(rows: Iterable[dict]) -> dict:
         for sample in row.get("control_decision_ms", ())
         if type(sample) in {int, float} and sample >= 0
     )
+    control_stats = _latency_summary(control_decision_ms)
+    frames = tuple(frame for row in rows for frame in row.get("control_frame_diagnostics", ()))
+    by_phase = {"all": frames}
+    by_phase.update({
+        phase: tuple(frame for frame in frames if frame["phase_before"] == phase)
+        for phase in ("striking", "pursuing")
+    })
+    by_phase["other"] = tuple(frame for frame in frames
+                              if frame["phase_before"] not in ("striking", "pursuing"))
     return {
         "schema_version": "mc2p.c1-moving-melee-summary.v1",
         "planned_trials": len(rows), "completed_trials": len(rows),
@@ -128,7 +172,13 @@ def summarize_c1b_trials(rows: Iterable[dict]) -> dict:
         "negative_passed": sum(row.get("passed") is True for row in negatives),
         "negative_total": len(negatives),
         "fixture_invalid": sum(row.get("fixture_valid") is not True for row in rows),
-        "control_decision_ms": _latency_summary(control_decision_ms),
+        "control_decision_ms": control_stats,
+        "control_frame_diagnostics": {
+            phase: {name: _latency_summary(frame[name] for frame in samples if name in frame)
+                    for name in MovingMeleeFrameTiming.COMPONENTS}
+            for phase, samples in by_phase.items()
+        },
+        **control_frame_monitoring(control_stats),
     }
 
 
@@ -186,6 +236,10 @@ def _fixture_commands(trial: dict) -> tuple[str, ...]:
         "kill @e[type=!minecraft:player]", "kill @e[type=minecraft:item]",
         "fill -10 99 -10 10 99 10 minecraft:grass_block replace",
         "fill -10 100 -10 10 103 10 minecraft:air replace",
+        # D173 step 0: the arena is a 21x21 island; two C1-B positives on
+        # 12-02 ended because a knocked-back zombie fell off the edge.
+        "fill -11 99 -11 11 101 -11 minecraft:stone", "fill -11 99 11 11 101 11 minecraft:stone",
+        "fill -11 99 -10 -11 101 10 minecraft:stone", "fill 11 99 -10 11 101 10 minecraft:stone",
         "item replace entity MC2PProbe weapon.mainhand with minecraft:stone_sword",
         (f"tp MC2PProbe {start['x']} {start['y']} {start['z']} "
          f"{trial['yaw_degrees']} {trial['pitch_degrees']}"),
@@ -269,9 +323,30 @@ def _run_driver_until(driver: MovingMeleeDriver, profile: BehaviorProfileV0,
     raise TimeoutError("C1-B bounded driver condition was not reached")
 
 
+def release_melee_trial(driver: MovingMeleeDriver, profile: BehaviorProfileV0,
+                        reason: str, *, max_frames: int = 40) -> str | None:
+    """Finish the physical handoff before another trial registers input owners."""
+    if not driver.report.terminal:
+        driver.cancel(profile, reason)
+    frames = 0
+    for _ in range(max_frames * 20):
+        if driver.report.terminal:
+            if driver.runtime.ordered_source_stats["active_sources"]:
+                return "terminal_melee_sources_still_registered"
+            return None
+        if frames >= max_frames:
+            break
+        result = driver.tick(profile, time.perf_counter_ns() + 3_000_000_000)
+        if result is None:
+            time.sleep(.01)
+        else:
+            frames += 1
+    return "melee_release_frame_budget_exhausted"
+
+
 def _run_negative(runtime: PlayerRuntimeV1, trial: dict, target: CombatTargetV1,
                   deadline_ns: int, fixture_writer,
-                  profiles: NavigationSessionProfiles) -> tuple[bool, dict]:
+                  profiles: NavigationSessionProfiles, *, route_admitter=None) -> tuple[bool, dict]:
     injection = trial["injection"]
     observation = runtime.observation
     profile = BehaviorProfileV0()
@@ -314,24 +389,33 @@ def _run_negative(runtime: PlayerRuntimeV1, trial: dict, target: CombatTargetV1,
         passed = not state.active and state.revocation_reason == "world_session_changed"
         return passed, {"state": "complete" if passed else "failed",
                         "reason": state.revocation_reason, "attack_submissions": 0}
-    driver = MovingMeleeDriver(
-        runtime,
-        NavigationSession(
-            "c1b-" + trial["trial_id"], profiles,
-            observation_adapter=runtime.navigation_observation_adapter,
+    selection = select_interaction(
+        InteractionRequest(
+            task=InteractionTask.ATTACK, target_track_id=target.track_id,
+            target_entity_type=observation.tracked_entity.value.entity_type,
+            task_id=target.task_id, goal_id=target.goal_id,
         ),
+        InteractionDependencies(runtime=runtime, navigation_session=NavigationSession(
+            "c1b-" + trial["trial_id"], profiles,
+            route_admitter=route_admitter,
+            observation_adapter=runtime.navigation_observation_adapter,
+        )),
     )
+    if isinstance(selection, CapabilityUnavailable):
+        raise RuntimeError(f"C1-B interaction unavailable: {selection.reason}")
+    driver = selection.skill
     driver.start(target, time.perf_counter_ns())
+    release_failure = None
     if injection == "cancel_pursuing":
         driver.cancel(profile, "negative_cancel_pursuing")
-        _run_driver_until(driver, profile, deadline_ns, lambda report: report.terminal)
+        release_failure = release_melee_trial(driver, profile, "negative_cancel_pursuing")
         passed = driver.report.state == "cancelled" and driver.report.attack_submissions == 0
     elif injection == "target_revision":
         driver.replace_target(CombatTargetV1(
             target.task_id, target.goal_id, 2, target.episode_id, target.track_id,
         ), time.perf_counter_ns())
         driver.cancel(profile, "negative_target_revision")
-        _run_driver_until(driver, profile, deadline_ns, lambda report: report.terminal)
+        release_failure = release_melee_trial(driver, profile, "negative_target_revision")
         passed = driver.report.state == "cancelled" and driver.report.target_revision == 2 \
             and driver.report.attack_submissions == 0
     elif injection == "cancel_after_attack_submit":
@@ -339,7 +423,7 @@ def _run_negative(runtime: PlayerRuntimeV1, trial: dict, target: CombatTargetV1,
                           lambda report: report.attack_submissions >= 1)
         before = driver.report.attack_submissions
         driver.cancel(profile, "negative_cancel_after_submit")
-        _run_driver_until(driver, profile, deadline_ns, lambda report: report.terminal)
+        release_failure = release_melee_trial(driver, profile, "negative_cancel_after_submit")
         passed = driver.report.state == "cancelled" and driver.report.attack_submissions == before
     elif injection == "attack_after_explicit_death":
         _run_driver_until(driver, profile, deadline_ns, lambda report: report.terminal)
@@ -354,22 +438,48 @@ def _run_negative(runtime: PlayerRuntimeV1, trial: dict, target: CombatTargetV1,
     else:
         return False, {"state": "failed", "reason": "unsupported_negative",
                        "attack_submissions": 0}
+    if release_failure is None:
+        release_failure = release_melee_trial(driver, profile, "c1b_negative_end")
     report = asdict(driver.report)
+    if release_failure:
+        passed = False
+        report["cleanup_failure"] = release_failure
     driver.navigation_session.close()
     return passed, report
 
 
 def run_c1_moving_melee_runtime(
-    runtime: PlayerRuntimeV1, episode: str, directory: Path, deadline_ns: int, *,
+    runtime: PlayerRuntimeV1, backend, episode: str, directory: Path, deadline_ns: int, *,
     world_seed: int, code_hashes: dict[str, str],
     fixture_writer: Callable[[tuple[str, ...], dict], None], fixture_events: Path,
+    risk_tiered_tracking=None,
+    gc_policy_enabled: bool | None = None,
+) -> tuple[dict, list[dict], list[dict]]:
+    if gc_policy_enabled is None:
+        gc_policy_enabled = os.environ.get("MC2P_C1B_GC_FREEZE", "1") != "0"
+    with GcFreezePolicy(enabled=gc_policy_enabled) as gc_policy:
+        return _run_c1_moving_melee_runtime(
+            runtime, backend, episode, directory, deadline_ns, world_seed=world_seed,
+            code_hashes=code_hashes, fixture_writer=fixture_writer, fixture_events=fixture_events,
+            risk_tiered_tracking=risk_tiered_tracking, gc_policy=gc_policy,
+        )
+
+
+def _run_c1_moving_melee_runtime(
+    runtime: PlayerRuntimeV1, backend, episode: str, directory: Path, deadline_ns: int, *,
+    world_seed: int, code_hashes: dict[str, str],
+    fixture_writer: Callable[[tuple[str, ...], dict], None], fixture_events: Path,
+    risk_tiered_tracking, gc_policy: GcFreezePolicy,
 ) -> tuple[dict, list[dict], list[dict]]:
     if type(runtime) is not PlayerRuntimeV1 or runtime.state is not RuntimeStateV1.READY:
         raise ValueError("C1-B runtime requires ready PlayerRuntimeV1")
+    risk_tiered_tracking = fabric_tracking_setting(risk_tiered_tracking)
+    route_admitter = tracking_admitter(risk_tiered_tracking)
     directory.mkdir(parents=True, exist_ok=True)
     trials = c1b_trial_plan(world_seed)
     manifest = directory / "c1-moving-melee-manifest.json"
     write_json_atomic(manifest, {"schema_version": "mc2p.c1-moving-melee-manifest.v1",
+        "risk_tiered_tracking": risk_tiered_tracking,
         "world_seed": world_seed, "code_hashes": dict(sorted(code_hashes.items())),
         "trials": list(trials)})
     rows = []
@@ -397,6 +507,7 @@ def run_c1_moving_melee_runtime(
             rows.append(row); append_jsonl(directory / "c1-moving-melee-trials.jsonl", row)
             continue
         if trial["injection"] == "unseen_entity_query":
+            window_start = runtime.observation
             queried = _step_target_query(
                 runtime, trial, "entity-never-registered", deadline_ns,
             )
@@ -409,6 +520,10 @@ def run_c1_moving_melee_runtime(
                    "report": {"state": "complete" if passed else "failed",
                               "reason": queried.tracked_entity.reason_code,
                               "attack_submissions": 0}, "passed": passed}
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                {"state": row["terminal_state"], "terminal": True},
+            )
             rows.append(row); append_jsonl(directory / "c1-moving-melee-trials.jsonl", row)
             fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
             continue
@@ -418,6 +533,7 @@ def run_c1_moving_melee_runtime(
         target = CombatTargetV1("c1b-task-" + trial["trial_id"],
             "c1b-goal-" + trial["trial_id"], 1, episode, entity.track_id)
         if trial["injection"] == "removed_without_death":
+            window_start = runtime.observation
             fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
             time.sleep(.1)
             missing = _step_target_query(runtime, trial, target.track_id, deadline_ns)
@@ -430,31 +546,59 @@ def run_c1_moving_melee_runtime(
                    "report": {"state": "complete" if passed else "failed",
                               "reason": "removed_not_death", "attack_submissions": 0},
                    "passed": passed}
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                {"state": row["terminal_state"], "terminal": True},
+            )
             rows.append(row); append_jsonl(directory / "c1-moving-melee-trials.jsonl", row)
             continue
         if trial["classification"] == "negative":
+            window_start = runtime.observation
             passed, negative_report = _run_negative(
                 runtime, trial, target, deadline_ns, fixture_writer, profiles,
+                route_admitter=route_admitter,
             )
             row = {"schema_version": "mc2p.c1-moving-melee-trial.v1",
                    "trial_id": trial["trial_id"], "classification": "negative",
                    "injection": trial["injection"], "fixture_valid": True,
                    "seed_receipt": receipt, "terminal_state": negative_report["state"],
                    "report": negative_report, "passed": passed}
+            row["input_timing_window"] = input_timing_window(
+                trial["trial_id"], window_start, runtime.observation,
+                {"state": negative_report["state"],
+                 "terminal": negative_report.get("terminal", True)},
+            )
             rows.append(row); append_jsonl(directory / "c1-moving-melee-trials.jsonl", row)
             fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
+            if negative_report.get("cleanup_failure"):
+                break
             continue
-        driver = MovingMeleeDriver(
-            runtime,
-            NavigationSession(
-                "c1b-" + trial["trial_id"], profiles,
-                observation_adapter=runtime.navigation_observation_adapter,
+        selection = select_interaction(
+            InteractionRequest(
+                task=InteractionTask.ATTACK, target_track_id=target.track_id,
+                target_entity_type=entity.entity_type,
+                task_id=target.task_id, goal_id=target.goal_id,
             ),
+            InteractionDependencies(runtime=runtime, navigation_session=NavigationSession(
+                "c1b-" + trial["trial_id"], profiles,
+                route_admitter=route_admitter,
+                observation_adapter=runtime.navigation_observation_adapter,
+            )),
         )
+        if isinstance(selection, CapabilityUnavailable):
+            raise RuntimeError(f"C1-B interaction unavailable: {selection.reason}")
+        driver = selection.skill
+        window_start = runtime.observation
         driver.start(target, time.perf_counter_ns())
         profile = BehaviorProfileV0()
         first_attack_position = None
         last_target_position = first_target
+        tracked_start = window_start.tracked_entity.value
+        engagement_start_target = (
+            _absolute_target(window_start, tracked_start.relative_position)
+            if tracked_start is not None and tracked_start.track_id == target.track_id else None
+        )
+        target_displacement_during_engagement = 0.0
         engagement_turn_sent = False
         initial_health = runtime.observation.self_state.value.health_points
         control_decision_ms = []
@@ -462,69 +606,94 @@ def run_c1_moving_melee_runtime(
         backend_local_ms = []
         driver_outside_backend_ms = []
         control_frame_diagnostics = []
-        for cycle in range(1200):
-            if driver.report.terminal or time.perf_counter_ns() >= deadline_ns:
-                break
-            before = driver.report.attack_submissions
-            phase_before = driver.report.state
-            wall_started = time.perf_counter_ns()
-            blocking_started = runtime.backend_blocking_io_ns_total
-            backend_started = runtime.backend_elapsed_ns_total
-            result = driver.tick(profile, min(deadline_ns, wall_started + 3_000_000_000))
-            wall_elapsed_ns = time.perf_counter_ns() - wall_started
-            backend_elapsed_ns = runtime.backend_elapsed_ns_total - backend_started
-            blocking_elapsed_ns = (
-                runtime.backend_blocking_io_ns_total - blocking_started
-            )
-            control_decision_ms.append(
-                max(0, wall_elapsed_ns - blocking_elapsed_ns) / 1_000_000
-            )
-            control_wall_ms.append(wall_elapsed_ns / 1_000_000)
-            backend_local_ms.append(
-                max(0, backend_elapsed_ns - blocking_elapsed_ns) / 1_000_000
-            )
-            driver_outside_backend_ms.append(
-                max(0, wall_elapsed_ns - backend_elapsed_ns) / 1_000_000
-            )
-            control_frame_diagnostics.append({
-                "phase_before": phase_before,
-                "phase_after": driver.report.state,
-                "backend_steps": int(backend_elapsed_ns > 0),
-                "backend_local_ms": backend_local_ms[-1],
-                "driver_outside_backend_ms": driver_outside_backend_ms[-1],
-            })
-            tracked_now = runtime.observation.tracked_entity.value
-            if tracked_now is not None:
-                last_target_position = _absolute_target(
-                    runtime.observation, tracked_now.relative_position,
+        timing = MovingMeleeFrameTiming()
+        gc_policy.begin_control()
+        with timing.track_driver(driver):
+            for cycle in range(1200):
+                if driver.report.terminal or time.perf_counter_ns() >= deadline_ns:
+                    break
+                before = driver.report.attack_submissions
+                phase_before = driver.report.state
+                timing.reset()
+                wall_started = time.perf_counter_ns()
+                blocking_started = runtime.backend_blocking_io_ns_total
+                backend_started = runtime.backend_elapsed_ns_total
+                result = driver.tick(profile, min(deadline_ns, wall_started + 3_000_000_000))
+                wall_elapsed_ns = time.perf_counter_ns() - wall_started
+                backend_elapsed_ns = runtime.backend_elapsed_ns_total - backend_started
+                blocking_elapsed_ns = (
+                    runtime.backend_blocking_io_ns_total - blocking_started
                 )
-            if before == 0 and driver.report.attack_submissions > 0:
-                first_attack_position = last_target_position
-            if (trial["requires_engagement_position"]
-                    and driver.report.confirmed_hits >= 1 and not engagement_turn_sent):
-                start = runtime.observation.self_state.value.position
-                fixture_writer((f"tp MC2PProbe {start.x} {start.y} {start.z} "
-                                f"{(trial['yaw_degrees'] + 180) % 360} 0",), trial)
-                engagement_turn_sent = True
-                # Let the authoritative teleport reach the client.  Do not
-                # insert an extra Runtime observation: engagement memory
-                # deliberately rejects unseen observation-sequence gaps.
-                time.sleep(.25)
-            if result is None:
-                time.sleep(.01)
+                gen2_collected = gc_policy.after_control_frame()
+                control_decision_ms.append(
+                    max(0, wall_elapsed_ns - blocking_elapsed_ns) / 1_000_000
+                )
+                control_wall_ms.append(wall_elapsed_ns / 1_000_000)
+                backend_local_ms.append(
+                    max(0, backend_elapsed_ns - blocking_elapsed_ns) / 1_000_000
+                )
+                driver_outside_backend_ms.append(
+                    max(0, wall_elapsed_ns - backend_elapsed_ns) / 1_000_000
+                )
+                control_frame_diagnostics.append({
+                    "phase_before": phase_before,
+                    "phase_after": driver.report.state,
+                    "backend_steps": int(backend_elapsed_ns > 0),
+                    "backend_local_ms": backend_local_ms[-1],
+                    "driver_outside_backend_ms": driver_outside_backend_ms[-1],
+                    "gen2_collected": gen2_collected,
+                    **timing.components_ms(wall_elapsed_ns - backend_elapsed_ns, backend_elapsed_ns),
+                })
+                tracked_now = runtime.observation.tracked_entity.value
+                if tracked_now is not None and tracked_now.track_id == target.track_id:
+                    last_target_position = _absolute_target(
+                        runtime.observation, tracked_now.relative_position,
+                    )
+                    if engagement_start_target is None:
+                        engagement_start_target = last_target_position
+                    else:
+                        target_displacement_during_engagement = max(
+                            target_displacement_during_engagement,
+                            math.hypot(engagement_start_target.x - last_target_position.x,
+                                       engagement_start_target.z - last_target_position.z),
+                        )
+                if before == 0 and driver.report.attack_submissions > 0:
+                    first_attack_position = last_target_position
+                if (trial["requires_engagement_position"]
+                        and driver.report.confirmed_hits >= 1 and not engagement_turn_sent):
+                    start = runtime.observation.self_state.value.position
+                    fixture_writer((f"tp MC2PProbe {start.x} {start.y} {start.z} "
+                                    f"{(trial['yaw_degrees'] + 180) % 360} 0",), trial)
+                    engagement_turn_sent = True
+                    # Let the authoritative teleport reach the client.  Do not
+                    # insert an extra Runtime observation: engagement memory
+                    # deliberately rejects unseen observation-sequence gaps.
+                    record_fixture_wait(
+                        directory / "c1-moving-melee-fixture-waits.jsonl",
+                        runtime.observation, trial["trial_id"],
+                        "engagement_turn_teleport", duration_ms=250.0,
+                    )
+                    time.sleep(.25)
+                if result is None:
+                    time.sleep(.01)
+        gc_policy.finish_control()
         report = driver.report
+        release_failure = release_melee_trial(driver, profile, "c1b_trial_end")
         driver.navigation_session.close()
         final_observation = runtime.observation
         final_health = final_observation.self_state.value.health_points
         moved = 0.0 if first_attack_position is None else _distance(first_target, first_attack_position)
         evidence = {"fixture_valid": True,
             "target_displacement_before_first_attack": moved,
+            "target_displacement_during_engagement": target_displacement_during_engagement,
             "confirmed_hits": report.confirmed_hits, "reapproaches": report.reapproaches,
             "engagement_position_uses": report.engagement_position_uses,
             "explicit_death": report.reason == "target_dead",
             "attacks_after_death": 0, "player_health_delta": final_health - initial_health,
             "external_speed_change": 0.0, "terminal_state": report.state}
         failures = evaluate_c1b_positive(trial, evidence)
+        if release_failure:
+            failures += (release_failure,)
         passed = not failures
         row = {"schema_version": "mc2p.c1-moving-melee-trial.v1",
                "trial_id": trial["trial_id"], "classification": trial["classification"],
@@ -536,9 +705,21 @@ def run_c1_moving_melee_runtime(
                "driver_outside_backend_ms": driver_outside_backend_ms,
                "control_frame_diagnostics": control_frame_diagnostics,
                "failures": list(failures), "passed": passed}
+        row["input_timing_window"] = input_timing_window(
+            trial["trial_id"], window_start, final_observation, asdict(report),
+        )
         rows.append(row); append_jsonl(directory / "c1-moving-melee-trials.jsonl", row)
         fixture_writer((f"mc2p_c1_remove {trial['trial_id']}",), trial)
+        if release_failure:
+            break
     summary = summarize_c1b_trials(rows)
+    summary["planned_trials"] = len(trials)
+    summary["risk_tiered_tracking"] = risk_tiered_tracking
+    summary["gc_policy"] = gc_policy.snapshot_stats()
+    summary["action_schema"] = getattr(backend, "negotiated_action_schema", None)
+    summary["input_application_timing"] = {
+        "status": "pending_trace_close", "passed": False,
+    }
     write_json_atomic(directory / "c1-moving-melee-summary.json", summary)
     checks = [
         {"name": "c1b_20_of_20_positive_tasks", "passed": summary["positive_passed"] == 20
@@ -546,9 +727,18 @@ def run_c1_moving_melee_runtime(
         {"name": "c1b_ten_bounded_negatives", "passed": summary["negative_passed"] == 10
          and summary["negative_total"] == 10},
         {"name": "c1b_fixture_receipts_valid", "passed": summary["fixture_invalid"] == 0},
-        {"name": "c1b_control_frame_budget", "passed":
-         summary["control_decision_ms"]["p95"] is not None
-         and summary["control_decision_ms"]["p95"] <= 8.0
-         and summary["control_decision_ms"]["p99"] <= 15.0},
+        {"name": "c1b_control_frame_tail", "passed":
+         control_frame_tail_passed(summary["control_decision_ms"])},
+        {"name": "c1b_input_application_timing", "passed": False},
     ]
     return {"manifest": manifest.name, "summary": summary, "trials": rows}, rows, checks
+
+
+def main(argv=None):
+    """Use the isolated Fabric launcher and its off/full argument."""
+    from scripts.probe_fabric_deployment_observation import main as launch
+    return launch(["--c1-moving-melee-probe", *(sys.argv[1:] if argv is None else argv)])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

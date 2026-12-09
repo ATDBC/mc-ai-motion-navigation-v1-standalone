@@ -18,6 +18,8 @@ from mc2p.contracts.task import (
 from mc2p.motion_nav.bridge_planner import BridgePlacementPolicy
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.air_motion import AirMotionProfile
 from mc2p.motion_nav.world_interaction import (
     BlockPlacementTransaction, InteractionKind, PlacementState,
     RequiredInteraction,
@@ -680,7 +682,11 @@ def run_b11_world_change_runtime(
     pipeline_diagnostic: Callable[[], dict],
 ) -> tuple[dict, list[dict], list[dict]]:
     """Run the 60 frozen positive B11 trials against one real Fabric client."""
-    profiles = replace(NavigationSessionProfiles.load(CONFIG), air=())
+    profiles = NavigationSessionProfiles.load(CONFIG)
+    profiles = replace(profiles, action_profiles=ActionProfiles({
+        name: profile for name, profile in profiles.action_profiles.items()
+        if not isinstance(profile, AirMotionProfile)
+    }))
     diagnostic_rows: list[dict] = []
     trial_rows: list[dict] = []
     last_diagnostic_sequence: int | None = None

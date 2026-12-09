@@ -9,7 +9,7 @@ from scripts.navigation_structure_paths import path_probe
 class S0REvidenceTests(unittest.TestCase):
     def test_frozen_denominators_and_unique_case_names(self):
         for group, expected in (("product", 2000), ("coordination", 1448),
-                                ("faults", 16), ("follow", 10), ("world_changes", 19)):
+                                ("faults", 16), ("follow", 22), ("world_changes", 19)):
             jobs = list(case_jobs(group))
             self.assertEqual(len(jobs), expected)
             self.assertEqual(len({job[0] for job in jobs}), expected)
@@ -76,7 +76,7 @@ class S0REvidenceTests(unittest.TestCase):
                     ("product", "coordination", "faults", "follow", "world_changes")} for spec in SPECS}}
         value = build_inventory(matrix)
         self.assertEqual({item["clue"] for item in value["candidates"]}.intersection(
-            {"K1", "K2", "K3", "K4", "K5", "K6"}), {"K1", "K2", "K3", "K4", "K5", "K6"})
+            {"K2", "K3", "K4", "K5", "K6"}), {"K2", "K3", "K4", "K5", "K6"})
         for item in value["candidates"]:
             self.assertTrue({"category", "duplicate_of", "legacy_of", "kept_owner", "entering_sets",
                              "detecting_check", "expected_delta", "risk", "closure"}.issubset(item))

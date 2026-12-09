@@ -11,10 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 class DeploymentSandboxTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from scripts.build_fabric_deployment_probe import validate_probe_gradle_home
-        cls.gradle_home = validate_probe_gradle_home(
-            (ROOT / ".tmp/d122-gradle-home").absolute(),
-        )
+        from scripts.build_fabric_deployment_probe import select_probe_gradle_home
+        cls.gradle_home = select_probe_gradle_home()
+        (ROOT / ".tmp").mkdir(exist_ok=True)
 
     def test_server_jar_uses_the_same_explicit_real_gradle_home_without_mutation(self):
         from scripts.fabric_deployment_sandbox import select_server_jar
@@ -111,7 +110,7 @@ class DeploymentSandboxTests(unittest.TestCase):
     def test_container_server_loads_only_the_fresh_hash_verified_fixture(self):
         from scripts.probe_fabric_deployment_observation import prepare_scenario
         from scripts.visibility_fixture_world import _world_hashes
-        with TemporaryDirectory(prefix="mc2p-deployment-world-") as directory:
+        with TemporaryDirectory(prefix="mc2p-deployment-world-", dir=ROOT / ".tmp") as directory:
             root = Path(directory)
             result = prepare_scenario(
                 root, seed=21001, port=25597, container_probe=True,

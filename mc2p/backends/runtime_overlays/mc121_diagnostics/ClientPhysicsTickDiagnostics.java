@@ -8,6 +8,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.Locale;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.util.math.BlockPos;
 
 /**
  * Opt-in evidence that joins one vanilla tickMovement call across its real phases.
@@ -118,6 +119,10 @@ public final class ClientPhysicsTickDiagnostics {
         velocityJson.addProperty("z", velocity.z);
         var state = new JsonObject();
         state.add("position", position); state.add("velocity", velocityJson);
+        state.add("supporting_block_pos", player.supportingBlockPos.isPresent()
+                ? blockPos(player.supportingBlockPos.get()) : JsonNull.INSTANCE);
+        state.add("velocity_affecting_pos", blockPos(player.getVelocityAffectingPos()));
+        state.add("landing_pos", blockPos(player.getLandingPos()));
         state.addProperty("yaw", yaw); state.addProperty("pitch", pitch);
         state.addProperty("on_ground", player.isOnGround());
         state.addProperty("horizontal_collision", player.horizontalCollision);
@@ -126,6 +131,14 @@ public final class ClientPhysicsTickDiagnostics {
         state.addProperty("actual_sneaking", player.isSneaking());
         state.addProperty("pose", player.getPose().name().toLowerCase(Locale.ROOT));
         return state;
+    }
+
+    private static JsonObject blockPos(BlockPos position) {
+        var result = new JsonObject();
+        result.addProperty("x", position.getX());
+        result.addProperty("y", position.getY());
+        result.addProperty("z", position.getZ());
+        return result;
     }
 
     public static synchronized void close() {

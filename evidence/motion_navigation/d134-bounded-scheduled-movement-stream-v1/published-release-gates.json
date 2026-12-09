@@ -1,0 +1,65 @@
+{
+  "component": {
+    "passed": 12,
+    "targeted": {
+      "passed": 42,
+      "total": 42
+    },
+    "total": 12
+  },
+  "date": "2026-10-24",
+  "fabric_run": false,
+  "java": {
+    "source_adjacent": {
+      "passed": 13,
+      "total": 13
+    },
+    "source_overlay": "PASS",
+    "standalone_adjacent": {
+      "passed": 13,
+      "total": 13
+    },
+    "standalone_overlay": "PASS"
+  },
+  "matrix_run": false,
+  "next_gate": "independent_review",
+  "note": "D134-4 raw logs stay in the source repository and are excluded from standalone. The standalone carries the current production semantic record plus three compact published records.",
+  "performance": {
+    "java_tick_select_p99_ms": 0.0015,
+    "runtime_control_frame_maximum_ms": 14.5788,
+    "runtime_control_frame_p95_ms": 7.5539,
+    "runtime_control_frame_p99_ms": 7.5673,
+    "status": "PASS"
+  },
+  "platform": "Windows",
+  "schema": "mc2p.d134-published-release-gates.v1",
+  "smoke_authorized": false,
+  "source": {
+    "forward": {
+      "modules": 228,
+      "tests": 2932
+    },
+    "reverse": {
+      "modules": 228,
+      "tests": 2932
+    }
+  },
+  "standalone": {
+    "forward": {
+      "modules": 227,
+      "tests": 2909
+    },
+    "reverse": {
+      "modules": 227,
+      "tests": 2909
+    },
+    "selected_source_files": 3938,
+    "tree_files": 3940,
+    "verify_files": 3939
+  },
+  "status": "PASS_AWAITING_INDEPENDENT_REVIEW",
+  "raw_evidence_manifest_file_count": 44,
+  "raw_evidence_manifest_sha256": "d666d9a03418b22fda551fb3637bad01b36980ed1fe5afcd7e1c6cbfab4b85e4",
+  "standalone_agents_source": "packaging/motion-navigation-standalone/AGENTS.md",
+  "standalone_agents_semantic_sha256": "de941bb4a375f0a34aeba067c222de131ef58ff0a841220d377372422a288197"
+}

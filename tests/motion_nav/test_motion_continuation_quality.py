@@ -1,17 +1,24 @@
 """Quality checks use actual applied inputs on the formal navigation path."""
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
 import unittest
 from dataclasses import replace
 import math
 import pickle
 
 from mc2p.motion_nav.motion_solver import (
-    GapSolveRequest, LandingRegion, SolveStatus, solve_one_cell_gap,
-    revalidate_air_transition, _release_recovery_evidence,
+    AirTransitionSolveRequest,
+    LandingRegion,
+    SolveStatus,
+    solve_air_transition,
+    revalidate_air_transition,
+    _release_recovery_evidence,
 )
 from mc2p.motion_nav.segment_entry import MotionContinuationRequirement, SegmentEntryWindow
 from mc2p.motion_nav.movement_transition import MovementMode
 from mc2p.motion_nav.online_motion import CandidateExecutionWindow
-from mc2p.motion_nav.physics_types import TickInput
 from tests.motion_nav import test_b10_gap_solver as gap_fixtures
 
 from tests.motion_nav import test_action_continuity_formal as formal
@@ -73,15 +80,28 @@ def continuation(*, speed=4.4, distance=1.8):
 
 class MotionContinuationContractTests(unittest.TestCase):
     def request(self, target, requirement):
-        return GapSolveRequest((0, 1), LandingRegion(*target),
-            CandidateExecutionWindow(11, 12), exit_direction=(0, 1),
-            exit_motion_ticks=1, continuation=requirement)
+        from mc2p.motion_nav.actions.jump_gap import JUMP_GAP_SPEC
+        policy = JUMP_GAP_SPEC.solve_policy(
+            DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'], requirement,
+        )
+        return AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(11, 12),
+            exit_direction=(0, 1),
+            exit_motion_ticks=1,
+            continuation=requirement,
+            max_candidates=12,
+            max_ticks=20,
+            policy=policy,
+        )
 
     def test_record_replay_and_delayed_start_keep_the_same_exit_contract(self):
         anchor, world, target, _ = gap_fixtures.fixture()
         anchor = gap_fixtures.B10GapSolverTests.moving_anchor(anchor, (0, 1), 2.35)
         request = self.request(target, continuation())
-        result = solve_one_cell_gap(anchor, world, request)
+        result = solve_air_transition(anchor, world, request)
         self.assertIs(result.status, SolveStatus.SOLVED, result)
         proof = pickle.loads(pickle.dumps(result.proof))
         self.assertEqual(proof.continuation, request.continuation)
@@ -96,11 +116,11 @@ class MotionContinuationContractTests(unittest.TestCase):
     def test_a_slower_successor_changes_what_counts_as_a_valid_exit(self):
         anchor, world, target, _ = gap_fixtures.fixture()
         anchor = gap_fixtures.B10GapSolverTests.moving_anchor(anchor, (0, 1), 2.35)
-        fast = solve_one_cell_gap(anchor, world, self.request(target, continuation()))
+        fast = solve_air_transition(anchor, world, self.request(target, continuation()))
         self.assertIs(fast.status, SolveStatus.SOLVED, fast)
         slow = continuation(speed=.1)
         self.assertFalse(slow.accepts(fast.proof.exit_state))
-        limited = solve_one_cell_gap(anchor, world, self.request(target, slow))
+        limited = solve_air_transition(anchor, world, self.request(target, slow))
         self.assertIs(limited.status, SolveStatus.SOLVED, limited)
         self.assertNotEqual(limited.proof, fast.proof)
         if limited.proof is not None:
@@ -110,7 +130,7 @@ class MotionContinuationContractTests(unittest.TestCase):
         anchor, world, target, _ = gap_fixtures.fixture()
         anchor = gap_fixtures.B10GapSolverTests.moving_anchor(anchor, (0, 1), 2.35)
         request = self.request(target, continuation(distance=.2))
-        result = solve_one_cell_gap(anchor, world, request)
+        result = solve_air_transition(anchor, world, request)
         self.assertIs(result.status, SolveStatus.SOLVED, result)
         self.assertTrue(request.continuation.accepts(result.proof.exit_state))
         self.assertLessEqual(result.proof.exit_state.position[2], 2.7 + 1.e-7)
@@ -123,7 +143,6 @@ class MotionContinuationContractTests(unittest.TestCase):
         evidence = _release_recovery_evidence(
             (anchor.physics_state, unsupported), world,
             self.request(target, continuation()),
-            tick_inputs=(TickInput(0., 0., False, False, False, 0.),),
         )
         self.assertIs(evidence.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
         self.assertIn("final_exit_stop_tail_not_safe", evidence.reasons)
@@ -136,7 +155,6 @@ class MotionContinuationContractTests(unittest.TestCase):
         evidence = _release_recovery_evidence(
             (state, state), world, replace(self.request(target, continuation()),
                                           landing=LandingRegion(.3, .7, 2.3, 2.7, 68.)),
-            tick_inputs=(TickInput(0., 0., False, False, False, 0.),),
         )
         self.assertIs(evidence.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
         self.assertEqual(evidence.safe_indices, ())
@@ -157,8 +175,7 @@ class MotionContinuationContractTests(unittest.TestCase):
         state = replace(anchor.physics_state, position=(.5, 64., 3.28),
                         velocity_blocks_per_tick=(0., -.0784, .015))
         evidence = _release_recovery_evidence((state, state), world,
-            self.request(target, continuation()),
-            tick_inputs=(TickInput(0., 0., False, False, False, 0.),))
+            self.request(target, continuation()))
         self.assertIs(evidence.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
         self.assertEqual(evidence.safe_indices, ())
 

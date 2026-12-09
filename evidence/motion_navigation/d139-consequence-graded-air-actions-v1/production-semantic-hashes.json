@@ -1,0 +1,20 @@
+{
+  "schema": "mc2p.public-production-semantic-hashes.v1",
+  "scope": "D139 空中动作按后果分级、规划时限、当前阶段以已知地图为准的多格下落，以及 D138 普通地形连续移动与扩大已知范围重新规划的生产变更",
+  "status": "current",
+  "normalization": "CRLF_TO_LF",
+  "files": {
+    "mc2p/motion_nav/action_preconditions.py": "885416548abf24ad8aeac0c2801056655f42a02108d60081c3353ec4dc6812f1",
+    "mc2p/motion_nav/action_route_executor.py": "44365737613f391619bb3a5fc2cb04cfe51ed187a0deee43f71a6811594af883",
+    "mc2p/motion_nav/actions/contracts.py": "fad6506628967f43fad79faed8a8db07b0cee26555f336ca31083101229deb5d",
+    "mc2p/motion_nav/actions/controlled_drop.py": "91381a05dca56d0481182af6bc085ee42d2131db65f84250f957199f8c954879",
+    "mc2p/motion_nav/known_map_planner.py": "f15976a875ec7e677aa74d10579af9653b4f1740ebc0a71c6d16c64e21866348",
+    "mc2p/motion_nav/motion_candidate.py": "78bd0522ef36ea732ec181b950ae49acd09ec13e5eb1a15e6e47b9c2d2133898",
+    "mc2p/motion_nav/motion_coordination.py": "1b8601f09e65017ec2cd584c157949b87c399acb752f542bd6d57bddbe3090e0",
+    "mc2p/motion_nav/motion_solver.py": "da907db945bc0daee7253480e2cb91377a30be81d0e112f225680056d0d6b399",
+    "mc2p/motion_nav/motion_worker.py": "4a0d24782cc5652830db5fdfe1cff2a416a134053cca2f477bd00232285edf78",
+    "mc2p/motion_nav/navigation_session.py": "78fe412d0f8e57a7cf7af7c7256fea10668d28412d938965496a654e986fd637",
+    "mc2p/motion_nav/planning_coordinator.py": "9d00041a6c6f4843fba9dc37ca3b5eb5627d0bcc005c2714b9e95c294d298201"
+  },
+  "previous_d134_current_record_sha256": "9cb4365e0b314b7a763f71194351b811b18d165ba562053eaa32dda2339be260"
+}

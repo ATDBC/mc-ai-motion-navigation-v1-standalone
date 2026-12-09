@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """R28-3 A0: passing guards and callable, uncollected baseline probes.
 
 The probes record the original defects.  They deliberately make no assertion
@@ -261,8 +263,7 @@ class CurrentPositiveBindingTests(unittest.TestCase):
         request = SurfacePlanningRequest(1, 'original-damage', 'landing', 1,
             world.session.value, SurfaceNodeId(0, 0, 64, 0), SurfaceNodeId(0, 1, 58, 0),
             damage_budget=TaskDamageBudget('allowed-damage', 3.))
-        candidate = plan_known_surface_snapshot(snapshot, ordinary_profile(), step_profile(), request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),))
+        candidate = plan_known_surface_snapshot(snapshot, ordinary_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         current = air_frame(world._owner, 2, (.5, 64., .5), (0., 0., 0.), on_ground=True)
         current = replace(current, body=replace(current.body, health_points=20.))
@@ -429,9 +430,10 @@ class PlanningRevisionPreservationTests(unittest.TestCase):
 
     def test_old_no_route_cannot_launch_bridge_for_current_goal(self):
         from mc2p.motion_nav.bridge_planner import BridgePlacementPolicy
+        from mc2p.motion_nav.terrain_change_planner import TerrainLedger
         world, planner = _world(), _DeferredPlanner()
         owner = planning_fixtures.PlanningCoordinatorTests().coordinator(planner)
-        owner._bridge_policy, owner._bridge_remaining = BridgePlacementPolicy(), 3
+        owner._bridge_policy, owner._terrain_ledger = BridgePlacementPolicy(), TerrainLedger(3, 0)
         request, current = _request(world), frame(world, 0, (-.5, 1., .5))
         owner.begin(request, current, permit=_permit(), state_anchor=None,
                     remaining_damage_budget=request.damage_budget)
@@ -654,6 +656,7 @@ class ComputationGenerationTests(unittest.TestCase):
         self.assertEqual(owner._request_ledger.current_computation_scope, scope)
         self.assertEqual(owner.work_identity, old)
         scanned = (-2, -1, -1)
+        self.assertIsNotNone(owner._selected.pipeline.builder.copied_fact(scanned))
         world.observe_blocks(ObservationStamp(world.session, 3, 3, "test-clock", 3),
             {scanned: BlockGeometry.full_cube("minecraft:stone")})
         owner.observe_changes((scanned,))

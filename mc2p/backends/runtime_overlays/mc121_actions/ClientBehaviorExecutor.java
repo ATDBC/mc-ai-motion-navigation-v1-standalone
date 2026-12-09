@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import com.mc2p.diagnostics.ClientControlDiagnostics;
 import com.mc2p.diagnostics.ClientFtickDiagnostics;
 import com.mc2p.observation.ClientObservationCollector;
+import java.util.LinkedHashSet;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.ingame.CreativeInventoryScreen;
 import net.minecraft.client.gui.screen.ingame.HandledScreen;
@@ -14,6 +15,10 @@ import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.client.input.Input;
 import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.item.CrossbowItem;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.EntityHitResult;
@@ -25,6 +30,7 @@ public final class ClientBehaviorExecutor {
                                  float minimumCooldownProgress) {}
 
     private final ClientRequestGate gate = new ClientRequestGate();
+    private final LinkedHashSet<Long> respawnCancelledSequences = new LinkedHashSet<>();
     private long latestObservation = -1;
     private long observationAnchorNs;
     private ClientActionRequest lastRequest;
@@ -37,9 +43,11 @@ public final class ClientBehaviorExecutor {
     private long keyboardCallbacks, mouseCallbacks;
     private long handledScreenRenderAttempts, handledScreenRenderCompletions;
     private ClientBehaviorInput input;
+    private long sampleCountBase;
     private Input previousInput;
     private ClientPlayerEntity inputPlayer;
     private final ClientMiningLoop mining = new ClientMiningLoop();
+    private final ClientUseLease<Hand> itemUse = new ClientUseLease<>();
     private ClientMiningDriver miningDriver;
     private boolean miningEnabled;
     private PendingAttack pendingAttack;
@@ -47,7 +55,8 @@ public final class ClientBehaviorExecutor {
 
     public void configureActionSchema(MinecraftClient client, String schema) {
         requireClientThread(client);
-        if (!java.util.Set.of("mc2p.client_action.v1", "mc2p.client_action.v2").contains(schema))
+        if (!java.util.Set.of("mc2p.client_action.v1", "mc2p.client_action.v2", "mc2p.client_action.v3")
+                .contains(schema))
             throw new IllegalArgumentException("unsupported action schema");
         actionSchemaVersion = schema;
     }
@@ -62,8 +71,10 @@ public final class ClientBehaviorExecutor {
         miningDriver = null;
         mining.reset(() -> {
             releaseInput();
+            sampleCountBase = 0;
             pendingAttack = null;
             gate.reset();
+            respawnCancelledSequences.clear();
             latestObservation = -1;
             lastRequest = null;
             requestTimingInstalledThisCall = false;
@@ -81,6 +92,10 @@ public final class ClientBehaviorExecutor {
 
     public void tick(MinecraftClient client) {
         requireClientThread(client);
+        itemUse.expire(System.nanoTime(), client.player == inputPlayer && client.player != null
+                && client.player.isAlive() && client.player.isUsingItem()
+                && client.player.getActiveHand() == itemUse.hand());
+        if (client.currentScreen != null) itemUse.stop();
         if (input != null) input.expireOnClientTick();
         if (pendingAttack != null && !gate.leaseActive(System.nanoTime())) {
             pendingAttack = null;
@@ -92,10 +107,36 @@ public final class ClientBehaviorExecutor {
 
     public void enableMining(MinecraftClient client) { requireClientThread(client); miningEnabled = true; }
 
+    public void onPlayerRespawn(MinecraftClient client) {
+        requireClientThread(client);
+        var previous = input;
+        miningDriver = null;
+        mining.reset(() -> {
+            if (itemUse.hand() != null) rememberRespawnCancellation(itemUse.owner());
+            if (lastRequest != null) {
+                gate.cancel(lastRequest.sequence());
+                rememberRespawnCancellation(lastRequest.sequence());
+            }
+            if (previous != null) rememberRespawnCancellation(previous.releaseForRespawn());
+            releaseInput();
+        });
+        if (previous != null || lastRequest != null) acquireInput(client);
+        if (previous != null) input.inheritSampleHistory(previous);
+        if (miningEnabled) enableMining(client);
+    }
+
+    private void rememberRespawnCancellation(long sequence) {
+        if (sequence < 0) return;
+        respawnCancelledSequences.remove(sequence);
+        respawnCancelledSequences.add(sequence);
+        if (respawnCancelledSequences.size() > 4) respawnCancelledSequences.removeFirst();
+    }
+
     public void advance(MinecraftClient client) {
         requireClientThread(client);
         dispatching = true;
         try {
+            itemUse.endTick();
             mining.advance(gate.leaseActive(System.nanoTime()));
             if (miningEnabled && !mining.active() && client.player != null && client.world != null
                     && client.interactionManager != null && client.currentScreen == null) {
@@ -113,16 +154,20 @@ public final class ClientBehaviorExecutor {
     }
 
     public void execute(MinecraftClient client, byte[] payload) {
+        execute(client, payload, false);
+    }
+
+    public void execute(MinecraftClient client, byte[] payload, boolean playerRespawned) {
         requireClientThread(client);
         requestTimingInstalledThisCall = false;
         try {
-            executeOnce(client, payload);
+            executeOnce(client, payload, playerRespawned);
         } finally {
             requestTimingInstalledThisCall = false;
         }
     }
 
-    private void executeOnce(MinecraftClient client, byte[] payload) {
+    private void executeOnce(MinecraftClient client, byte[] payload, boolean playerRespawned) {
         requestAdmitted = false;
         ClientActionRequest action = ClientActionRequest.decode(payload, actionSchemaVersion);
         lastRequest = action;
@@ -133,9 +178,17 @@ public final class ClientBehaviorExecutor {
                 action.episode(), action.observation(), action.sequence(), now);
         long budget = ClientRequestGate.remainingBudget(action.budgetNs(), action.observationBudgetNs(),
                                                          now - observationAnchorNs);
+        if (playerRespawned && action.cancel() == null) {
+            // Consume the request identity without applying a command based on the old body.
+            gate.validate(action.episode(), action.sequence(), action.observation(), latestObservation,
+                    budget, action.ticks());
+            acquireInput(client);
+            status = "pending_confirmation";
+            reason = "player_respawned";
+            return;
+        }
         boolean windowed = action.firstEffectWindow() != null;
-        long nextMovementTick = (input != null && inputPlayer == client.player && inputPlayer.input == input)
-                ? input.sampleCount() + 1L : 1L;
+        long nextMovementTick = (input == null ? sampleCountBase : input.sampleCount()) + 1L;
         boolean timedAdmission = action.cancel() == null && (windowed || action.safeDefault() != null);
         ClientTimingAdmission.Result timingAdmission = timedAdmission
                 ? ClientTimingAdmission.admit(gate, action, latestObservation, budget, now, nextMovementTick)
@@ -194,9 +247,11 @@ public final class ClientBehaviorExecutor {
             requestAdmitted = false;
             return;
         }
-        pendingAttack = null;
-        if (action.cancel() == null && input != null) input.beginSnapshot();
-        if (action.cancel() == null && !action.operationKind().equals("mine_block")) stopMining();
+        if (action.cancel() == null) {
+            pendingAttack = null;
+            if (input != null) input.beginSnapshot();
+            if (!action.operationKind().equals("mine_block")) stopMining();
+        }
         if (client.player == null || client.world == null || client.interactionManager == null) {
             reject("no_world"); return;
         }
@@ -204,15 +259,21 @@ public final class ClientBehaviorExecutor {
         if (action.cancel() != null) {
             boolean timingOwned = input != null && input.timingOwns(action.cancel());
             boolean owned = gate.cancel(action.cancel()) || timingOwned;
-            if (owned) pendingAttack = null;
+            boolean useCancelled = itemUse.cancel(action.cancel());
+            boolean releasedOnRespawn = respawnCancelledSequences.remove(action.cancel());
             if (owned && input != null) {
                 input.clearTiming();
                 input.bindAcceptedRequest(action.episode(), action.sequence());
                 input.clear();
             }
-            if (owned) stopMining();
-            status = owned ? "cancelled" : "rejected";
-            reason = owned ? "cancelled_by_request" : "not_current_owner";
+            if (owned) {
+                pendingAttack = null;
+                stopMining();
+            }
+            boolean cancelled = owned || useCancelled || releasedOnRespawn;
+            status = cancelled ? "cancelled" : "rejected";
+            reason = cancelled ? (playerRespawned ? "player_respawned" : "cancelled_by_request")
+                               : "not_current_owner";
             return;
         }
         boolean controls = action.forward() != 0 || action.strafe() != 0 || action.jump() || action.sneak()
@@ -293,13 +354,26 @@ public final class ClientBehaviorExecutor {
                 }
                 case "select_hotbar" -> {
                     if (client.currentScreen != null) { reject("screen_conflict"); break; }
-                    client.player.getInventory().selectedSlot = action.operation().get("slot").getAsInt();
-                    // The ordinary interaction manager tick performs selected-slot synchronization.
+                    var player = client.player;
+                    var inventory = player.getInventory();
+                    int slot = action.operation().get("slot").getAsInt();
+                    // Vanilla syncs the slot on the interaction manager tick. The server clears
+                    // main-hand use on that packet. End the local lease without sending RELEASE_USE_ITEM.
+                    itemUse.abortOnSlotChange(Hand.MAIN_HAND, inventory.selectedSlot, slot, () -> {
+                        if (player.isUsingItem() && player.getActiveHand() == Hand.MAIN_HAND)
+                            player.clearActiveItem();
+                    });
+                    inventory.selectedSlot = slot;
                     status = "pending_confirmation"; reason = "selected_locally";
                 }
                 case "click_slot" -> clickSlot(client, action.operation());
                 case "interact_block" -> interactBlock(client, action.operation());
                 case "mine_block" -> mineBlock(client, action.operation());
+                case "use_item" -> useItem(client, action);
+                case "release_use_item" -> {
+                    itemUse.stop();
+                    status = "pending_confirmation"; reason = "item_use_released";
+                }
                 case "attack_entity" -> stageAttack(client, action, action.operation());
                 default -> reject("unsupported_operation");
             }
@@ -417,6 +491,54 @@ public final class ClientBehaviorExecutor {
         reason = released ? "block_use_dispatched_sustained_fallback_released" : "block_use_dispatched";
     }
 
+    private void useItem(MinecraftClient client, ClientActionRequest action) {
+        if (client.currentScreen != null) { reject("screen_conflict"); return; }
+        if (client.interactionManager.isBreakingBlock()) { reject("block_break_in_progress"); return; }
+        var player = client.player;
+        var manager = client.interactionManager;
+        Hand hand = action.operation().get("hand").getAsString().equals("off_hand")
+                ? Hand.OFF_HAND : Hand.MAIN_HAND;
+        long now = System.nanoTime();
+        long budget = gate.remainingWallBudgetNs(now);
+        if (budget <= 0) { reject("deadline_exceeded"); return; }
+        if (itemUse.hand() == null) {
+            if (player.isUsingItem()) { reject("item_use_in_progress"); return; }
+            boolean wasCharged = isLoadedCrossbow(player.getStackInHand(hand));
+            var result = manager.interactItem(player, hand);
+            if (result.shouldSwingHand()) player.swingHand(hand);
+            if (!player.isUsingItem() || player.getActiveHand() != hand) {
+                finishInstantItemUse(wasCharged, result.isAccepted(), player.isUsingItem());
+                return;
+            }
+        }
+        // Skipping handleInputEvents also skips its !useKey stopUsingItem branch.
+        // Vanilla ticks the active item normally, so renewal needs no use packet or key event.
+        if (!itemUse.install(hand, action.sequence(), now, budget, action.ticks(),
+                () -> {
+                    if (client.player == player && player.isUsingItem() && player.getActiveHand() == hand)
+                        manager.stopUsingItem(player);
+                })) {
+            reject("item_use_hand_conflict"); return;
+        }
+        status = "pending_confirmation";
+        reason = "item_use_held";
+    }
+
+    private static boolean isLoadedCrossbow(ItemStack stack) {
+        return stack.isOf(Items.CROSSBOW) && CrossbowItem.isCharged(stack);
+    }
+
+    // The client never unloads: vanilla clears CHARGED_PROJECTILES on the server and syncs it back.
+    // This receipt only proves the shot was dispatched; observation confirms unload, arrow and hit.
+    private void finishInstantItemUse(boolean wasCharged, boolean accepted, boolean usingItem) {
+        if (wasCharged && accepted && !usingItem) {
+            status = "executed";
+            reason = "item_used_instant";
+        } else {
+            reject("item_use_not_started");
+        }
+    }
+
     private String attackDenial(MinecraftClient client, PendingAttack attack) {
         if (client.currentScreen != null) return "screen_conflict";
         if (client.player == null || client.world == null || client.interactionManager == null) return "no_world";
@@ -492,7 +614,7 @@ public final class ClientBehaviorExecutor {
                             client, sample.episodeId(), sample.requestSequenceId(),
                             sample.sampledAtJvmNs(), sample.state(), sample.forward(),
                             sample.strafe(), sample.jump(), sample.sneak(), sample.sprint());
-                });
+                }, sampleCountBase);
         input.setTimingRejectionObserver(this::rejectTiming);
         inputPlayer.input = input;
     }
@@ -510,9 +632,13 @@ public final class ClientBehaviorExecutor {
     }
 
     private void releaseInput() {
+        itemUse.stop();
         pendingAttack = null;
-        if (input != null) input.clear();
-        if (input != null) input.clearTiming();
+        if (input != null) {
+            sampleCountBase = Math.max(sampleCountBase, input.sampleCount());
+            input.clear();
+            input.clearTiming();
+        }
         if (inputPlayer != null && inputPlayer.input == input) inputPlayer.input = previousInput;
         input = null; inputPlayer = null; previousInput = null;
     }
@@ -556,7 +682,8 @@ public final class ClientBehaviorExecutor {
             }
         }
         JsonObject result = new JsonObject();
-        result.addProperty("schema_version", actionSchemaVersion.equals("mc2p.client_action.v2")
+        result.addProperty("schema_version", actionSchemaVersion.equals("mc2p.client_action.v3")
+                ? "mc2p.client_action_receipt.v5" : actionSchemaVersion.equals("mc2p.client_action.v2")
                 ? "mc2p.client_action_receipt.v4" : "mc2p.client_action_receipt.v3");
         result.addProperty("generation_id", generation);
         result.addProperty("execution_path", "client_behavior_v1");
@@ -574,7 +701,7 @@ public final class ClientBehaviorExecutor {
         result.addProperty("action_mouse_callbacks", mouseCallbacks);
         result.addProperty("handled_screen_render_attempts", handledScreenRenderAttempts);
         result.addProperty("handled_screen_render_completions", handledScreenRenderCompletions);
-        result.addProperty("input_samples", input == null ? 0 : input.sampleCount());
+        result.addProperty("input_samples", input == null ? sampleCountBase : input.sampleCount());
         result.addProperty("leased_input_samples", input == null ? 0 : input.leasedSampleCount());
         result.addProperty("dropped_input_samples", input == null ? 0 : input.droppedSampleCount());
         result.addProperty("oldest_retained_input_tick",
@@ -602,7 +729,8 @@ public final class ClientBehaviorExecutor {
             applications.add(applied);
         }
         result.add("input_applications", applications);
-        if (actionSchemaVersion.equals("mc2p.client_action.v2")) {
+        if (actionSchemaVersion.equals("mc2p.client_action.v2")
+                || actionSchemaVersion.equals("mc2p.client_action.v3")) {
             var timingEvents = new JsonArray();
             for (var event : input == null ? java.util.List.<ClientTimingSchedule.Event>of()
                                            : input.drainTimingEvents()) {

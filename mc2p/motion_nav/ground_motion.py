@@ -9,6 +9,7 @@ from pathlib import Path
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
 from mc2p.motion_nav.environment_identity import MotionEnvironmentIdentity
+from mc2p.motion_nav.world_model import BlockGeometry, BlockPos, CellKnowledge, WorldQueryCache, WorldView
 
 
 def _finite(value: float, name: str) -> None:
@@ -48,6 +49,30 @@ class GroundMotionProfile:
             raise ContractViolation("ordinary-ground motion catalog must be typed")
         if (self.motion_catalog is None) != (self.ground_model_id is None):
             raise ContractViolation("ordinary-ground model and motion catalog must be declared together")
+
+    def allows_support_materials(self, materials: tuple[str, ...]) -> bool:
+        return not self.support_materials or self.support_materials.issuperset(materials)
+
+    def allows_support(self, block: BlockGeometry) -> bool:
+        return (self.allows_support_materials((block.material_key,))
+                and (self.motion_catalog is None
+                     or self.motion_catalog.allows_support(block, self.ground_model_id)))
+
+    def allows_occupancy(self, block: BlockGeometry) -> bool:
+        if self.motion_catalog is None:
+            return not self.support_materials or block.material_key in self.support_materials
+        return self.motion_catalog.allows_occupancy(block, self.ground_model_id)
+
+    def allows_occupancy_cells(
+        self, world: WorldView, cells: tuple[BlockPos, ...],
+        query_cache: WorldQueryCache | None = None,
+    ) -> bool:
+        cell = world.cell if query_cache is None else query_cache.cell
+        for position in cells:
+            fact = cell(position)
+            if fact.knowledge is CellKnowledge.BLOCK and not self.allows_occupancy(fact.block):
+                return False
+        return True
 
 
 def load_ground_motion_profile(
@@ -108,6 +133,7 @@ class PlanarBodyState:
     velocity_x: float
     velocity_z: float
     yaw_radians: float
+    is_using_item: bool = False
 
     def __post_init__(self) -> None:
         for name in ("x", "z", "velocity_x", "velocity_z", "yaw_radians"):
@@ -144,8 +170,9 @@ def world_direction_control(direction_x: float, direction_z: float,
 
 
 def _step(state: PlanarBodyState, control: GroundControl,
-          profile: GroundMotionProfile) -> PlanarBodyState:
-    direction_x, direction_z = control_world_direction(control)
+          profile: GroundMotionProfile, *,
+          direction: tuple[float, float] | None = None) -> PlanarBodyState:
+    direction_x, direction_z = control_world_direction(control) if direction is None else direction
     velocity_x = state.velocity_x + direction_x * profile.acceleration_blocks_per_second2 * profile.tick_seconds
     velocity_z = state.velocity_z + direction_z * profile.acceleration_blocks_per_second2 * profile.tick_seconds
     speed = math.hypot(velocity_x, velocity_z)
@@ -156,15 +183,18 @@ def _step(state: PlanarBodyState, control: GroundControl,
     z = state.z + velocity_z * profile.tick_seconds
     velocity_x *= profile.velocity_retention_per_tick
     velocity_z *= profile.velocity_retention_per_tick
-    return PlanarBodyState(x, z, velocity_x, velocity_z, control.yaw_radians)
+    return PlanarBodyState(x, z, velocity_x, velocity_z, control.yaw_radians, state.is_using_item)
 
 
 def predict_ground(initial: PlanarBodyState, controls: tuple[GroundControl, ...],
                    profile: GroundMotionProfile) -> tuple[PlanarBodyState, ...]:
     if type(initial) is not PlanarBodyState or type(profile) is not GroundMotionProfile:
         raise ContractViolation("ground prediction requires typed state and profile")
-    if type(controls) is not tuple or any(type(control) is not GroundControl for control in controls):
+    if type(controls) is not tuple:
         raise ContractViolation("ground controls must be an immutable typed tuple")
+    for control in controls:
+        if type(control) is not GroundControl:
+            raise ContractViolation("ground controls must be an immutable typed tuple")
     states = [initial]
     for control in controls:
         states.append(_step(states[-1], control, profile))

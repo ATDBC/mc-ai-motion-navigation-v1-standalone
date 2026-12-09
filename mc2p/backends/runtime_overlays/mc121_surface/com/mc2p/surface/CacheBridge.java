@@ -9,6 +9,9 @@ public final class CacheBridge {
  static native int frame(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats);
  static native int framePose(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats);
  static native int framePoseAir(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats,ByteBuffer airPositions,int airCount,double airDistance,ByteBuffer airOut);
+ static native int framePoseAirSplit(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats,ByteBuffer airPositions,int airCount,int explicitCount,double airDistance,ByteBuffer airOut);
+ static native int framePoseAirBudget(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats,ByteBuffer airPositions,int airCount,int explicitCount,int automaticBudget,double airDistance,ByteBuffer airOut,ByteBuffer airStats);
+ static native int framePoseAirBudgetTrace(long scene,ByteBuffer camera,ByteBuffer query,int n,ByteBuffer out,ByteBuffer areas,ByteBuffer times,ByteBuffer stats,ByteBuffer airPositions,int airCount,int explicitCount,int automaticBudget,double airDistance,ByteBuffer airOut,ByteBuffer airStats,ByteBuffer traceOut);
  static native int visibleBoxes(long scene,ByteBuffer camera,ByteBuffer boxes,int n,double maxDistance,ByteBuffer out);
  public static void main(String[] args){
   System.load(args[0]);long s=create(4);

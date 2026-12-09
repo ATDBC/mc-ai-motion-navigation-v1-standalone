@@ -1,7 +1,7 @@
 {
   "schema_version": "mc2p.motion-navigation-standalone-metadata.v1",
-  "source_commit": "26fb0780e1dc7cd1b7b062bed595de4821b7feac",
+  "source_commit": "14ff842fa9b1e7645b22628e025043b3fb57a40f",
   "source_worktree_dirty": false,
-  "export_manifest_sha256": "d169646c801cbc0dd147bf85b4621c78f75800b3fabe567d9fb498c2c8828ac3",
-  "selected_source_file_count": 3550
+  "export_manifest_sha256": "18ed83615deb9d58850c060362b6d8d44327ab2b3094b21efc14bb3a01fe8ef0",
+  "selected_source_file_count": 4412
 }

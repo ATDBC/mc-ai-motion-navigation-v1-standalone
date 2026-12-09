@@ -1,0 +1,66 @@
+{
+  "schema": "mc2p.d130-fabric-smoke-summary.v1",
+  "status": "PARTIAL_STOPPED",
+  "platform": "Windows",
+  "date": "2026-10-23",
+  "base_commit": "addb3bcd",
+  "scheduled_start": {
+    "prelude_ticks": 11
+  },
+  "offline_preflight": {
+    "before_fixture_fix": "PASS",
+    "after_fixture_fix": "PASS",
+    "component_smoke": {
+      "passed": 3,
+      "total": 3
+    },
+    "component_matrix": {
+      "passed": 36,
+      "total": 36
+    },
+    "fabric_started": false
+  },
+  "fabric_smoke": {
+    "valid_passed": 0,
+    "valid_required": 3,
+    "invalid_pretrial_runs": 2,
+    "product_failures": 0,
+    "product_conclusion": null
+  },
+  "invalid_runs": [
+    {
+      "id": "invalid-pretrial-run-1",
+      "classification": "INVALID_PRETRIAL_RUN/fixture-assembly",
+      "cause": "shared environment helper did not acquire a movement tick",
+      "parent_dispatched": false,
+      "counts_as_valid_attempt": false,
+      "cleanup_passed": true,
+      "repair": "moved the existing bounded neutral setup into the shared helper"
+    },
+    {
+      "id": "invalid-pretrial-run-2",
+      "classification": "INVALID_PRETRIAL_RUN/fixture-assembly",
+      "cause": "the D120 exact fixed parent was incorrectly reconstructed with scheduled template search",
+      "anchor_tick": 24,
+      "scheduled_tick": 36,
+      "parent_dispatched": false,
+      "health_start": 20.0,
+      "health_final": 20.0,
+      "grounded": true,
+      "counts_as_valid_attempt": false,
+      "cleanup_passed": true,
+      "stop_reason": "fixture/solve/budget_exhausted"
+    }
+  ],
+  "targeted_regression": {
+    "modules": 6,
+    "passed": 59,
+    "total": 59,
+    "elapsed_seconds": 224.382
+  },
+  "matrix": {
+    "run": false,
+    "authorized": false
+  },
+  "next_step": "new decision required: formal scheduled fixed-proof replay or a narrower searchable smoke scenario"
+}

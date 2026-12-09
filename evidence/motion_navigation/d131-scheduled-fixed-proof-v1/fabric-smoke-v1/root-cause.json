@@ -1,0 +1,28 @@
+{
+  "schema": "mc2p.d131-smoke-root-cause.v1",
+  "status": "CONFIRMED",
+  "observed": {
+    "anchor_tick": 26,
+    "scheduled_tick": 38,
+    "scheduled_fixed_proof_solved": true,
+    "proof_allows_committed_main_suffix": true,
+    "fixed_successor_bound": true,
+    "admission_reason": "committed_main_suffix_execution_not_enabled"
+  },
+  "code_path": {
+    "route_admission": "RouteAdmitter.admit_verified_motion calls MotionCandidateAdmitter.admit without a committed executor",
+    "lower_level_gate": "MotionCandidateAdmitter rejects allow_committed_main_suffix when committed_executor is None",
+    "available_but_unowned_path": "MotionCandidateAdmitter.admit_committed exists but the formal route boundary has not assigned its executor ownership"
+  },
+  "excluded_explanations": [
+    "scheduled fixed-proof replay failure",
+    "template search budget exhaustion",
+    "client window miss",
+    "health or damage failure"
+  ],
+  "forbidden_shortcuts": [
+    "clear allow_committed_main_suffix in the harness",
+    "call a private lower-level admission path from the harness",
+    "replace the D120 fixed parent with a simpler action"
+  ]
+}

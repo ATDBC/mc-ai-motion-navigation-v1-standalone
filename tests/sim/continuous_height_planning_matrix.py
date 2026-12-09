@@ -1,6 +1,8 @@
 """Frozen A*/Dijkstra comparison for mixed known support surfaces."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -107,10 +109,7 @@ def run_planning_case(seed: int) -> PlanningMatrixResult:
     ground = replace(
         ordinary_profile(), support_materials=frozenset(materials),
     )
-    graph = build_surface_graph(
-        world.view(), KnownMapBounds(0, size - 1, 0, 1, 0, size - 1, True),
-        ground, step_profile(),
-    )
+    graph = build_surface_graph(world.view(), KnownMapBounds(0, size - 1, 0, 1, 0, size - 1, True), ground, ActionProfiles({'step': step_profile()}))
     node_ids = {node.node_id for node in graph.nodes}
     starts = sorted(
         node for node in node_ids if node.column_x == 0 and node.column_z == 0

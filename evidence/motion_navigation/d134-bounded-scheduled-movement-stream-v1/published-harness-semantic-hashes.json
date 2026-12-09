@@ -1,0 +1,20 @@
+{
+  "files": {
+    "config/motion-navigation/standalone-export-v1.json": "4d5a26e71b11ce913a098e38da7edfff0126098863239c255ff9ae98ce30dc67",
+    "docs/motion_navigation/acceptance/d134-bounded-scheduled-movement-stream.md": "b6c8530025870c5a05d3777adcdee2b80f00b5777b372d3d2bd3c787c094e0b0",
+    "docs/motion_navigation/decisions/0134-execute-bounded-scheduled-movement-stream.md": "fa680efbe8b583bdaf0e133a75219380f545ef741974d81907350f230db93b04",
+    "docs/motion_navigation/stages/d134-bounded-scheduled-movement-stream-plan.md": "c61116c81e6fbdaba0accbc59390bc741999484c0befd2ec9c09db344e489577",
+    "packaging/motion-navigation-standalone/README.md": "2b0e707e39775390da07d35c2ad29c6377f83f5277e6eff82e49fa175dcc1ace",
+    "scripts/d122_fabric_timing.py": "5a1fcdc43c01f9ca3670b1fa86652f281c1f3697e42218a4190d20813fea8dfc",
+    "scripts/d134_release_gate.py": "e9895405bc5712b5617d4ebb6f8b13d6e06f22641ed62730c763ea254511bfc6",
+    "scripts/probe_fabric_deployment_observation.py": "4fe1a04ad90159d30025b18db4714bf0040703b657adf1defc60f07528fbc354",
+    "tests/java/D134ScheduledMovementPerformance.java": "e3b1046c09ebb135e5524fd5281b83397bbb3429c4ed529390fc957f8ba31526",
+    "tests/motion_nav/test_d122_fabric_timing.py": "a028e8130b8a2a2b09146650082bae75e23ec3fd22bee7e5830cc17e9dfe712d",
+    "tests/motion_nav/test_d123_fabric_transport.py": "111767eb640f3e752208a66cc40e43ff1e145ab4aaaa0739a53016d0303b2434",
+    "tests/motion_nav/test_d134_release_gate.py": "ef08043813d72ec886514ba096d0ef632f30dd32a957eba7938a30fcd97335ae",
+    "tests/motion_nav/test_standalone_export.py": "1ea88fb91f2e15ae6354c72a2c2833bf63f19694ccfed6d3c5ad232c14d75210",
+    "packaging/motion-navigation-standalone/AGENTS.md": "de941bb4a375f0a34aeba067c222de131ef58ff0a841220d377372422a288197"
+  },
+  "normalization": "CRLF_TO_LF",
+  "schema": "mc2p.d134-harness-semantic-hashes.v1"
+}

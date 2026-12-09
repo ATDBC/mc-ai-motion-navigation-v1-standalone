@@ -1,0 +1,31 @@
+{
+  "command": [
+    "D:\\My_project\\mc_ai\\.venv\\python.exe",
+    "D:\\My_project\\mc_ai\\scripts\\probe_fabric_deployment_observation.py",
+    "--d130-scheduled-trial",
+    "--time-diagnostics",
+    "--physics-tick-diagnostics",
+    "--ftick-diagnostics",
+    "--server-port",
+    "25597",
+    "--ipc-port",
+    "8140",
+    "--timeout-seconds",
+    "600"
+  ],
+  "cwd": "D:\\My_project\\mc_ai",
+  "java_tool_identity": {
+    "canonical_java": "D:\\My_project\\mc_ai\\.venv\\Library\\lib\\jvm\\bin\\java.exe",
+    "canonical_java_home": "D:\\My_project\\mc_ai\\.venv\\Library\\lib\\jvm",
+    "canonical_java_sha256": "5fa6f5750f45d441b8375e7aa074e188334c2f9024171fd72f9add609782d7ad",
+    "java": "D:\\My_project\\mc_ai\\.venv\\Library\\bin\\java.exe",
+    "java_sha256": "56a74b57041bc409d8650fdd773de7c67babacd3487309afd1ab1e1855de5563",
+    "javac": "D:\\My_project\\mc_ai\\.venv\\Library\\bin\\javac.exe",
+    "javac_sha256": "56a74b57041bc409d8650fdd773de7c67babacd3487309afd1ab1e1855de5563",
+    "major_version": 21,
+    "schema": "mc2p.d128-repository-jdk.v1",
+    "vendor": "Azul Systems, Inc.",
+    "version": "21.0.10"
+  },
+  "schema": "mc2p.d133-fabric-smoke-launch.v1"
+}

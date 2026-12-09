@@ -137,7 +137,7 @@ class TimingRepairTests(unittest.TestCase):
         cancel = fixture.action(26, cancel_request_sequence_id=25)
         ledger.submit(WorldSessionId("w"), cancel, requested_first_tick=27)
         rejected = replace(self.receipt(27, request=26), status="rejected")
-        ledger.observe_receipt(rejected)
+        ledger.observe_receipt(rejected, confirmed_not_applied_sequence=26)
         self.assertFalse(input_application_has_finished(ledger.record(25)))
         self.assertTrue(input_application_has_finished(ledger.record(26)))
 

@@ -5,11 +5,11 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from mc2p.contracts.common import (
-    ContractViolation, FieldStatusV0, require_identifier, require_nonnegative_int,
+    ContractViolation, require_identifier, require_nonnegative_int,
 )
 from mc2p.contracts.observation import Vec3V0
-from mc2p.contracts.observation_v2 import VisibleEntityV2
-from mc2p.contracts.observation_v3 import ObservationSnapshotV3, TrackedEntityStateV3
+from mc2p.contracts.observation_v3 import ObservationSnapshotV3
+from mc2p.skills.entity_facts import ObservedEntityV1, tracked_entity, visible_entity
 from mc2p.skills.fixed_melee import CombatTargetV1
 
 
@@ -20,6 +20,7 @@ RETALIATION_GRANT = "retaliation_after_confirmed_hit"
 class TargetPositionSource(StrEnum):
     VISION = "vision"
     ENGAGEMENT = "engagement"
+    SERVER_AGGRO = "server_aggro"
 
 
 class EngagementEventKind(StrEnum):
@@ -120,18 +121,13 @@ class TargetPositionFactV1:
 
 
 def _visible_target(observation: ObservationSnapshotV3,
-                    track_id: str) -> VisibleEntityV2 | None:
-    if (observation.perception.status is not FieldStatusV0.VALID
-            or observation.perception.value is None):
-        return None
-    return next((entity for entity in observation.perception.value.visible_entities
-                 if entity.track_id == track_id), None)
+                    track_id: str) -> ObservedEntityV1 | None:
+    return visible_entity(observation, track_id)
 
 
 def _tracked_target(observation: ObservationSnapshotV3,
-                    track_id: str) -> TrackedEntityStateV3 | None:
-    value = observation.tracked_entity.value
-    return value if value is not None and value.track_id == track_id else None
+                    track_id: str) -> ObservedEntityV1 | None:
+    return tracked_entity(observation, track_id)
 
 
 def event_from_observation(
@@ -267,7 +263,8 @@ def resolve_target_position(
             health, maximum, dead,
         )
     if (not state.engagement_granted or state.grant_basis != RETALIATION_GRANT
-            or tracked is None or tracked.is_dead or not tracked.is_loaded):
+            or tracked is None or tracked.is_dead
+            or not tracked.is_loaded):
         return None
     return TargetPositionFactV1(
         target.track_id, TargetPositionSource.ENGAGEMENT,

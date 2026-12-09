@@ -1,4 +1,4 @@
-"""Loopback-only evidence viewer. No game connection or actor imports."""
+"""Loopback-only viewer for recorded navigation evidence."""
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import gzip
@@ -11,16 +11,20 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 try:
     from .catalog import discover, inside
+    from .exploration import ExplorationStore
     from .known_map import normalize_known_map_scenario
     from .physics_replay import PhysicsReplayStore
+    from .scene_maps import MapCatalogStore
 except ImportError:  # Direct ``python tools/navigation_replay/server.py`` entry.
     from catalog import discover, inside
+    from exploration import ExplorationStore
     from known_map import normalize_known_map_scenario
     from physics_replay import PhysicsReplayStore
+    from scene_maps import MapCatalogStore
 
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
@@ -50,9 +54,12 @@ def standalone_fingerprint(data_path, result_path, *sources):
 
 
 class Store:
-    def __init__(self,root):
+    def __init__(self,root,fabric_roots=(),*,simulation_roots=()):
         self.root=Path(root).resolve();self.cache=self.root/'artifacts/navigation-replay-cache'
         self.physics=PhysicsReplayStore(self.root,self.cache)
+        self.exploration=ExplorationStore(
+            self.root,self.cache,fabric_roots,simulation_roots=simulation_roots)
+        self.maps=MapCatalogStore(self.root)
         self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='replay-parser')
         self.lock=threading.Lock();self.jobs={};self.batches=[];self.runs={};self.loaded=0
 
@@ -154,12 +161,40 @@ def handler(store,allowed_hosts=()):
             host=self.headers.get('Host','').split(':')[0].lower()
             if host not in permitted_hosts:
                 self.send(403,{'message':'未允许的访问域名'});return
-            path=urlparse(self.path).path
+            request=urlparse(self.path)
+            path=request.path
             try:
                 if path=='/api/catalog':
                     self.send(200,{'batches':store.catalog(force='refresh=1' in self.path)});return
                 if path=='/api/physics/catalog':
                     self.send(200,{'runs':store.physics_catalog(force='refresh=1' in self.path)});return
+                if path=='/api/maps/catalog':
+                    self.send(200,store.maps.catalog());return
+                if path=='/api/maps/scene':
+                    query=parse_qs(request.query)
+                    scene=query.get('scene',())
+                    if len(scene)!=1:
+                        self.send(400,{'message':'请选择一个地形场景'});return
+                    try:
+                        payload=store.maps.get(scene[0],refresh=query.get('refresh')==['1'])
+                    except KeyError as error:
+                        self.send(404,{'message':str(error)});return
+                    except (ValueError,OSError) as error:
+                        self.send(422,{'message':str(error)});return
+                    self.send(200,payload);return
+                if path=='/api/exploration/catalog':
+                    query=parse_qs(request.query)
+                    self.send(200,store.exploration.catalog(force=query.get('refresh')==['1']));return
+                if path=='/api/exploration/scene':
+                    query=parse_qs(request.query)
+                    source, scene=query.get('source',()),query.get('scene',())
+                    if len(source)!=1 or len(scene)!=1:
+                        self.send(400,{'message':'请选择一个来源和场景'});return
+                    try:
+                        payload=store.exploration.get(source[0],scene[0])
+                    except (ValueError,OSError) as error:
+                        self.send(422,{'message':str(error)});return
+                    self.send(200,payload);return
                 if path.startswith('/api/physics/run/'):
                     payload=store.get_physics(path.removeprefix('/api/physics/run/'))
                     if payload is None:self.send(404,{'message':'未找到该组物理证据'});return
@@ -172,7 +207,9 @@ def handler(store,allowed_hosts=()):
                     self.send(422 if status['status']=='error' else 202,status);return
                 name='index.html' if path=='/' else path.removeprefix('/')
                 if name not in ('index.html','style.css','app.js','timeline.mjs',
-                                'physics.html','physics.css','physics.js'):
+                                'physics.html','physics.css','physics.js',
+                                'exploration.html','exploration.css','exploration.js','exploration-3d.mjs',
+                                'maps.html','maps.css','maps.js'):
                     self.send(404,{'message':'未找到页面'});return
                 content_type='text/javascript' if name.endswith(('.js','.mjs')) else mimetypes.guess_type(name)[0]
                 self.send(200,(WEB/name).read_bytes(),(content_type or 'text/plain')+'; charset=utf-8')
@@ -186,8 +223,12 @@ def main():
     parser.add_argument('--port',type=int,default=8766)
     parser.add_argument('--allow-host',action='append',default=[],
                         help='允许反向代理使用的完整域名，可重复指定；不含协议、端口或路径')
+    parser.add_argument('--fabric-root',action='append',type=Path,default=[],
+                        help='另一个 Fabric 记录目录，可重复指定')
+    parser.add_argument('--simulation-root',action='append',type=Path,default=[],
+                        help='另一个探索模拟回放来源目录，可重复指定')
     args=parser.parse_args()
-    store=Store(ROOT)
+    store=Store(ROOT,args.fabric_root,simulation_roots=args.simulation_root)
     server=ThreadingHTTPServer(('127.0.0.1',args.port),handler(store,args.allow_host))
     print(f'导航实验回放：http://127.0.0.1:{server.server_port}',flush=True)
     try:server.serve_forever()

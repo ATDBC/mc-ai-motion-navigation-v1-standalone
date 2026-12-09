@@ -15,16 +15,15 @@ from mc2p.motion_nav.world_model import (
     Aabb, BlockGeometry, CellFact, CellKnowledge, ObservationStamp,
     WorldKnowledge, WorldView,
 )
-from scripts import d123_dependency_probe as d123
+from tests.motion_nav.test_b10_gap_solver import fixture
+from mc2p.motion_nav.world_model import WorldSessionId
 
 
 class D124SourceQueryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.case = d123.fixed_case()
-        cls.snapshot = cls.case[4]
-        cls.stamp = next(
-            fact.stamp for _, fact in cls.snapshot.facts if fact.stamp is not None)
+        cls.anchor, _, _, _ = fixture()
+        cls.stamp = ObservationStamp(WorldSessionId("d124-query"), 0, 0, "test", 0)
 
     def _view(self, facts):
         return WorldView.detached(self.stamp.session, 0, 0, facts)
@@ -62,7 +61,7 @@ class D124SourceQueryTests(unittest.TestCase):
                 CellKnowledge.BLOCK, stamp=self.stamp,
                 block=BlockGeometry(
                     "minecraft:honey_block", "boxes",
-                    boxes=(Aabb(0., 0., 0., 1., 2., 1.),),
+                    boxes=(Aabb(0., 0., 0., 1., 1.5, 1.),),
                 ),
             ),
         )
@@ -196,7 +195,7 @@ class D124SourceQueryTests(unittest.TestCase):
         self.assertIn(hidden, changed.dependencies)
         self.assertIn(hidden, changed.missing_cells)
 
-    def test_partial_cover_does_not_hide_the_lower_owner(self):
+    def test_partial_cover_keeps_the_unreachable_lower_owner_as_a_dependency(self):
         hidden = (0, 0, 0)
         cover = (0, 1, 0)
         top_slab = BlockGeometry(
@@ -212,7 +211,8 @@ class D124SourceQueryTests(unittest.TestCase):
 
         self.assertIs(result.status, QueryStatus.BLOCKED)
         self.assertIn(hidden, result.dependencies)
-        self.assertIn(hidden, result.missing_cells)
+        self.assertNotIn(hidden, result.missing_cells)
+        self.assertEqual(result.missing_cells, ((0, 2, 0), (0, 3, 0)))
 
     def test_entering_the_lower_cell_keeps_the_lower_owner_required(self):
         hidden = (0, 0, 0)
@@ -233,23 +233,38 @@ class D124SourceQueryTests(unittest.TestCase):
 
     def test_hidden_special_material_does_not_act_through_a_full_cube(self):
         position = (0, 62, -6)
-        row = d123.replay(self.case, {
-            position: d123.fact_for(self.snapshot, position, "tall_material_boundary"),
-        })
+        state = replace(self.anchor.physics_state, session=self.stamp.session,
+                        position=(.5, 64., -5.5))
+        facts = {
+            (x, y, z): CellFact(CellKnowledge.AIR, stamp=self.stamp)
+            for x in range(-2, 3) for y in range(61, 68) for z in range(-8, -3)
+        }
+        facts[(0, 63, -6)] = CellFact(CellKnowledge.BLOCK, stamp=self.stamp,
+                                   block=BlockGeometry.full_cube("minecraft:stone"))
+        facts[position] = CellFact(CellKnowledge.BLOCK, stamp=self.stamp,
+            block=BlockGeometry("minecraft:honey_block", "boxes", (Aabb(0., 0., 0., 1., 1.5, 1.),)))
+        result = step(state, TickInput(0., 0., False, False, False, 0.),
+                      PhysicsWorldView(self._view(facts), JAVA_1_21_RULESET), JAVA_1_21_RULESET)
+        row = {"parent_status": "solved" if result.status is CalculationStatus.OK else result.status.value,
+               "dependencies": result.dependencies}
 
         self.assertEqual(row["parent_status"], "solved")
         self.assertNotIn(position, row["dependencies"])
 
     def test_material_inside_the_body_remains_unsupported(self):
         state = replace(
-            self.case[2].entry_state,
+            self.anchor.physics_state,
+            session=self.stamp.session,
             position=(.5, 62., -5.5), on_ground=False,
             velocity_blocks_per_tick=(0., 0., 0.),
         )
         position = (0, 62, -6)
-        world = d123.world_for(self.snapshot, {
-            position: d123.fact_for(self.snapshot, position, "tall_material_boundary"),
-        })
+        world = PhysicsWorldView(self._view({
+            **{(x, y, z): CellFact(CellKnowledge.AIR, stamp=self.stamp)
+               for x in range(-2, 3) for y in range(59, 67) for z in range(-8, -3)},
+            position: CellFact(CellKnowledge.BLOCK, stamp=self.stamp,
+                block=BlockGeometry("minecraft:honey_block", "boxes", (Aabb(0., 0., 0., 1., 1.5, 1.),))),
+        }), JAVA_1_21_RULESET)
 
         result = step(
             state,
@@ -261,53 +276,6 @@ class D124SourceQueryTests(unittest.TestCase):
         self.assertIs(result.status, CalculationStatus.UNSUPPORTED)
         self.assertIn(position, result.dependencies)
         self.assertIn("contact_material_motion_rule_not_supported", result.unsupported_reasons)
-
-
-class D124WholeProofTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.case = d123.fixed_case()
-        cls.snapshot = cls.case[4]
-        cls.stamp = next(
-            fact.stamp for _, fact in cls.snapshot.facts if fact.stamp is not None)
-
-    def test_nine_shadowed_cells_do_not_become_actor_requirements(self):
-        for z in (-6, -5, -4, -3, -2, -1, 1, 6, 7):
-            position = (0, 62, z)
-            row = d123.replay(self.case, {position: d123.UNKNOWN_CELL})
-            self.assertNotIn(position, row["dependencies"], position)
-            self.assertEqual(row["offline_dependency_gate"], "known", position)
-
-    def test_three_real_dependencies_still_reject_unknown(self):
-        for z in (0, 2, 5):
-            position = (0, 62, z)
-            row = d123.replay(self.case, {position: d123.UNKNOWN_CELL})
-            self.assertIn(position, row["dependencies"], position)
-            self.assertEqual(row["offline_dependency_gate"], "NEEDS_WORLD", position)
-
-    def test_all_four_directions_keep_only_the_classified_lower_requirements(self):
-        root = Path(__file__).resolve().parents[2]
-        rows = json.loads((
-            root / "evidence/motion_navigation/d123-proof-and-transport-v1/"
-            "d123-0/classifications-final.json"
-        ).read_text(encoding="utf-8"))["cells"]
-        for direction in range(4):
-            case = d123.fixed_case(direction)
-            classified = [row for row in rows if row["direction"] == direction]
-            shadowed = [tuple(row["position"]) for row in classified
-                        if row["whole_chain_unknown_solved"]]
-            required = [tuple(row["position"]) for row in classified
-                        if not row["whole_chain_unknown_solved"]]
-            self.assertEqual(len(shadowed), 9, direction)
-            self.assertEqual(len(required), 3, direction)
-            for position in shadowed:
-                result = d123.replay(case, {position: d123.UNKNOWN_CELL})
-                self.assertNotIn(position, result["dependencies"], (direction, position))
-                self.assertEqual(result["offline_dependency_gate"], "known")
-            for position in required:
-                result = d123.replay(case, {position: d123.UNKNOWN_CELL})
-                self.assertIn(position, result["dependencies"], (direction, position))
-                self.assertEqual(result["offline_dependency_gate"], "NEEDS_WORLD")
 
 
 class D124EvidenceTests(unittest.TestCase):

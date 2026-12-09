@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_solver_exposes_a_dedicated_scheduled_start_entry (tests.motion_nav.test_d130_scheduled_start.ScheduledStartApiTests.test_solver_exposes_a_dedicated_scheduled_start_entry)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 10, in test_solver_exposes_a_dedicated_scheduled_start_entry
+    self.assertTrue(
+AssertionError: False is not true : scheduled first-parent proof needs a formal solver entry
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (failures=1)

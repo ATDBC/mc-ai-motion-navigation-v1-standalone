@@ -13,6 +13,7 @@ from scripts.f2_ground_route_runtime import _entry_late_walk_gate
 from scripts.r28_product_fabric_runtime import _rotate
 from tests.sim.backend import Scene
 from tests.sim.runner import run
+from tests.motion_nav.test_action_continuity_formal import _gap_case
 
 
 class D094FabricTimingMetricTests(unittest.TestCase):
@@ -99,7 +100,7 @@ class D094FabricTimingMetricTests(unittest.TestCase):
         original_prepare = RuntimeNavigationDriver.prepare_proposals
         for direction in range(4):
             with self.subTest(direction=direction):
-                base = scenario_for('column_outer_turn', None)
+                base = _gap_case()
                 solids = {}
                 for (x, y, z), material in base.scene.solids.items():
                     px, pz = _rotate(x + .5, z + .5, direction)
@@ -187,13 +188,26 @@ class D094FabricTimingMetricTests(unittest.TestCase):
                     if (prepared.route_decision is not None
                             and prepared.route_decision.state is ActionRouteState.NEEDS_REPLAN):
                         recovery_decisions.append(prepared.route_decision)
-                    gate = fixture._landing_late_air_gate(driver.session, frame,
-                        prepared.route_decision)
+                    candidate = None
+                    coordinator = driver.session._coordinator
+                    if coordinator is not None and prepared.route_decision is not None:
+                        candidate = coordinator.executor._verified_motion.get(
+                            prepared.route_decision.action_index)
+                    command_index = (None if candidate is None else next(
+                        (index for index, state in enumerate(candidate.proof.trajectory[:-1])
+                         if not state.on_ground), None))
+                    gate = (None if command_index is None else fixture._landing_late_air_gate(
+                        driver.session, frame, prepared.route_decision, command_index=command_index))
                     if gate is not None:
                         repeated_gate_count.append(gate)
                         self.assertIsNone(fixture._landing_late_air_gate(driver.session,
                             replace(frame, body=replace(frame.body, is_on_ground=True)),
-                            prepared.route_decision))
+                            prepared.route_decision, command_index=command_index))
+                        self.assertEqual(gate['verified_command_index'], command_index)
+                        self.assertFalse(candidate.proof.trajectory[command_index].on_ground)
+                        if command_index != 3:
+                            self.assertIsNone(fixture._landing_late_air_gate(
+                                driver.session, frame, prepared.route_decision))
                     late_record = None if not injections else injections[0]
                     inject = fixture._should_inject_late_input('late_air', late_record, gate is not None)
                     if inject:
@@ -227,12 +241,14 @@ class D094FabricTimingMetricTests(unittest.TestCase):
                 self.assertEqual(actual_lates[0].status.value, 'superseded')
                 self.assertEqual(actual_lates[0].applied_ticks, ())
                 self.assertFalse(fixture._should_inject_late_input('late_air', injections[0], True))
-                self.assertTrue(recovery_decisions)
+                # A short synchronous program may tolerate this missing command.
+                # Required INPUT_LOST -> NEEDS_REPLAN coverage uses an explicit
+                # outside-window receipt in test_action_entry_late_hardening.
                 self.assertTrue(all(decision.failure_cause is StopCause.INPUT_LOST
                     for decision in recovery_decisions))
                 landing = next(i for i, value in enumerate(result.trace)
                     if value['movement_tick'] > injections[0]['movement_tick']
-                    and value['on_ground'])
+                    and value['on_ground'] and abs(value['position'][1] - target[1]) < 1.e-7)
                 self.assertTrue(all(not value['applied_movement']['jump']
                     for value in result.trace[landing:]))
                 self.assertTrue(all(value['on_ground'] for value in result.trace[landing:]))

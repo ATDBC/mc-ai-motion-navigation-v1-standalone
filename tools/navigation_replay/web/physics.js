@@ -18,7 +18,37 @@ function drawError(){const [c,w,h]=resize($('error-view'));c.clearRect(0,0,w,h);
 function stateRows(state){return `<dt>位置 X / Y / Z</dt><dd>${state.position.map(v=>number(v)).join(' / ')}</dd><dt>速度 X / Y / Z</dt><dd>${state.velocity.map(v=>number(v)).join(' / ')}</dd><dt>姿态 / 碰撞箱高</dt><dd>${state.pose} / ${number(state.body_height,2)}</dd><dt>在地面 / 冲刺 / 潜行</dt><dd>${state.on_ground?'是':'否'} / ${state.sprinting?'是':'否'} / ${state.sneaking?'是':'否'}</dd>`}
 function render(){if(!sequence)return;index=Math.max(0,Math.min(index,sequence.samples.length-1));const s=sequence.samples[index];ui.seek.value=index;$('frame').textContent=`${index} / ${sequence.samples.length-1}`;$('clock').textContent=number(s.t,3)+' s';$('actual-state').innerHTML=stateRows(s.actual);$('predicted-state').innerHTML=stateRows(s.predicted);$('actual-events').textContent=s.actual_events.join('、')||'无';$('predicted-events').textContent=s.predicted_events.join('、')||'无';$('error-now').textContent=`位置 ${scientific(s.error.position_max)} · 速度 ${scientific(s.error.velocity_max)}`;if(s.input){const i=s.input;$('tick-input').textContent=`前后 ${number(i.forward,2)}，左右 ${number(i.strafe,2)}，朝向 ${number(i.movement_yaw_degrees,1)}°${i.jump?'，跳跃':''}${i.sneak?'，潜行':''}${i.sprint?'，冲刺':''}`}else $('tick-input').textContent='连续段起点';drawTop();drawSide();drawError()}
 function chooseSequence(){sequence=payload.sequences[Number(ui.sequence.value)]||payload.sequences[0];index=0;ui.seek.max=Math.max(0,sequence.samples.length-1);$('duration').textContent=number(sequence.duration,3)+' s';$('segment-reason').textContent='切段原因：'+sequence.break_reasons.join('、');render()}
-async function loadRun(){playing=false;ui.play.textContent='▶ 播放';ui.status.textContent='正在计算整段预测…';try{const r=await fetch('/api/physics/run/'+encodeURIComponent(ui.run.value));if(!r.ok)throw new Error((await r.json()).message||`HTTP ${r.status}`);payload=await r.json();$('tick-count').textContent=payload.summary.tick_count.toLocaleString();$('sequence-count').textContent=payload.summary.sequence_count.toLocaleString();$('position-max').textContent=scientific(payload.summary.position_error_max);$('velocity-max').textContent=scientific(payload.summary.velocity_error_max);$('source').textContent=payload.source;ui.sequence.innerHTML=payload.sequences.map((s,i)=>`<option value="${i}">${s.title} · ${s.tick_count} tick · ${s.duration.toFixed(2)} s</option>`).join('');let longest=0;for(let i=1;i<payload.sequences.length;i++)if(payload.sequences[i].tick_count>payload.sequences[longest].tick_count)longest=i;ui.sequence.value=String(longest);ui.status.textContent=`已按 ${payload.ruleset_id} 计算；默认打开最长连续段，可切换查看其余段`;chooseSequence()}catch(e){ui.status.textContent='载入失败：'+e.message;ui.status.className='error'}}
-async function catalog(refresh=false){ui.status.textContent='正在查找封存证据…';const r=await fetch('/api/physics/catalog'+(refresh?'?refresh=1':''));if(!r.ok)throw new Error(`HTTP ${r.status}`);const runs=(await r.json()).runs.filter(x=>x.complete);if(!runs.length)throw new Error('没有找到完整的 B08 / B09 物理证据');ui.run.innerHTML=runs.map(x=>`<option value="${x.id}">${x.title} · ${x.directory.split('/').pop()}</option>`).join('');await loadRun()}
+async function loadRun(){playing=false;ui.play.textContent='▶ 播放';ui.status.textContent='正在计算整段预测…';try{const r=await fetch('/api/physics/run/'+encodeURIComponent(ui.run.value));if(!r.ok)throw new Error((await r.json()).message||`HTTP ${r.status}`);payload=await r.json();$('tick-count').textContent=payload.summary.tick_count.toLocaleString();$('sequence-count').textContent=payload.summary.sequence_count.toLocaleString();$('position-max').textContent=scientific(payload.summary.position_error_max);$('velocity-max').textContent=scientific(payload.summary.velocity_error_max);$('source').textContent=payload.source;ui.sequence.innerHTML=payload.sequences.map((s,i)=>`<option value="${i}">${s.title} · ${s.tick_count} tick · ${s.duration.toFixed(2)} s</option>`).join('');let longest=0;for(let i=1;i<payload.sequences.length;i++)if(payload.sequences[i].tick_count>payload.sequences[longest].tick_count)longest=i;ui.sequence.value=String(longest);ui.status.textContent=`已按 ${payload.ruleset_id} 计算；默认打开最长连续段，可切换查看其余段`;chooseSequence()}catch(e){ui.status.textContent='载入失败：'+e.message;ui.status.className='error'}finally{enableControls(Boolean(sequence));ui.run.disabled=false}}
+function enableControls(enabled){
+  for(const control of [ui.run,ui.sequence,ui.seek,ui.play,ui.speed,$('previous'),$('next')])control.disabled=!enabled;
+}
+async function catalog(refresh=false){
+  ui.status.textContent='正在查找封存证据…';
+  ui.status.className='';
+  try{
+    const response=await fetch('/api/physics/catalog'+(refresh?'?refresh=1':''));
+    if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    const runs=(await response.json()).runs.filter(run=>run.complete);
+    if(!runs.length){
+      playing=false;payload=null;sequence=null;index=0;
+      ui.run.replaceChildren(new Option('无证据'));
+      ui.sequence.replaceChildren(new Option('无连续计算段'));
+      ui.play.textContent='▶ 播放';ui.seek.value=0;ui.seek.max=0;
+      for(const id of ['tick-count','sequence-count','position-max','velocity-max','segment-reason','error-now','source'])$(id).textContent='—';
+      for(const id of ['actual-state','predicted-state'])$(id).replaceChildren();
+      for(const id of ['actual-events','predicted-events','tick-input'])$(id).textContent='—';
+      $('frame').textContent='0 / 0';$('clock').textContent=$('duration').textContent='0.000 s';
+      enableControls(false);
+      drawTop();drawSide();drawError();
+      ui.status.textContent='没有找到完整的 B08 / B09 物理证据';
+      return;
+    }
+    ui.run.replaceChildren(...runs.map(run=>new Option(run.title+' · '+run.directory.split('/').pop(),run.id)));
+    await loadRun();
+  }catch(error){
+    ui.status.textContent='无法载入：'+error.message;
+    ui.status.className='error';
+  }
+}
 function animation(now){if(playing&&sequence){if(!lastTime)lastTime=now;carry+=(now-lastTime)*Number(ui.speed.value)/50;lastTime=now;const advance=Math.floor(carry);if(advance){carry-=advance;index+=advance;if(index>=sequence.samples.length-1){index=sequence.samples.length-1;playing=false;ui.play.textContent='▶ 播放'}render()}}else lastTime=now;requestAnimationFrame(animation)}
-ui.run.addEventListener('change',loadRun);ui.sequence.addEventListener('change',chooseSequence);ui.seek.addEventListener('input',()=>{index=Number(ui.seek.value);render()});$('refresh').addEventListener('click',()=>catalog(true));$('previous').addEventListener('click',()=>{index--;render()});$('next').addEventListener('click',()=>{index++;render()});ui.play.addEventListener('click',()=>{if(index===sequence.samples.length-1)index=0;playing=!playing;ui.play.textContent=playing?'❚❚ 暂停':'▶ 播放';render()});addEventListener('resize',render);addEventListener('keydown',e=>{if(e.code==='Space'&&!['INPUT','SELECT'].includes(e.target.tagName)){e.preventDefault();ui.play.click()}else if(e.code==='ArrowLeft'){index--;render()}else if(e.code==='ArrowRight'){index++;render()}});requestAnimationFrame(animation);catalog().catch(e=>{ui.status.textContent='无法载入：'+e.message;ui.status.className='error'});
+ui.run.addEventListener('change',loadRun);ui.sequence.addEventListener('change',chooseSequence);ui.seek.addEventListener('input',()=>{index=Number(ui.seek.value);render()});$('refresh').addEventListener('click',()=>catalog(true));$('previous').addEventListener('click',()=>{index--;render()});$('next').addEventListener('click',()=>{index++;render()});ui.play.addEventListener('click',()=>{if(!sequence)return;if(index===sequence.samples.length-1)index=0;playing=!playing;ui.play.textContent=playing?'❚❚ 暂停':'▶ 播放';render()});addEventListener('resize',render);addEventListener('keydown',e=>{if(e.code==='Space'&&!['INPUT','SELECT'].includes(e.target.tagName)){e.preventDefault();ui.play.click()}else if(e.code==='ArrowLeft'){index--;render()}else if(e.code==='ArrowRight'){index++;render()}});requestAnimationFrame(animation);enableControls(false);catalog();

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import unittest
 from dataclasses import replace
 
@@ -56,9 +58,7 @@ class PlanningRetryChainContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.coordinator = PlanningCoordinator(
             "coordinator-task",
-            PlanningCapabilities(
-                ordinary_profile(), step_profile(), jump_profile(), (), None,
-            ),
+            PlanningCapabilities(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}), None),
             planner_worker=_InlinePlanner(),
             route_admitter=RouteAdmitter(),
             retry_ledger=RetryLedger("coordinator-task"),
@@ -210,9 +210,7 @@ class PlanningRetryChainContractTests(unittest.TestCase):
         request = direct_request(world, goal_z=12)
         coordinator = PlanningCoordinator(
             "coordinator-task",
-            PlanningCapabilities(
-                profile, step_profile(), jump_profile(), (), None,
-            ),
+            PlanningCapabilities(profile, ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}), None),
             planner_worker=_InlinePlanner(hold_first=True),
             route_admitter=RouteAdmitter(),
             retry_ledger=RetryLedger("coordinator-task"),

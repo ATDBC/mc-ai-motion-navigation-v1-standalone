@@ -6,9 +6,16 @@ import java.lang.reflect.Method;
 import java.util.List;
 import net.minecraft.Bootstrap;
 import net.minecraft.SharedConstants;
+import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityType;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.mob.CreeperEntity;
+import net.minecraft.entity.mob.SkeletonEntity;
 import net.minecraft.entity.mob.ZombieEntity;
 import net.minecraft.entity.ItemEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.util.Hand;
 import net.minecraft.util.math.Vec3d;
 
 public final class TrackedEntityObservationTest {
@@ -56,6 +63,11 @@ public final class TrackedEntityObservationTest {
         require(value.get("max_health_points").getAsDouble() == 20.0, "max health lost");
         require(value.getAsJsonObject("bounding_box_size").get("y").getAsDouble() > 1.0,
                 "bounding box lost");
+        require(!value.get("using_item").getAsBoolean() && value.get("active_hand").isJsonNull(),
+                "idle mob has no active hand");
+        require(value.get("creeper_swell_direction").isJsonNull()
+                && value.get("creeper_swell_progress").isJsonNull()
+                && value.get("creeper_charged").isJsonNull(), "non-creeper has no swell state");
 
         JsonObject none = group(42, new ClientObservationRequestV3("navigation_v1"), index,
                 Vec3d.ZERO, Vec3d.ZERO, 0f);
@@ -70,6 +82,13 @@ public final class TrackedEntityObservationTest {
         JsonObject nonLiving = group(43, new ClientObservationRequestV3("navigation_v1", List.of(), index.trackId(item)),
                 index, Vec3d.ZERO, Vec3d.ZERO, 0f);
         require(nonLiving.get("reason_code").getAsString().equals("not_living_entity"), "nonliving entity exposed");
+        Method appendUseAndSwell = ClientObservationCollector.class.getDeclaredMethod(
+                "appendEntityUseAndSwell", JsonObject.class, Entity.class);
+        appendUseAndSwell.setAccessible(true);
+        var itemFacts = new JsonObject();
+        appendUseAndSwell.invoke(null, itemFacts, item);
+        require(!itemFacts.get("using_item").getAsBoolean() && itemFacts.get("active_hand").isJsonNull(),
+                "visible nonliving entity defaults to no item use");
 
         zombie.setHealth(0f);
         index.beginFrame(world, 3, List.of(zombie));
@@ -78,6 +97,30 @@ public final class TrackedEntityObservationTest {
                 index, Vec3d.ZERO, Vec3d.ZERO, 0f).getAsJsonObject("value");
         require(dead.get("is_dead").getAsBoolean() && dead.get("health_points").getAsDouble() == 0.0,
                 "dead/health facts were merged or lost");
+
+        var skeleton = new SkeletonEntity(EntityType.SKELETON, world);
+        skeleton.setStackInHand(Hand.OFF_HAND, new ItemStack(Items.BOW));
+        // The client receives these flags through the data tracker rather than starting the bow use.
+        Method setLivingFlag = LivingEntity.class.getDeclaredMethod("setLivingFlag", int.class, boolean.class);
+        setLivingFlag.setAccessible(true);
+        setLivingFlag.invoke(skeleton, 2, true);
+        setLivingFlag.invoke(skeleton, 1, true);
+        var creeper = new CreeperEntity(EntityType.CREEPER, world);
+        creeper.setFuseSpeed(1);
+        index.beginFrame(world, 4, List.of(skeleton, creeper));
+        index.offer(skeleton, Vec3d.ZERO, "minecraft:skeleton");
+        index.offer(creeper, Vec3d.ZERO, "minecraft:creeper");
+        JsonObject bow = group(45, new ClientObservationRequestV3("navigation_v1", List.of(), index.trackId(skeleton)),
+                index, Vec3d.ZERO, Vec3d.ZERO, 0f).getAsJsonObject("value");
+        require(bow.get("using_item").getAsBoolean() && bow.get("active_hand").getAsString().equals("off_hand"),
+                "bow use and hand not projected");
+        JsonObject swell = group(45, new ClientObservationRequestV3("navigation_v1", List.of(), index.trackId(creeper)),
+                index, Vec3d.ZERO, Vec3d.ZERO, 0f).getAsJsonObject("value");
+        require(swell.get("creeper_swell_direction").getAsInt() == 1, "swell direction lost");
+        require(swell.get("creeper_swell_progress").getAsFloat() == creeper.getClientFuseTime(1f),
+                "swell progress disagrees with the local renderer");
+        require(swell.get("creeper_charged").getAsBoolean() == creeper.shouldRenderOverlay(),
+                "charge disagrees with the local renderer");
         System.out.println("TRACKED_ENTITY_OBSERVATION_OK");
     }
 }

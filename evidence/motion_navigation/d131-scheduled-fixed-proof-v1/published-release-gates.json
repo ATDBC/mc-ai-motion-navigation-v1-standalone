@@ -1,0 +1,54 @@
+{
+  "schema": "mc2p.d131-published-release-gates.v1",
+  "status": "PASS",
+  "platform": "Windows",
+  "date": "2026-10-23",
+  "source": {
+    "forward": {
+      "modules": 220,
+      "tests": 2871
+    },
+    "reverse": {
+      "modules": 220,
+      "tests": 2871
+    }
+  },
+  "standalone": {
+    "selected_source_files": 3719,
+    "verify_files": 3720,
+    "tree_files": 3721,
+    "forward": {
+      "modules": 219,
+      "tests": 2847
+    },
+    "reverse": {
+      "modules": 219,
+      "tests": 2847
+    }
+  },
+  "all_shards": {
+    "failures": 0,
+    "errors": 0,
+    "timeouts": 0,
+    "skipped": 0,
+    "cleanup_failures": 0
+  },
+  "java": {
+    "source_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "standalone_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "source_overlay": "PASS",
+    "standalone_overlay": "PASS"
+  },
+  "raw_evidence_manifest_sha256": "7b022db8999ee84d6aadb38ea682c9ddd3d3596616bdf056d87a75f54e14bb75",
+  "raw_evidence_manifest_file_count": 30,
+  "fabric_run": false,
+  "smoke_authorized": false,
+  "next_gate": "independent_review",
+  "note": "D131-3 raw release logs remain in the repository but are excluded from the source-only snapshot to prevent self-reference."
+}

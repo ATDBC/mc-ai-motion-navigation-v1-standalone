@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_route_admission_rejects_incomplete_dependency_history (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_route_admission_rejects_incomplete_dependency_history)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_scheduled_start.py", line 410, in test_route_admission_rejects_incomplete_dependency_history
+    self.assertIs(admitted.status, MotionCandidateStatus.REJECTED)
+AssertionError: <MotionCandidateStatus.ACCEPTED: 'accepted'> is not <MotionCandidateStatus.REJECTED: 'rejected'>
+
+----------------------------------------------------------------------
+Ran 1 test in 0.082s
+
+FAILED (failures=1)

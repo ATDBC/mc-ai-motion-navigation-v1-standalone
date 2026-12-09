@@ -1,0 +1,56 @@
+{
+  "authorized_smoke": {
+    "product_failures": 1,
+    "remaining_runs": "STOPPED",
+    "valid_completed": 0,
+    "valid_required": 3
+  },
+  "entry_repairs": {
+    "action_v3_formal_entry": "150/150",
+    "fabric_owner_deadline_3s": "21/21"
+  },
+  "head_commit": "ee632fcc",
+  "independent_review": "PASS",
+  "invalid_pretrial_runs": [
+    {
+      "classification": "environment-cache-metadata",
+      "consumes_attempt": false,
+      "id": "invalid-pretrial-run-1"
+    },
+    {
+      "classification": "fixture-owner-deadline-window",
+      "consumes_attempt": false,
+      "id": "invalid-pretrial-run-2",
+      "targeted_checks": "21/21"
+    }
+  ],
+  "matrix": {
+    "reason": "valid smoke product failure",
+    "run": false
+  },
+  "next_step": "new decision: full DeploymentStepV3 v3-stream RED and bounded parser repair",
+  "offline_preflight": {
+    "component_matrix": "36/36",
+    "component_smoke": "3/3",
+    "java_overlay": "PASS",
+    "status": "PASS"
+  },
+  "platform": "Windows",
+  "product_failure": {
+    "applications": 0,
+    "classification": "production_protocol_parser_depth",
+    "client_exception": "DeploymentStepV3.java:76 deployment step nesting",
+    "command_count": 26,
+    "default_activation_tick": 62,
+    "first_tick": 36,
+    "id": "product-failure-run-2",
+    "last_observed_grounded": true,
+    "last_tick": 61,
+    "outer_request_sequence_id": 12,
+    "post_disconnect_health": "UNKNOWN",
+    "receipt_returned": false,
+    "stream_generation_id": "committed-22c798ffab3d4cdb856187a09965c96b"
+  },
+  "schema": "mc2p.d134-fabric-smoke-summary.v2",
+  "status": "PARTIAL_STOPPED"
+}

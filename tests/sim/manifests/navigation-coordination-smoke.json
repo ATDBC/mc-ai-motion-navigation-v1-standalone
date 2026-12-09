@@ -1,6 +1,6 @@
 {
   "schema_version": "mc2p.navigation-sim-manifest.v1",
-  "source_commit": "571af2e3",
+  "source_commit": "309df768",
   "review_baseline_commit": "eae4419",
   "late_tick_model": "whole_command_arrival_then_latest_acceptance_with_sample_consumed_lease",
   "cases": [
@@ -220,8 +220,8 @@
       "events": []
     },
     {
-      "id": "direct_drop_2_goal_revised_during_probe",
-      "scenario": "direct_drop_2_goal_revised_during_probe",
+      "id": "direct_drop_5_goal_revised_during_probe",
+      "scenario": "direct_drop_5_goal_revised_during_probe",
       "classification": "positive",
       "outcome": "success",
       "reason": "goal_state_satisfied",
@@ -246,7 +246,7 @@
         "cancel_in_air"
       ],
       "event_ticks": {
-        "cancel_in_air": 41
+        "cancel_in_air": 17
       }
     },
     {
@@ -419,7 +419,7 @@
   ],
   "input_sample_model": "client_behavior_input_sneak_axes_0_3",
   "previous_frozen_manifest": "navigation-coordination-s0-before-sneak.json",
-  "stage": "D058_strict_entry_alignment_and_bounded_probe_handoff",
-  "baseline_phase": "S1 supervised body handoff; uncommitted implementation based on source_commit",
-  "previous_manifest": "tests/sim/manifests/navigation-coordination-smoke-pre-d058.json"
+  "stage": "D167_low_descent_and_strict_drop_interruptions",
+  "baseline_phase": "T320 working tree based on source_commit",
+  "previous_manifest": "tests/sim/manifests/navigation-coordination-smoke-pre-t320.json"
 }

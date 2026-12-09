@@ -1,0 +1,11 @@
+{
+  "schema": "mc2p.d131-invalid-pretrial-run.v1",
+  "status": "INVALID_PRETRIAL_RUN",
+  "subtype": "environment",
+  "cause": "formal probe was invoked without the D128 repository JDK bound environment",
+  "fabric_started": false,
+  "parent_dispatched": false,
+  "counts_as_valid_attempt": false,
+  "product_conclusion": null,
+  "repair": "launch the unchanged probe under scripts.d128_repository_jdk.bound_environment"
+}

@@ -11,6 +11,19 @@ DIRECT_DROP_EVIDENCE_DISTANCE_BLOCKS = 4.5
 DIRECT_DROP_EVIDENCE_MAX_AGE_TICKS = 5
 
 
+def stale_landing_support(
+    frame: NavigationFrame, dependencies: tuple[BlockPos, ...],
+) -> tuple[BlockPos, ...]:
+    stale = []
+    for position in dependencies:
+        fact = frame.world.cell(position)
+        if (fact.knowledge is CellKnowledge.BLOCK and fact.stamp is not None
+                and frame.body.sequence_id - fact.stamp.sequence_id
+                > DIRECT_DROP_SUPPORT_MAX_AGE_TICKS):
+            stale.append(position)
+    return tuple(sorted(stale))
+
+
 def direct_drop_visual_evidence_sufficient(
     frame: NavigationFrame,
     landing_cell: BlockPos,

@@ -299,8 +299,10 @@ class _ArbitratedControl:
         return (intent.intent_id,)
 
 
-def run_sequence(sequence: GeneratedSequence) -> SequenceOutcome:
+def run_sequence(sequence: GeneratedSequence, *,
+                 require_landing_sight: bool = False) -> SequenceOutcome:
     configured, arbitration_ticks = _configured(sequence)
+    configured = replace(configured, require_landing_sight=require_landing_sight)
     arbitration = _ArbitratedControl(arbitration_ticks)
     try:
         result = run(

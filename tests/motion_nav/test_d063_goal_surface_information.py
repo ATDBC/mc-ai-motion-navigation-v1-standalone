@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.observation_v3 import AirQueryResultV3
+from mc2p.motion_nav.known_map_planner import PlanningFrontierKind
 from mc2p.motion_nav.movement_transition import (
     GoalState,
     GoalSupport,
@@ -21,6 +22,7 @@ from mc2p.motion_nav.navigation_session import (
 )
 from mc2p.motion_nav.online_motion import InputApplicationLedger
 from mc2p.motion_nav.world_model import Aabb
+from mc2p.skills.known_world_follow_driver import KnownWorldFollowDriver
 from scripts import f1_known_world_following_fabric as fabric_follow
 from tests.follow_v3_fixtures import follow_snapshot, observed_block
 from tests.motion_nav.test_navigation_session import (
@@ -277,10 +279,28 @@ class D063GoalSurfaceInformationTests(unittest.TestCase):
                 set(advanced.control_frame.observation_request.air_positions)
                 .isdisjoint(_COMPLETE_GOAL_MISSING)
             )
-            self.assertLessEqual(
-                len(advanced.control_frame.observation_request.air_positions),
-                5,
-            )
+            frontier = session.planning_information_update
+            self.assertIsNotNone(frontier)
+            self.assertIsNotNone(frontier.information_need)
+            self.assertEqual(advanced.report.reason, "no_known_route_requires_information")
+            self.assertEqual(frontier.goal_revision, 1)
+            positions = advanced.control_frame.observation_request.air_positions
+            self.assertTrue(positions)
+            blockers = frontier.information_need.blockers
+            self.assertEqual(frozenset(positions), frozenset(
+                blocker.position for blocker in blockers
+            ))
+            self.assertEqual(positions, advanced.report.missing_cells)
+            self.assertLessEqual(len({
+                blocker.position for blocker in blockers
+                if blocker.frontier_kind is PlanningFrontierKind.SEARCH_EDGE
+            }), 5)
+            self.assertTrue(all(
+                blocker.frontier_kind is PlanningFrontierKind.SEARCH_EDGE
+                or (blocker.frontier_kind is PlanningFrontierKind.ACTION
+                    and blocker.requirement_key.startswith("long-jump:"))
+                for blocker in blockers
+            ))
             self.assertIsNone(session.active_route)
             self.assertTrue(all(
                 item.intent.movement in (None, MovementV1())
@@ -548,6 +568,11 @@ class D063GoalSurfaceInformationTests(unittest.TestCase):
             bounded = min(max(tick, 0), fabric_scenario.move_ticks)
             return target_positions[bounded]
 
+        def direct_follow(*args, **kwargs):
+            kwargs['profiles'] = None
+            return KnownWorldFollowDriver(*args, **kwargs)
+
+        # Keep the D060/D063 session request contract in direct mode.
         with patch.object(
             following_sim, "_TARGET_START", (.5, 64.0, 6.5),
         ), patch.object(
@@ -560,6 +585,9 @@ class D063GoalSurfaceInformationTests(unittest.TestCase):
             following_sim.FollowScenario, "target_position", target_position,
         ), patch.object(
             NavigationSession, "propose", capture_proposal,
+        ), patch(
+            'mc2p.skills.interaction_selection.KnownWorldFollowDriver',
+            side_effect=direct_follow,
         ):
             result = following_sim._run_scenario(scenario, trace)
 
@@ -593,7 +621,7 @@ class D063GoalSurfaceInformationTests(unittest.TestCase):
         self.assertEqual(goal_surface_requests[0]["goal_revision"], 1)
         self.assertEqual(
             len(goal_surface_requests[0]["air_positions"]),
-            98,
+            24,
         )
         self.assertLessEqual(len(graph_information_requests), 2)
         self.assertLessEqual(

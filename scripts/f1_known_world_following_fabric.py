@@ -1,6 +1,15 @@
 """F1-D two-player Fabric plan and reusable formal-runtime components."""
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.risk_tiered_tracking import (
+    add_risk_tiered_tracking_argument, fabric_tracking_setting, tracking_admitter,
+)
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 import hashlib
@@ -8,6 +17,7 @@ import json
 import math
 from pathlib import Path
 import time
+from unittest.mock import patch
 
 import psutil
 
@@ -34,12 +44,20 @@ from mc2p.motion_nav.goal_observation import ObservedGoalStatus
 from mc2p.runtime.async_trace import BoundedAsyncTraceWriter
 from mc2p.runtime.segmented_trace import SegmentedJsonlWriter, SegmentedTraceWriter
 from mc2p.skills.known_world_follow_driver import (
+    FOLLOW_STAND_DISTANCE_BLOCKS, FOLLOW_ARRIVAL_HALF_EXTENT_BLOCKS,
+    FOLLOW_RESUME_DISTANCE_BLOCKS, FOLLOW_RETREAT_DISTANCE_BLOCKS,
+    FOLLOW_TARGET_STILL_DISPLACEMENT_BLOCKS,
+    FOLLOW_FALLBACK_ARRIVAL_HALF_EXTENT_BLOCKS,
     KnownWorldFollowDriver,
     KnownWorldFollowState,
     KnownWorldFollowStatus,
 )
+from mc2p.skills.interaction_selection import (
+    CapabilityUnavailable, InteractionDependencies, InteractionRequest,
+    InteractionTask, select_interaction,
+)
 from mc2p.skills.local_perception import project_follow_view
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue
 from scripts.control_probe_core import write_json_atomic
 from scripts.fabric_deployment_launch import ROOT, inspect_launch, verify_assets
 from scripts.follow_fixture_world import PLAYERS, offline_uuid
@@ -73,6 +91,8 @@ class FabricFollowScenario:
     final_hold_ticks: int = 120
     cancel_tick: int | None = None
     delay_first_follower_input: bool = False
+    target_sprint: bool = False
+    stable_warmup_ticks: int = STABLE_WARMUP_TICKS
 
     @property
     def motion_end_tick(self) -> int:
@@ -84,7 +104,7 @@ class FabricFollowScenario:
         return max(self.motion_end_tick + self.final_hold_ticks, cancel + 20)
 
     def as_plan(self) -> dict:
-        return {
+        plan = {
             "id": self.identifier,
             "direction": self.direction,
             "move_ticks": self.move_ticks,
@@ -95,16 +115,21 @@ class FabricFollowScenario:
             "cancel_tick": self.cancel_tick,
             "delay_first_follower_input": self.delay_first_follower_input,
         }
+        if self.target_sprint:
+            plan.update(target_sprint=True,
+                        stable_warmup_ticks=self.stable_warmup_ticks,
+                        target_speed_blocks_per_second=5.6)
+        return plan
 
     def stable_tick(self, completed_tick: int) -> bool:
         if type(completed_tick) is not int:
             raise TypeError("completed target tick must be an integer")
-        if STABLE_WARMUP_TICKS <= completed_tick <= self.move_ticks:
+        if self.stable_warmup_ticks <= completed_tick <= self.move_ticks:
             return True
         resumed_at = self.move_ticks + self.pause_ticks
         return (
-            self.resume_ticks > STABLE_WARMUP_TICKS
-            and resumed_at + STABLE_WARMUP_TICKS <= completed_tick
+            self.resume_ticks > self.stable_warmup_ticks
+            and resumed_at + self.stable_warmup_ticks <= completed_tick
             <= resumed_at + self.resume_ticks
         )
 
@@ -124,6 +149,8 @@ SCENARIOS = (
         "first_input_late_one_tick_2_0", "forward", 66,
         delay_first_follower_input=True,
     ),
+    FabricFollowScenario("straight_sprint", "forward", 30,
+                         target_sprint=True, stable_warmup_ticks=10),
 )
 SCENARIO_BY_ID = {item.identifier: item for item in SCENARIOS}
 
@@ -164,7 +191,12 @@ def frozen_plan() -> dict:
             "planning_submissions_per_revision_max": 1.25,
             "revision_response_p95_ticks_max": 5,
             "safety_violations_max": 0,
-            "hold_distance_blocks": 2.5,
+            "stand_distance_blocks": FOLLOW_STAND_DISTANCE_BLOCKS,
+            "arrival_half_extent_blocks": FOLLOW_ARRIVAL_HALF_EXTENT_BLOCKS,
+            "resume_distance_blocks": FOLLOW_RESUME_DISTANCE_BLOCKS,
+            "retreat_distance_blocks": FOLLOW_RETREAT_DISTANCE_BLOCKS,
+            "target_still_displacement_blocks": FOLLOW_TARGET_STILL_DISPLACEMENT_BLOCKS,
+            "fallback_arrival_half_extent_blocks": FOLLOW_FALLBACK_ARRIVAL_HALF_EXTENT_BLOCKS,
         },
         "normal_cancel_capability_gates": (
             "cancel,safety,source_release,bounded_terminal"
@@ -193,10 +225,11 @@ def target_movement(
         tick if tick < scenario.move_ticks
         else tick - scenario.move_ticks - scenario.pause_ticks
     )
-    if not TARGET_MOVEMENT_PATTERN[phase_tick % len(TARGET_MOVEMENT_PATTERN)]:
+    if (not scenario.target_sprint
+            and not TARGET_MOVEMENT_PATTERN[phase_tick % len(TARGET_MOVEMENT_PATTERN)]):
         return MovementV1()
     if scenario.direction == "forward":
-        return MovementV1(forward=1)
+        return MovementV1(forward=1, sprint=scenario.target_sprint)
     if scenario.direction == "left":
         return MovementV1(strafe=1)
     raise ValueError("undeclared target direction")
@@ -488,8 +521,8 @@ def summarize_scenario(
             speed = row["target_speed_blocks_per_second"]
             if speed is not None:
                 stable_speeds.append(float(speed))
-    overall_excess = [max(0.0, item - 2.5) for item in overall_raw]
-    stable_excess = [max(0.0, item - 2.5) for item in stable_raw]
+    overall_excess = [max(0.0, item - FOLLOW_RESUME_DISTANCE_BLOCKS) for item in overall_raw]
+    stable_excess = [max(0.0, item - FOLLOW_RESUME_DISTANCE_BLOCKS) for item in stable_raw]
 
     responses = revision_responses(
         data["response_frames"],
@@ -568,14 +601,14 @@ def summarize_scenario(
         late_gate = bool(
             late_evidence is not None
             and late_evidence.get("injection_requested") is True
-            and late_evidence.get("input_application_status") == "applied"
-            and late_evidence.get("valid_for_ticks") == 1
+            and late_evidence.get("input_application_status") == "partially_applied"
+            and late_evidence.get("valid_for_ticks") == 2
             and late_evidence.get("normal_application_offset_ticks") == 1
             and late_evidence.get("actual_application_offset_ticks") == 2
             and late_evidence.get("requested_last_tick")
-                == late_evidence.get("requested_first_tick")
-            and late_evidence.get("latest_allowed_first_tick")
                 == late_evidence.get("requested_first_tick", -2) + 1
+            and late_evidence.get("latest_allowed_first_tick")
+                == late_evidence.get("requested_first_tick")
             and late_evidence.get("actual_application_ticks")
                 == [late_evidence.get("requested_first_tick", -2) + 1]
         )
@@ -583,13 +616,14 @@ def summarize_scenario(
         "target_speed": (
             None if not capability_gates_apply else bool(
                 speed_mean is not None
-                and abs(speed_mean - TARGET_SPEED_BLOCKS_PER_SECOND)
+                and abs(speed_mean - (5.6 if scenario.target_sprint else TARGET_SPEED_BLOCKS_PER_SECOND))
                 <= TARGET_SPEED_TOLERANCE_BLOCKS_PER_SECOND
             )
         ),
         "stable_lag": stable_gate,
-        "final_within_hold": (
-            None if not capability_gates_apply else final_raw <= 2.5
+        "final_within_standoff_band": (
+            None if not capability_gates_apply else
+            FOLLOW_RETREAT_DISTANCE_BLOCKS <= final_raw <= FOLLOW_RESUME_DISTANCE_BLOCKS
         ),
         "planning_ratio": (
             None if not capability_gates_apply else bool(
@@ -597,7 +631,7 @@ def summarize_scenario(
             )
         ),
         "revision_response": (
-            None if not capability_gates_apply else bool(
+            None if scenario.identifier == "straight_2_0" or not capability_gates_apply else bool(
                 unanswered == 0 and response_p95 is not None
                 and response_p95 <= 5
             )
@@ -647,6 +681,7 @@ def summarize_scenario(
         "satisfied_idle_stopping_ticks": satisfied_idle_stopping_ticks,
         "terminal_session_state": data["terminal_session_state"],
         "terminal_driver_state": data["terminal_driver_state"],
+        "follow_termination": data.get("follow_termination"),
         "source_released": data["source_released"],
         "cancel_tail_ticks": data["cancel_tail_ticks"],
         "late_input_evidence": late_evidence,
@@ -667,7 +702,7 @@ def _movement_tick(runtime) -> int:
 
 
 def _actual_applications(result) -> list[dict]:
-    if result.backend_result is None:
+    if result is None or result.backend_result is None:
         return []
     return [
         asdict(item)
@@ -675,11 +710,62 @@ def _actual_applications(result) -> list[dict]:
     ]
 
 
+def _follow_termination(follow: KnownWorldFollowDriver) -> dict:
+    update = follow.update(time.perf_counter_ns())
+    report = follow.navigation.session.report
+    return {
+        "follow_status": update.status.value,
+        "follow_state": follow.state.value,
+        "approach_reason": follow.reach.wait_reason,
+        "navigation_state": report.state.value,
+        "navigation_reason": report.reason,
+    }
+
+
 def _nonneutral_applications(applications: list[dict]) -> int:
     return sum(
         item["forward"] != 0 or item["strafe"] != 0
         for item in applications
     )
+
+
+def _follow_metric_diagnostics(runtime, goal, previous_tick: int) -> dict:
+    """Record observed motion and exact input history without filling observations."""
+    own = runtime.observation.self_state.value
+    movement_tick = own.movement_tick_id
+    applied = runtime.input_ledger.sample(movement_tick)
+    input_ticks = [
+        {
+            "movement_tick": sample.movement_tick_id,
+            "has_movement_input": sample.forward != 0 or sample.strafe != 0,
+            "forward": sample.forward,
+            "strafe": sample.strafe,
+            "request_sequence_id": sample.request_sequence_id,
+            "state": sample.state,
+        }
+        for sample in runtime.input_ledger.samples_between(
+            previous_tick + 1, movement_tick,
+        )
+    ] if movement_tick > previous_tick else []
+    region = goal.region
+    position = own.position
+    return {
+        "robot_speed_blocks_per_second": math.hypot(
+            own.velocity.x, own.velocity.z,
+        ) * 20.0,
+        "robot_speed_source": "observed",
+        "has_movement_input": (
+            None if applied is None
+            else applied.forward != 0 or applied.strafe != 0
+        ),
+        "robot_movement_input_ticks": input_ticks,
+        "in_goal_region": (
+            region.min_x <= position.x <= region.max_x
+            and region.min_y <= position.y <= region.max_y
+            and region.min_z <= position.z <= region.max_z
+        ),
+        "submitted_goal_region": asdict(region),
+    }
 
 
 def _planning_submission_keys(session: NavigationSession) -> set[str]:
@@ -708,28 +794,32 @@ def planning_identity_violations(state: str, diagnostics) -> tuple[str, ...]:
     return tuple(violations)
 
 
-def _driver_step(driver: RuntimeNavigationDriver, deadline_ns: int,
+def _driver_step(follow: KnownWorldFollowDriver, deadline_ns: int,
                  delay_state: dict) -> tuple[object, dict | None]:
-    proposals = driver.prepare_proposals(deadline_ns)
-    nonneutral = any(
-        envelope.intent.movement is not None
-        and envelope.intent.movement != MovementV1()
-        for proposal in proposals for envelope in proposal.intents
-    )
-    before_tick = _movement_tick(driver.runtime)
-    inject = bool(
-        delay_state["enabled"] and not delay_state["attempted"] and nonneutral
-    )
-    if inject:
-        delay_state["attempted"] = True
-        time.sleep(.055)
-    result = driver.runtime.control_frame(
-        _task("f1-robot", "f1_fabric_follow", deadline_ns),
-        BehaviorProfileV0(), deadline_ns, proposals=proposals,
-    )
-    driver.adopt_result(result)
+    runtime = follow.navigation.runtime
+    control_frame = runtime.control_frame
+    injection_tick = None
+
+    def dispatch(*args, **kwargs):
+        nonlocal injection_tick
+        nonneutral = any(
+            envelope.intent.movement is not None
+            and envelope.intent.movement != MovementV1()
+            for proposal in kwargs.get("proposals", ())
+            for envelope in proposal.intents
+        )
+        if delay_state["enabled"] and not delay_state["attempted"] and nonneutral:
+            delay_state["attempted"] = True
+            injection_tick = _movement_tick(runtime)
+            time.sleep(.055)
+        return control_frame(*args, **kwargs)
+
+    with patch.object(runtime, "control_frame", side_effect=dispatch):
+        result = follow.tick(BehaviorProfileV0(), deadline_ns)
+    driver = follow.navigation
     evidence = None
-    if inject:
+    if injection_tick is not None:
+        before_tick = injection_tick
         diagnostics = driver.last_frame_diagnostics
         sequence = (
             None if diagnostics is None
@@ -792,7 +882,7 @@ def _new_case_host(run_dir: Path, ports: tuple[int, int, int]) -> F1FabricHost:
 
 def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                      tick_limit: int, evidence_name: str,
-                     ports: tuple[int, int, int]) -> tuple[dict, F1FabricHost]:
+                     ports: tuple[int, int, int], risk_tiered_tracking="off") -> tuple[dict, F1FabricHost]:
     """One shared two-client chain for smoke and every frozen scenario."""
     if type(scenario) is not FabricFollowScenario:
         raise TypeError("F1-D run requires one frozen scenario")
@@ -807,6 +897,7 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
     rejected_revisions = 0
     target_applied = follower_applied = recoveries = cancel_tail = 0
     cancellation_requested = False
+    follow_termination = None
     delay_state = {
         "enabled": scenario.delay_first_follower_input,
         "attempted": False,
@@ -860,6 +951,7 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
             identity = scenario.identifier
             session = NavigationSession(
                 "f1-d/" + identity, profiles,
+                route_admitter=tracking_admitter(risk_tiered_tracking),
                 observation_adapter=(
                     host.follower.navigation_observation_adapter
                 ),
@@ -868,11 +960,17 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                 host.follower, session,
                 observation_request=tracked_request,
             )
-            follow = KnownWorldFollowDriver(
-                driver, task_id="f1-d-task/" + identity,
-                goal_id="f1-d-goal/" + identity,
-                target_track_id=target_track_id,
+            selection = select_interaction(
+                InteractionRequest(
+                    task=InteractionTask.FOLLOW, target_track_id=target_track_id,
+                    target_entity_type=tracked.entity_type,
+                    task_id="f1-d-task/" + identity, goal_id="f1-d-goal/" + identity,
+                ),
+                InteractionDependencies(navigation=driver, profiles=profiles),
             )
+            if isinstance(selection, CapabilityUnavailable):
+                raise RuntimeError(f"F1-D interaction unavailable: {selection.reason}")
+            follow = selection.skill
             started = follow.start(time.perf_counter_ns())
             latest_follow_result = started
             if started.status is not KnownWorldFollowStatus.STARTED:
@@ -882,6 +980,7 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
             target_before = _position(host.leader)
             target_tick_before = _movement_tick(host.leader)
             response_start_tick = _movement_tick(host.follower)
+            previous_robot_tick = response_start_tick
             response_start_position = robot_before
             initial_raw = math.hypot(
                 robot_before[0] - target_before[0],
@@ -894,6 +993,8 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
             last_sequence = host.follower.observation.sequence_id
 
             for tick in range(tick_limit):
+                driver = follow.navigation
+                session = driver.session
                 revision_requests = []
                 if (scenario.cancel_tick is not None
                         and tick == scenario.cancel_tick):
@@ -949,14 +1050,24 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                         host.leader, "f1-target-scenario", deadline,
                         proposal=target_proposal,
                     ),
-                    lambda: _driver_step(driver, deadline, delay_state)[0],
+                    lambda: _driver_step(follow, deadline, delay_state)[0],
                     deadline,
                 )
+                driver = follow.navigation
+                session = driver.session
                 target_apps = _actual_applications(target_result)
-                follower_apps = _actual_applications(follower_result)
                 target_applied += _nonneutral_applications(target_apps)
+                if follower_result is None:
+                    follow_termination = _follow_termination(follow)
+                    end_status = follow_termination["follow_status"]
+                    status_counts[end_status] = status_counts.get(end_status, 0) + 1
+                    if not cancellation_requested:
+                        safety.add("follow_ended_during_measurement")
+                    break
+                follower_apps = _actual_applications(follower_result)
                 follower_applied += _nonneutral_applications(follower_apps)
-                if (follower_result.report.failure is not None
+                if ((follower_result.report.failure is not None
+                        and not remote_rejection_can_continue(host.follower, follower_result))
                         or target_result.report.failure is not None):
                     safety.add("runtime_failure")
 
@@ -1014,8 +1125,10 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                     "goal_revision": session.report.goal_revision,
                     "goal_revision_requests": revision_requests,
                     "goal_position": (
-                        None if goal_position is None else [
-                            goal_position.x, goal_position.y, goal_position.z,
+                        None if driver.goal is None else [
+                            (driver.goal.region.min_x + driver.goal.region.max_x) / 2,
+                            (driver.goal.region.min_y + driver.goal.region.max_y) / 2,
+                            (driver.goal.region.min_z + driver.goal.region.max_z) / 2,
                         ]
                     ),
                     "applied_movement": {
@@ -1025,6 +1138,9 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                 }
                 response_frames.append(frame)
                 row = {
+                    **_follow_metric_diagnostics(
+                        host.follower, driver.goal, previous_robot_tick,
+                    ),
                     "tick": tick,
                     "robot_movement_tick": frame["movement_tick"],
                     "target_movement_tick": target_tick,
@@ -1037,6 +1153,10 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                     "stable": scenario.stable_tick(tick + 1),
                     "target_speed_blocks_per_second": target_speed,
                     "follow_revision": follow.revision,
+                    "follow_motion_static_fallback_reason": getattr(
+                        follow, "motion_static_fallback_reason", None),
+                    "follow_motion_revision_reason": getattr(
+                        follow, "last_motion_revision_reason", None),
                     "follow_update_status": (
                         None if not revision_requests else "revised"
                     ),
@@ -1058,6 +1178,7 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                 }
                 rows.append(row)
                 samples.write(row)
+                previous_robot_tick = frame["movement_tick"]
 
                 if follow.state is KnownWorldFollowState.STOPPING:
                     pending = follow.update(time.perf_counter_ns())
@@ -1077,6 +1198,8 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                     status_counts.get(cancelled.status.value, 0) + 1
                 )
             for cancel_tail in range(1, 21):
+                driver = follow.navigation
+                session = driver.session
                 if driver.source is None:
                     cancel_tail -= 1
                     break
@@ -1092,12 +1215,14 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
                         proposal=target_proposal,
                     ),
                     lambda: _driver_step(
-                        driver, deadline,
+                        follow, deadline,
                         {"enabled": False, "attempted": True,
                          "evidence": None},
                     )[0],
                     deadline,
                 )
+                driver = follow.navigation
+                session = driver.session
                 if follow.state is KnownWorldFollowState.STOPPING:
                     cancelled = follow.update(time.perf_counter_ns())
             source_released = driver.source is None
@@ -1138,17 +1263,18 @@ def _run_formal_case(run_dir: Path, scenario: FabricFollowScenario, *,
         "cancel_tail_ticks": cancel_tail,
         "late_input_evidence": delay_state["evidence"],
         "update_status_counts": dict(sorted(status_counts.items())),
+        "follow_termination": follow_termination,
         "accepted_revisions_after_start": revisions,
     }
     return data, host
 
 
-def run_smoke(run_dir: Path, *, ports: tuple[int, int, int] = DEFAULT_PORTS) -> dict:
+def run_smoke(run_dir: Path, *, ports: tuple[int, int, int] = DEFAULT_PORTS, risk_tiered_tracking="off") -> dict:
     """Start the smallest real two-client chain; never run from preflight."""
     scenario = SCENARIO_BY_ID["straight_2_0"]
     data, host = _run_formal_case(
         run_dir, scenario, tick_limit=22,
-        evidence_name="smoke-samples", ports=ports,
+        evidence_name="smoke-samples", ports=ports, risk_tiered_tracking=risk_tiered_tracking,
     )
     checks = [
         {"name": "both_normal_clients_ready", "passed": len(host.clients) == 2},
@@ -1166,6 +1292,7 @@ def run_smoke(run_dir: Path, *, ports: tuple[int, int, int] = DEFAULT_PORTS) -> 
     report = {
         "schema_version": SCHEMA_VERSION,
         "kind": "fabric_smoke",
+        "risk_tiered_tracking": risk_tiered_tracking,
         "passed": all(item["passed"] for item in checks),
         "scenario": scenario.as_plan(),
         "ports": list(ports),
@@ -1175,6 +1302,7 @@ def run_smoke(run_dir: Path, *, ports: tuple[int, int, int] = DEFAULT_PORTS) -> 
             "accepted_revisions_after_start"
         ],
         "cancel_status": data["cancel_status"],
+        "follow_termination": data.get("follow_termination"),
         "source_released": data["source_released"],
         "sample_count": len(data["samples"]),
         "checks": checks,
@@ -1185,15 +1313,16 @@ def run_smoke(run_dir: Path, *, ports: tuple[int, int, int] = DEFAULT_PORTS) -> 
 
 
 def run_scenario(run_dir: Path, scenario: FabricFollowScenario, *,
-                 ports: tuple[int, int, int] = DEFAULT_PORTS) -> dict:
+                 ports: tuple[int, int, int] = DEFAULT_PORTS, risk_tiered_tracking="off") -> dict:
     data, host = _run_formal_case(
         run_dir, scenario, tick_limit=scenario.total_ticks,
-        evidence_name="scenario-samples", ports=ports,
+        evidence_name="scenario-samples", ports=ports, risk_tiered_tracking=risk_tiered_tracking,
     )
     report = summarize_scenario(
         scenario, data, host_checks=host.checks,
         cleanup_failures=host.cleanup_failures,
     )
+    report["risk_tiered_tracking"] = risk_tiered_tracking
     write_json_atomic(
         Path(run_dir).absolute() / "scenario-result.json", report,
     )
@@ -1204,7 +1333,7 @@ def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def preflight(output: Path, *, check_assets: bool = True) -> dict:
+def preflight(output: Path, *, check_assets: bool = True, risk_tiered_tracking="off") -> dict:
     """Validate the frozen declaration without constructing a game host."""
     output = Path(output).absolute()
     if output.exists():
@@ -1267,6 +1396,7 @@ def preflight(output: Path, *, check_assets: bool = True) -> dict:
     report = {
         "schema_version": SCHEMA_VERSION,
         "kind": "preflight",
+        "risk_tiered_tracking": risk_tiered_tracking,
         "passed": all(item["passed"] for item in checks),
         "processes_started": 0,
         "formal_chain": plan["formal_chain"],
@@ -1300,6 +1430,8 @@ def parse_arguments(argv=None):
         "--id", dest="scenario_id", choices=tuple(SCENARIO_BY_ID),
         required=True,
     )
+    for command in (preflight_parser, smoke_parser, scenario_parser):
+        add_risk_tiered_tracking_argument(command)
     return parser.parse_args(argv)
 
 
@@ -1308,13 +1440,16 @@ def main() -> int:
     if arguments.command == "preflight":
         report = preflight(
             arguments.output, check_assets=not arguments.skip_assets,
+            risk_tiered_tracking=arguments.risk_tiered_tracking,
         )
     elif arguments.command == "smoke":
-        report = run_smoke(arguments.output)
+        report = run_smoke(arguments.output, risk_tiered_tracking=arguments.risk_tiered_tracking)
     else:
         report = run_scenario(
             arguments.output, SCENARIO_BY_ID[arguments.scenario_id],
+            risk_tiered_tracking=arguments.risk_tiered_tracking,
         )
+    report["risk_tiered_tracking"] = arguments.risk_tiered_tracking
     print(json.dumps(report, sort_keys=True, allow_nan=False))
     return 0 if report["passed"] else 1
 

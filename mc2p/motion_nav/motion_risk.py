@@ -6,6 +6,7 @@ from dataclasses import replace
 from collections import OrderedDict
 from enum import StrEnum
 import math
+import struct
 
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.online_motion import (
@@ -68,6 +69,16 @@ def conservative_plain_fall_damage_points(fall_distance_blocks: float) -> float:
 
     distance = _finite_nonnegative(fall_distance_blocks, "fall distance")
     return float(max(0, math.ceil(distance - 3.0)))
+
+
+def landing_damage_points(before, after) -> float:
+    if before.on_ground or not after.on_ground:
+        return 0.
+    # The calculator clears accumulated fall distance on contact. Evaluate
+    # the sum at Java's float precision before applying the damage threshold.
+    distance = before.fall_distance_blocks + max(0., before.position[1] - after.position[1])
+    java_distance, = struct.unpack('f', struct.pack('f', distance))
+    return conservative_plain_fall_damage_points(java_distance)
 
 
 class RiskReservationStatus(StrEnum):
@@ -173,7 +184,7 @@ class TaskRiskLedger:
         self.budget = budget
         self.policy_revision = policy_revision
         self._actions: dict[str, RiskActionRecord] = {}
-        self._settled_expected_points = 0.0
+        self._settled_points = 0.0
         self._audit_records: OrderedDict[str, RiskActionRecord] = OrderedDict()
         self._risk_overrun = False
         self._next_action_sequence = 0
@@ -185,7 +196,7 @@ class TaskRiskLedger:
 
     @property
     def committed_points(self) -> float:
-        return self._settled_expected_points + sum(
+        return self._settled_points + sum(
             record.expected_damage_points
             for record in self._actions.values()
             if record.state is RiskActionState.COMMITTED
@@ -399,7 +410,7 @@ class TaskRiskLedger:
         return False
 
     def close_health_window(self, action_id: str, *, on_ground: bool) -> bool:
-        """Freeze an ended action without refunding its committed allowance."""
+        """Close an ended action; complete health evidence settles its actual loss."""
         if type(on_ground) is not bool:
             raise ContractViolation("risk action closure support flag is invalid")
         if not on_ground:
@@ -473,7 +484,7 @@ class TaskRiskLedger:
         )
         self._actions.pop(action_id, None)
         self._health_windows.pop(action_id, None)
-        self._settled_expected_points += record.expected_damage_points
+        self._settled_points += observed
         self._archive(settled)
         exceeded = observed > record.expected_damage_points + 1.0e-9
         self._risk_overrun |= exceeded

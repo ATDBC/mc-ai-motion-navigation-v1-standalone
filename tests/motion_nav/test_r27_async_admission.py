@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """Formal owner creation and independent delivery/time regression cases."""
 
 from mc2p.motion_nav.async_work import AsyncComputationScope
@@ -101,10 +103,7 @@ def gap_owner(worker, *, inbox=None, clock_ns=lambda: 100_000_000):
             start, end, (),
         ),)), planning_generation=1,
     )
-    executor = ActionRouteExecutor(
-        ground_profile(), jump_profile(), step_profile(),
-        air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-    )
+    executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
     frame = candidate_fixtures.VerifiedMotionRouteIntegrationTests.frame(world._world, anchor.physics_state, 1)
     owner = MotionRouteCoordinator(
         route, executor, worker, retry_ledger=RetryLedger(route.goal_id),
@@ -149,12 +148,12 @@ class R27IdentityTests(unittest.TestCase):
         owner.decide(frame, anchor, ledger, world, changed_cells=(), current_scope=owner.computation_scope)
         worker.deliver(_execute_job(worker.jobs[-1]))
         self.assertTrue(owner.result_inbox.wait_for_receiver(timeout=10))
-        original = coordination.prepare_planned_gap_motion
+        original = coordination.prepare_planned_air_transition
         def expensive_verify(*args, **kwargs):
             result = original(*args, **kwargs)
             clock[0] += 1_000_000_000
             return result
-        with patch.object(coordination, "prepare_planned_gap_motion", expensive_verify):
+        with patch.object(coordination, "prepare_planned_air_transition", expensive_verify):
             decision = owner.decide(frame, anchor, ledger, world, changed_cells=(), current_scope=owner.computation_scope)
         self.assertFalse(decision.movement.jump)
         self.assertFalse(any(r.disposition is AsyncAdmissionDisposition.APPLIED for r in owner.admission_records))
@@ -199,15 +198,43 @@ class R27IdentityTests(unittest.TestCase):
         self.assertEqual({code for code, _ in monitor.violations}, {"I21"})
 
     def test_current_entry_rejection_does_not_retry_each_settling_velocity_sample(self):
+        from mc2p.motion_nav import motion_worker
         from tests.sim.event_sequences import GeneratedEvent, GeneratedSequence, EventKind, run_sequence
+        execute = motion_worker._execute_job
         for scenario in ("direct_drop_2", "direct_drop_5_budget_2"):
             with self.subTest(scenario=scenario):
-                result = run_sequence(GeneratedSequence(23089, scenario, 400, (
-                    GeneratedEvent(EventKind.EXTERNAL_PUSH_BACKWARD, 35),
-                )))
+                solves = []
+
+                def record(job):
+                    delivered = execute(job)
+                    if job.operation is motion_worker.MotionJobOperation.SOLVE:
+                        solves.append((job, delivered.solve_result.status))
+                    return delivered
+
+                with patch.object(motion_worker, "_execute_job", record):
+                    result = run_sequence(GeneratedSequence(23089, scenario, 400, (
+                        GeneratedEvent(EventKind.EXTERNAL_PUSH_BACKWARD, 35),
+                    )), require_landing_sight=True)
                 self.assertIsNone(result.exception)
                 self.assertEqual(result.result.violations, [])
-                self.assertEqual(result.result.reason, "motion_unsolvable:needs_state")
+                self.assertEqual((result.result.outcome, result.result.reason),
+                                 ("success", "goal_state_satisfied"))
+                if scenario == "direct_drop_2":
+                    # D167 proves this low descent as ground traversal.
+                    self.assertEqual(solves, [])
+                    continue
+                # T39 permits a drop to settle, then solve once from the ready
+                # state. The rejected solve must not repeat for every sample.
+                self.assertEqual([status for _, status in solves],
+                                 [SolveStatus.NEEDS_STATE, SolveStatus.SOLVED])
+                rejected, resumed = (job for job, _ in solves)
+                self.assertEqual(rejected.connection_id, resumed.connection_id)
+                self.assertGreater(resumed.anchor.movement_tick_id,
+                                   rejected.anchor.movement_tick_id + 1)
+                settling = [row for row in result.result.trace
+                            if row['session_reason'] == 'settling_verified_motion_entry']
+                self.assertGreaterEqual(len(settling), 2)
+                self.assertGreater(len({tuple(row['velocity']) for row in settling}), 1)
 
     def test_session_consumes_information_failure_instead_of_reopening_without_permit(self):
         for expired in (False, True):
@@ -259,7 +286,7 @@ class R27IdentityTests(unittest.TestCase):
                     world.session.value, start.node_id, goal.node_id, maximum_planning_seconds=5.)
                 clock = [1_000_000_000]
                 coordinator = planning_fixtures.PlanningCoordinator("task",
-                    planning_fixtures.PlanningCapabilities(ordinary_profile(), step_profile(), jump_profile(), (), None),
+                    planning_fixtures.PlanningCapabilities(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}), None),
                     planner_worker=_InlinePlanner(), route_admitter=planning_fixtures.RouteAdmitter(),
                     retry_ledger=planning_fixtures.RetryLedger("task"), clock_ns=lambda: clock[0],
                     snapshot_cells_per_step=100_000, planning_margin_cells=16 if large else 1)
@@ -318,9 +345,7 @@ class R27IdentityTests(unittest.TestCase):
         reset = runtime.reset(ResetRequestV0("reset", "episode-verified-runtime", "test", 1, 10_000_000_000))
         self.assertTrue(reset.succeeded, reset.failure)
         self.addCleanup(runtime.close)
-        profiles = NavigationSessionProfiles(
-            replace(ordinary_profile(), support_materials=frozenset({"minecraft:grass_block"})),
-            jump_profile(), step_profile(), air=(air_profile(MovementMode.JUMP_GAP),))
+        profiles = NavigationSessionProfiles(replace(ordinary_profile(), support_materials=frozenset({"minecraft:grass_block"})), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         worker = DeferredMotionWorker()
         session = NavigationSession("original", profiles, planner_worker=_InlinePlanner(),
                                     motion_worker=worker, clock_ns=lambda: clock[0])

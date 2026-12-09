@@ -36,7 +36,7 @@ class ClientBlockObservationV3Tests(unittest.TestCase):
             "mc2p/backends/runtime_overlays/mc121_surface/com/mc2p/surface/"
             "SurfaceSensor.java"
         )).read_text("utf-8")
-        self.assertIn("client.world.isChunkLoaded(position)", source)
+        self.assertIn("client.world.getChunkManager().isChunkLoaded", source)
         self.assertIn("position.getY() >= client.world.getBottomY()", source)
         self.assertIn("position.getY() < client.world.getTopY()", source)
 

@@ -1,24 +1,31 @@
 """Strict V3 wire decoding, independent of transport and the old ray envelope.
 
-The V2 module supplies only the unchanged self/inventory/GUI/entity grammars and
+The V2 module supplies only the shared self/inventory/GUI/entity grammars and
 JSON primitives. Neither its V2 envelope decoder nor ray parser is called here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from typing import Any
 
 from mc2p.backends import client_observation_payload as _v2
 from mc2p.backends.client_observation_payload import ClientObservationPayloadError
 from mc2p.contracts.common import ContractViolation, FieldValueV0, require_nonnegative_int
+from mc2p.backends.server_aggro_payload import decode_server_aggro_group
+from mc2p.contracts.server_aggro import (
+    ServerAggroObservationV1, ServerAggroReasonV1, usable_server_aggro,
+    validate_server_aggro_group,
+)
 from mc2p.contracts.observation_v2 import (
     ClientSampleTimingV2, GuiStateV2, InventoryStateV2, ObservationGroupV2, SelfStateV2,
 )
 from mc2p.contracts.observation_v3 import (
-    MAX_BLOCKS_V3, AabbV3, AirQueryResultV3, CollisionShapeV3, DamageEventV3,
+    MAX_BLOCKS_V3, AabbV3, AirQueryResultV3, CollisionShapeV3, DamageEventV3, HeardSoundV3,
+    VisibleAirCellsV3,
     ObservedBlockV3, ObservationSnapshotV3,
-    PerceptionStateV3, TargetingStateV3, TrackedEntityStateV3, validate_v3_groups,
+    PerceptionStateV3, PlayerNameplateV3, SelfBlockEventV3, TargetingStateV3, TrackedEntityStateV3,
+    validate_heard_sounds, validate_self_block_events, validate_v3_groups,
 )
 
 
@@ -44,12 +51,24 @@ class ClientObservationPayloadV3:
     tracked_entity: ObservationGroupV2[TrackedEntityStateV3]
     damage_events: tuple[DamageEventV3, ...]
     damage_events_dropped: int
+    observation_revision: int = 0
+    server_aggro: ServerAggroObservationV1 = field(default_factory=ServerAggroObservationV1.unsupported)
+    self_block_events: tuple[SelfBlockEventV3, ...] = field(
+        default=(), metadata={"omit_trace_default": True},
+    )
+    heard_sounds: tuple[HeardSoundV3, ...] = field(
+        default=(), metadata={"omit_trace_default": True},
+    )
+    heard_sounds_dropped: int = field(
+        default=0, metadata={"omit_trace_default": True},
+    )
     schema_version: str = field(default="mc2p.client_observation.v3", init=False)
 
     def __post_init__(self) -> None:
         require_nonnegative_int(self.generation_id, "generation id")
         if type(self.client_sample) is not ClientSampleTimingV2:
             raise ContractViolation("client sample must carry typed JVM-local timing")
+        validate_server_aggro_group(self.observation_revision, self.server_aggro, self.client_sample)
         validate_v3_groups(self.sample_world_tick, self.field_profile, self.self_state,
                            self.inventory, self.gui, self.perception, self.targeting,
                            self.tracked_entity)
@@ -64,6 +83,8 @@ class ClientObservationPayloadV3:
         require_nonnegative_int(
             self.damage_events_dropped, "dropped damage event count",
         )
+        validate_self_block_events(self.self_block_events)
+        validate_heard_sounds(self.heard_sounds, self.heard_sounds_dropped)
 
 
 def require_formal_surface_perception(
@@ -178,7 +199,8 @@ def _targeting(value: Any) -> TargetingStateV3:
 def _tracked_entity(value: Any) -> TrackedEntityStateV3:
     item = _v2._object(value, {"track_id", "entity_type", "relative_position", "relative_velocity",
         "relative_yaw_degrees", "pitch_degrees", "bounding_box_size", "pose", "is_on_ground",
-        "is_loaded", "is_dead", "health_points", "max_health_points"}, "tracked entity")
+        "is_loaded", "is_dead", "health_points", "max_health_points"}, "tracked entity",
+        optional=_v2._ENTITY_USE_AND_SWELL_FIELDS)
     return TrackedEntityStateV3(
         track_id=_v2._string(item["track_id"], "tracked entity id"),
         entity_type=_v2._string(item["entity_type"], "tracked entity type"),
@@ -193,6 +215,32 @@ def _tracked_entity(value: Any) -> TrackedEntityStateV3:
         is_dead=_v2._boolean(item["is_dead"], "tracked entity dead"),
         health_points=_v2._number(item["health_points"], "tracked entity health"),
         max_health_points=_v2._number(item["max_health_points"], "tracked entity max health"),
+        **_v2._entity_use_and_swell(item),
+    )
+
+
+def _self_block_event(value: Any) -> SelfBlockEventV3:
+    item = _v2._object(value, {"event_sequence_id", "movement_tick_id"}, "self block event")
+    movement_tick = item["movement_tick_id"]
+    return SelfBlockEventV3(
+        event_sequence_id=_v2._integer(item["event_sequence_id"], "self block event sequence"),
+        movement_tick_id=None if movement_tick is None else _v2._integer(
+            movement_tick, "self block event movement tick"),
+    )
+
+
+def _heard_sound(value: Any) -> HeardSoundV3:
+    event = _v2._object(value, {
+        "subtitle_key", "direction", "loudness", "heard_movement_tick",
+        "listener_yaw", "count",
+    }, "heard sound")
+    return HeardSoundV3(
+        subtitle_key=_v2._string(event["subtitle_key"], "sound subtitle key"),
+        direction=_v2._string(event["direction"], "sound direction"),
+        loudness=_v2._string(event["loudness"], "sound loudness"),
+        heard_movement_tick=_v2._integer(event["heard_movement_tick"], "heard movement tick"),
+        listener_yaw=_v2._number(event["listener_yaw"], "sound listener yaw"),
+        count=_v2._integer(event["count"], "sound count"),
     )
 
 
@@ -220,6 +268,18 @@ def _damage_event(value: Any) -> DamageEventV3:
     )
 
 
+def _player_nameplate(value: Any) -> PlayerNameplateV3:
+    item = _v2._object(value, {
+        "track_id", "entity_type", "display_name", "relative_position",
+    }, "player nameplate")
+    return PlayerNameplateV3(
+        _v2._string(item["track_id"], "nameplate track id"),
+        _v2._string(item["entity_type"], "nameplate entity type"),
+        _v2._string(item["display_name"], "nameplate display name"),
+        _v2._vec(item["relative_position"], "nameplate relative position"),
+    )
+
+
 def _perception(
     value: Any,
     block_cache: dict[object, ObservedBlockV3] | None = None,
@@ -230,10 +290,11 @@ def _perception(
         "truncated_entity_count", "sensor_profile_revision", "knowledge_model"}
     optional = {"visibility_rules_id", "entity_visibility_near_model",
         "entity_visibility_far_model", "air_query_results"}
+    capability = {"full_view_air", "visible_air_cells", "visible_player_nameplates"}
     if not isinstance(value, dict):
         item = _v2._object(value, keys, "perception")
     else:
-        item = _v2._object(value, keys | (optional & value.keys()), "perception")
+        item = _v2._object(value, keys | ((optional | capability) & value.keys()), "perception")
     revision = _v2._integer(item["sensor_profile_revision"], "sensor profile")
     if revision == 4 and not optional.issubset(item):
         raise ClientObservationPayloadError("surface profile requires visibility metadata")
@@ -252,12 +313,15 @@ def _perception(
     raw_blocks = _v2._array(item["blocks"], "blocks")
     raw_air_results = _v2._array(item.get("air_query_results", []), "air query results")
     raw_entities = _v2._array(item["visible_entities"], "visible entities")
-    if len(raw_blocks) > MAX_BLOCKS_V3 or len(raw_entities) > 64:
+    raw_nameplates = _v2._array(item.get("visible_player_nameplates", []), "visible player nameplates")
+    if len(raw_blocks) > MAX_BLOCKS_V3 or len(raw_entities) > 64 or len(raw_nameplates) > 64:
         raise ClientObservationPayloadError("observation collection budget exceeded")
     numbers = {key: _v2._number(item[key], key) for key in ("horizontal_fov_degrees", "vertical_fov_degrees",
         "max_block_distance", "body_expansion_blocks", "block_epsilon_blocks", "entity_max_distance",
         "entity_occlusion_epsilon_blocks")}
     return PerceptionStateV3(**numbers,
+        full_view_air=_v2._boolean(item.get("full_view_air", False), "full view air"),
+        visible_air_cells=_visible_air_cells(item.get("visible_air_cells")),
         ray_columns=_v2._integer(item["ray_columns"], "ray columns"),
         ray_rows=_v2._integer(item["ray_rows"], "ray rows"),
         sensor_profile_revision=revision,
@@ -268,8 +332,17 @@ def _perception(
         blocks=tuple(_cached_block(b, block_cache) for b in raw_blocks),
         air_query_results=tuple(_air_query_result(raw) for raw in raw_air_results),
         visible_entities=tuple(_v2._visible_entity(e, i) for i, e in enumerate(raw_entities)),
+        visible_player_nameplates=tuple(_player_nameplate(plate) for plate in raw_nameplates),
         entities_truncated=_v2._boolean(item["entities_truncated"], "entities truncated"),
         truncated_entity_count=_v2._integer(item["truncated_entity_count"], "truncated entity count"))
+
+
+def _visible_air_cells(raw: Any) -> VisibleAirCellsV3 | None:
+    if raw is None:
+        return None
+    value = _v2._object(raw, {"origin", "offsets"}, "compact visible air")
+    return VisibleAirCellsV3(_grid(value["origin"]),
+        tuple(_grid(offset) for offset in _v2._array(value["offsets"], "compact air offsets")))
 
 
 def _air_query_result(raw: Any) -> AirQueryResultV3:
@@ -302,14 +375,22 @@ keys/nonstandard constants before calling this entry. Lost wire syntax cannot
 be recovered from a dict. Every field is still checked and copied to typed values.
 """
     try:
+        revision_fields = {"observation_revision", "server_aggro"} if isinstance(value, dict) and (
+            "observation_revision" in value or "server_aggro" in value) else set()
         item = _v2._object(value, {"schema_version", "generation_id", "sample_world_tick", "client_sample",
             "self_state", "inventory", "gui", "perception", "field_profile", "targeting",
-            "tracked_entity", "damage_events", "damage_events_dropped"},
-            "V3 client payload")
+            "tracked_entity", "damage_events", "damage_events_dropped"} | revision_fields,
+            "V3 client payload", optional=frozenset({
+                "self_block_events", "heard_sounds", "heard_sounds_dropped",
+            }))
+        if revision_fields and (type(item["observation_revision"]) is not int or item["observation_revision"] != 1):
+            raise ClientObservationPayloadError("unsupported observation revision")
         if item["schema_version"] != "mc2p.client_observation.v3":
             raise ClientObservationPayloadError("invalid V3 client schema")
         timing = _v2._object(item["client_sample"], {"clock_id", "started_at_monotonic_ns", "completed_at_monotonic_ns"}, "client timing")
         return ClientObservationPayloadV3(
+            observation_revision=1 if revision_fields else 0,
+            server_aggro=decode_server_aggro_group(item["server_aggro"]) if revision_fields else ServerAggroObservationV1.unsupported(),
             generation_id=_v2._integer(item["generation_id"], "generation id"),
             sample_world_tick=_v2._integer(item["sample_world_tick"], "sample world tick"),
             client_sample=ClientSampleTimingV2(**timing),
@@ -330,7 +411,19 @@ be recovered from a dict. Every field is still checked and copied to typed value
             ),
             damage_events_dropped=_v2._integer(
                 item["damage_events_dropped"], "dropped damage events",
-            ))
+            ),
+            self_block_events=tuple(
+                _self_block_event(event)
+                for event in _v2._array(item.get("self_block_events", []), "self block events")
+            ),
+            heard_sounds=tuple(
+                _heard_sound(event)
+                for event in _v2._array(item.get("heard_sounds", []), "heard sounds")
+            ),
+            heard_sounds_dropped=_v2._integer(
+                item.get("heard_sounds_dropped", 0), "dropped heard sounds",
+            ),
+        )
     except ClientObservationPayloadError:
         raise
     except (ContractViolation, ValueError, TypeError, OverflowError, RecursionError) as error:
@@ -358,7 +451,8 @@ def decode_client_observation_payload_v3(payload: bytes) -> ClientObservationPay
 def snapshot_v3_from_payload(decoded: ClientObservationPayloadV3, *, episode_id: str,
         request_sequence_id: int | None, request_started_at_monotonic_ns: int,
         received_at_monotonic_ns: int, controller_clock_id: str, source_backend: str,
-        privileged_fields_present: tuple[str, ...] = ()) -> ObservationSnapshotV3:
+        privileged_fields_present: tuple[str, ...] = (),
+        client_sample_after_request: bool = False) -> ObservationSnapshotV3:
     """Bind a validated client sample to controller-owned identity and time."""
     if type(decoded) is not ClientObservationPayloadV3:
         raise ContractViolation("V3 projection requires exact ClientObservationPayloadV3")
@@ -370,7 +464,13 @@ def snapshot_v3_from_payload(decoded: ClientObservationPayloadV3, *, episode_id:
         else:
             value = getattr(own, name)
             projected[name] = FieldValueV0.valid(float(value) if name == "food_points" else value)
-    return ObservationSnapshotV3(**projected, episode_id=episode_id, sequence_id=decoded.generation_id,
+    group = decoded.server_aggro
+    if type(client_sample_after_request) is not bool:
+        raise ContractViolation("sample causality must be explicit")
+    if group.value is not None and not client_sample_after_request:
+        group = ServerAggroObservationV1.missing(ServerAggroReasonV1.AGE_UNBOUNDED, group.metadata)
+    snapshot = ObservationSnapshotV3(**projected, episode_id=episode_id, sequence_id=decoded.generation_id,
+        observation_revision=decoded.observation_revision, server_aggro=group,
         request_sequence_id=request_sequence_id, request_started_at_monotonic_ns=request_started_at_monotonic_ns,
         received_at_monotonic_ns=received_at_monotonic_ns, controller_clock_id=controller_clock_id,
         client_sample=decoded.client_sample, world_time_ticks=FieldValueV0.valid(decoded.sample_world_tick),
@@ -378,5 +478,10 @@ def snapshot_v3_from_payload(decoded: ClientObservationPayloadV3, *, episode_id:
         targeting=decoded.targeting, tracked_entity=decoded.tracked_entity,
         damage_events=decoded.damage_events,
         damage_events_dropped=decoded.damage_events_dropped,
+        self_block_events=decoded.self_block_events,
+        heard_sounds=decoded.heard_sounds,
+        heard_sounds_dropped=decoded.heard_sounds_dropped,
         field_profile=decoded.field_profile, source_backend=source_backend,
         privileged_fields_present=privileged_fields_present)
+    checked = usable_server_aggro(snapshot, received_at_monotonic_ns)
+    return snapshot if checked is group else replace(snapshot, server_aggro=checked)

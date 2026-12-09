@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import StrEnum
-from uuid import uuid4
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation
@@ -17,28 +16,19 @@ from mc2p.motion_nav.body_control import (
 from mc2p.motion_nav.probe_body_controller import ProbeBodyController, ProbeOutcome
 from mc2p.motion_nav.route_body_controller import RouteAdvance, RouteControl
 from mc2p.motion_nav.action_route_executor import ActionRouteDecision, ActionRouteState
+from mc2p.motion_nav.action_route import WalkSegment
+from mc2p.motion_nav.actions.registry import action_spec
+from mc2p.motion_nav.actions.walk import is_ordinary_walk_segment
+from mc2p.motion_nav.fixed_route import FixedRouteConfig
 from mc2p.motion_nav.landing_edge_probe import LandingEdgeProbeState
 from mc2p.motion_nav.online_motion import (
-    InputApplicationLedger, InputApplicationStatus, InputResponsibilityDisposition,
+    GroundHandoffAnchor, InputApplicationLedger, InputApplicationStatus,
+    InputResponsibilityDisposition,
     StateAnchor, assess_input_responsibility,
-    input_application_has_finished, project_movement_command,
-)
-from mc2p.contracts.motion_activation import (
-    ActivationRejectReason, ActivationResult, ActivationStatus,
-    PreparedActivationTransaction, StreamActivationBinding,
-    PreparedActivationAcceptance, PreparedActivationDelivery, FirstStreamApplication,
-    StreamApplicationResult, StreamApplicationStatus, StreamApplicationReason,
-    PreparedStreamDispatch, IncumbentFallbackDispatch,
-)
-from mc2p.motion_nav.prepared_motion import (
-    PreparedActionHandoff, PreparedHandoffApproval, PreparedHandoffRejectReason,
-    PreparedHandoffStatus, PreparedQueryStatus,
-    ProofUse, ProofConsumerIdentity, ProofActionExitEvidence,
-    ProofSupervisorReleaseEvidence, ProofReleaseEvidence, ReferenceStatus, ReferenceRejectReason,
 )
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
 from mc2p.motion_nav.async_work import AsyncComputationScope
-from mc2p.motion_nav.safe_ground_control import verified_ground_rollout
+from mc2p.motion_nav.safety import evaluate_body_release
 from mc2p.motion_nav.route_validation import (
     ActiveRouteValidation,
     ActiveRouteValidationDisposition,
@@ -56,46 +46,6 @@ _TERMINAL_DECISIONS = frozenset({
 _REJECTED_CANDIDATE_STATES = _TERMINAL_DECISIONS - {
     ActionRouteState.COMPLETE, ActionRouteState.CANCELLED,
 }
-
-
-def prepare_action_activation(control: RouteControl, approval: PreparedHandoffApproval,
-                              binding: StreamActivationBinding) -> PreparedActivationTransaction | ActivationResult:
-    """Bind an existing permission to actual Runtime facts, without committing."""
-    if type(control) is not RouteControl or type(binding) is not StreamActivationBinding:
-        raise ContractViolation("action activation preparation requires typed control and binding")
-    supervisor = control.executor._prepared_handoff_supervisor
-    if (type(supervisor) is not ExecutionSupervisor
-            or not ExecutionSupervisor.prepared_approval_is_current(supervisor, approval, control=control)):
-        return ActivationResult._from_native_references(
-            ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-    first = control.prepared_action_proposal(approval)
-    mismatch = ActivationStatus.ACTIVATION_MISMATCH
-    if first is None:
-        return ActivationResult._from_native_references(mismatch, ActivationRejectReason.HANDOFF)
-    if binding.generation_id != first.generation_id:
-        return ActivationResult._from_native_references(ActivationStatus.STALE_GENERATION, ActivationRejectReason.GENERATION)
-    for name, reason in (("proof_token", ActivationRejectReason.PROOF), ("owner_id", ActivationRejectReason.OWNER),
-                         ("ledger_id", ActivationRejectReason.LEDGER), ("world_session_id", ActivationRejectReason.WORLD_SESSION)):
-        if getattr(binding, name) != getattr(first, name):
-            return ActivationResult._from_native_references(mismatch, reason)
-    proposal = approval.proposal
-    if binding.requested_window != first.requested_window or binding.submitted_movement_tick != proposal.entry_state.movement_tick_id:
-        return ActivationResult._from_native_references(mismatch, ActivationRejectReason.WINDOW)
-    handle = control.executor._prepared_handle(proposal.new_action_index)
-    yaw = proposal.entry_state.yaw_radians + math.radians(binding.compound_action.look.yaw_delta_degrees)
-    projected = project_movement_command(proposal.entry_state, binding.compound_action.movement,
-                                         movement_yaw_radians=yaw)
-    if (binding.compound_action.valid_for_ticks != 1 or handle is None
-            or projected.tick_input != handle.hot_view.inputs[0]):
-        return ActivationResult._from_native_references(mismatch, ActivationRejectReason.MOVEMENT)
-    controller = control.executor._controller
-    old_action = (controller.cached_incumbent_fallback(binding.compound_action)
-                  if getattr(controller, "committed_execution", False) else proposal.current_command)
-    if getattr(controller, "committed_execution", False) and old_action is None:
-        return ActivationResult._from_native_references(mismatch, ActivationRejectReason.HANDOFF)
-    return PreparedActivationTransaction._from_native_references(
-        transaction_token="transaction-" + uuid4().hex, binding=binding, old_action=old_action,
-        new_action=binding.compound_action, permission_token=approval.approval_token, handoff_token=proposal.handoff_token)
 
 
 class BodySelectionKind(StrEnum):
@@ -120,6 +70,7 @@ class BodyRouteValidation:
     observation_sequence_id: int
     incumbent: ActiveRouteValidation | None
     pending: ActiveRouteValidation | None
+    pending_optional: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +90,9 @@ class BodyFrameResult:
 class ExecutionSupervisor:
     """Own the active acquisition while an admitted route remains queued."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, route_admitter=None, rolling_guard=None) -> None:
+        self._refinement_admitter = route_admitter
+        self._rolling_guard = rolling_guard
         self._probe: ProbeBodyController | None = None
         self._last_handoff: HandoffEvidence | None = None
         self._last_handoff_controller: BodyController | None = None
@@ -149,305 +102,29 @@ class ExecutionSupervisor:
         self._pending_route_input_floor = 0
         self._support_fraction: float | None = None
         self._async_history = deque(maxlen=64)
-        self._prepared_approval: PreparedHandoffApproval | None = None
-        self._prepared_approval_control: RouteControl | None = None
-        self._prepared_approval_frame: NavigationFrame | None = None
+        self._selected_route_input: tuple[RouteControl, int, int | None, BodyControlPhase | None] | None = None
+        self._last_offer_diagnostic: dict | None = None
 
-    def prepared_approval_is_current(self, approval: PreparedHandoffApproval,
-                                     *, control: RouteControl | None = None) -> bool:
-        """Check this caller's control against the one permission issued here."""
-        if (type(approval) is not PreparedHandoffApproval or approval is not self._prepared_approval
-                or type(control) is not RouteControl or control is not self._prepared_approval_control
-                or self._route is not control
-                or self._probe is not None and self._probe.probe.owned):
-            return False
-        proposal = approval.proposal
-        if (proposal.owner_id != control.owner_id or proposal.route_id != control.route.route_id
-                or proposal.route_revision != control.route.route_revision
-                or proposal.world_session_id != control.route.world_session
-                or proposal.old_action_index != control.action_index):
-            return False
-        executor = control.executor
-        if executor._prepared_handoff_supervisor is not self:
-            return False
-        anchor, frame, ledger = executor.preparation_anchor, executor._last_prepared_frame, executor.preparation_ledger
-        return (anchor is not None and frame is not None and ledger is not None
-                and ledger.latest_movement_tick_id == approval.proposal.entry_state.movement_tick_id
-                and executor.stage_prepared_action(frame, anchor) == approval.proposal)
-
-    def approve_action_handoff(self, control: RouteControl, proposal: PreparedActionHandoff,
-                               frame: NavigationFrame, ledger: InputApplicationLedger) -> PreparedHandoffApproval:
-        """Compare real owner/entry/command facts; permission acquires no body use."""
-        if (type(control) is not RouteControl or type(proposal) is not PreparedActionHandoff
-                or type(frame) is not NavigationFrame or type(ledger) is not InputApplicationLedger):
-            raise ContractViolation("prepared handoff approval requires typed current facts")
-        reason = None
-        if (self._route is not control or self._probe is not None and self._probe.probe.owned
-                or control.executor._prepared_handoff_supervisor is not None
-                    and control.executor._prepared_handoff_supervisor is not self
-                or proposal.owner_id != control.owner_id or proposal.route_id != control.route.route_id
-                or proposal.route_revision != control.route.route_revision
-                or proposal.old_action_index != control.action_index):
-            reason = PreparedHandoffRejectReason.OWNER
-        elif not proposal.boundary_reached:
-            reason = PreparedHandoffRejectReason.BOUNDARY
-        elif ledger is not control.executor.preparation_ledger or ledger.latest_movement_tick_id != proposal.entry_state.movement_tick_id:
-            reason = PreparedHandoffRejectReason.LEDGER
-        elif proposal.entry_result is not PreparedQueryStatus.READY_MATCH:
-            reason = (PreparedHandoffRejectReason.TIMING if proposal.entry_result in {
-                PreparedQueryStatus.OVERDUE, PreparedQueryStatus.TIMING_MISMATCH} else PreparedHandoffRejectReason.ENTRY)
-        else:
-            anchor = control.executor.preparation_anchor
-            fresh = None if anchor is None else control.executor.stage_prepared_action(frame, anchor)
-            if fresh != proposal:
-                reason = PreparedHandoffRejectReason.ENTRY
-            elif any(
-                    not input_application_has_finished(
-                        record, by_tick=proposal.entry_state.movement_tick_id,
-                    )
-                    and not (
-                        proposal.current_command is record.action
-                        and proposal.permitted_window is not None
-                        and proposal.permitted_window.earliest_start_tick
-                            == proposal.permitted_window.latest_start_tick
-                        and ledger.prearmed_default_can_be_replaced(
-                            record,
-                            at_tick=proposal.permitted_window.earliest_start_tick,
-                        )
-                    )
-                    for record in proposal.conflicting_commands):
-                reason = PreparedHandoffRejectReason.COMMANDS
-        if reason is not None:
-            return PreparedHandoffApproval(PreparedHandoffStatus.REJECTED, proposal, reason=reason)
-        approval = PreparedHandoffApproval(PreparedHandoffStatus.APPROVED, proposal, "approval-" + uuid4().hex)
-        self._prepared_approval = approval
-        self._prepared_approval_control = control
-        self._prepared_approval_frame = frame
-        # No predicate-binding API: the actual issuer lends its own identity
-        # only after it has stored this exact permission for this body owner.
-        control.executor._prepared_handoff_supervisor = self
-        return approval
-
-    def prepare_action_activation(self, control: RouteControl, approval: PreparedHandoffApproval,
-                                  binding: StreamActivationBinding) -> PreparedActivationTransaction | ActivationResult:
-        if self._route is not control:
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.OWNER)
-        if not ExecutionSupervisor.prepared_approval_is_current(self, approval, control=control):
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        return prepare_action_activation(control, approval, binding)
-
-    def prepare_activation(self, binding: StreamActivationBinding):
-        control, approval = self._prepared_approval_control, self._prepared_approval
-        if control is None or approval is None:
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        return self.prepare_action_activation(control, approval, binding)
-
-    def incumbent_fallback(self, action, observation, ledger):
-        control = self._route
-        if control is None or self._probe is not None and self._probe.probe.owned:
-            return None
-        executor = control.executor
-        controller = executor._controller
-        anchor, frame = executor.preparation_anchor, executor._last_prepared_frame
-        own = None if observation is None else observation.self_state.value
-        if (not getattr(controller, "committed_execution", False)
-                or ledger is not executor.preparation_ledger
-                or anchor is None or frame is None or own is None
-                or observation.sequence_id != anchor.observation_sequence_id
-                or own.movement_tick_id != anchor.movement_tick_id
-                or observation.episode_id != action.episode_id
-                or frame.world._owner is None):
-            return None
-        from mc2p.motion_nav.world_snapshot import DependencyStatus
-        if frame.world._owner.dependency_changes(
-                controller._candidate.proof.world_dependency_versions).status is not DependencyStatus.UNCHANGED:
-            return None
-        return controller.incumbent_fallback(action, anchor, ledger,
-            owner_id=control.owner_id, changed_cells=frame.changed_cells)
-
-    def register_incumbent_fallback(self, fallback, ledger):
-        control = self._route
-        if (type(fallback) is not IncumbentFallbackDispatch or control is None
-                or fallback.owner_id != control.owner_id
-                or fallback.controller is not control.executor._controller
-                or ledger is not control.executor.preparation_ledger
-                or fallback is not fallback.controller._runtime_fallback
-                or fallback.controller._pending is not None):
-            return False
-        control.executor.register_verified_submission(fallback.command_index,
-            control_sequence=fallback.action.request_sequence_id,
-            requested_movement_tick=fallback.window.earliest_tick,
-            requested_latest_movement_tick=fallback.window.latest_tick)
-        control.executor.clear_pending_action_boundary()
-        fields = None if control.coordinator is None else control.coordinator._prepared_fields
-        if fields is not None:
-            control.coordinator._abandon_prepared_successor(fields, "runtime_selected_incumbent_fallback")
-        return True
-
-    def _activation_is_current(self, transaction: PreparedActivationTransaction) -> bool:
-        control, approval = self._prepared_approval_control, self._prepared_approval
-        if (type(transaction) is not PreparedActivationTransaction or approval is None or control is None
-                or not self.prepared_approval_is_current(approval, control=control)
-                or transaction.permission_token != approval.approval_token
-                or transaction.handoff_token != approval.proposal.handoff_token):
-            return False
-        checked = self.prepare_action_activation(control, approval, transaction.binding)
-        return (type(checked) is PreparedActivationTransaction
-                and checked.old_action == transaction.old_action
-                and checked.new_action is transaction.new_action)
-
-    def accept_activation(self, transaction: PreparedActivationTransaction):
-        if not self._activation_is_current(transaction):
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        control, proposal = self._prepared_approval_control, self._prepared_approval.proposal
-        registry = control.activation_registry
-        handle = control.executor._prepared_handle(proposal.new_action_index)
-        if registry is None or handle is None:
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.PROOF)
-        if not self._refresh_activation_observation(control, handle):
-            return ActivationResult._from_native_references(ActivationStatus.STALE_GENERATION, ActivationRejectReason.GENERATION)
-        binding = transaction.binding
-        handoff = HandoffEvidence(control.owner_id, control.executor.preparation_anchor.session,
-            HandoffDisposition.TRANSFERABLE, proposal.observation_sequence_id,
-            binding.submitted_movement_tick, binding.compound_action.movement, "prepared_action_selected",
-            control.owner_id, binding.first_control_sequence, proposal.route_revision, proposal.new_action_index)
-        accepted = registry.accept_activation(handle, transaction, handoff)
-        if (type(accepted) is PreparedActivationAcceptance and not self._activation_is_current(transaction)):
-            registry.abort_activation(accepted)
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        return accepted
-
-    @staticmethod
-    def _refresh_activation_observation(control, handle):
-        executor, coordinator = control.executor, control.coordinator
-        anchor, ledger, frame = executor.preparation_anchor, executor.preparation_ledger, executor._last_prepared_frame
-        if coordinator is None or anchor is None or ledger is None or frame is None or frame.world._owner is None:
-            return False
-        versions = frame.world._owner.dependency_versions(tuple(position for position, _ in handle.dependency_versions))
-        remaining = max(0., coordinator.damage_budget.maximum_expected_damage_points
-                        - executor.completed_movement_damage_points)
-        return control.activation_registry.refresh_activation_observation(handle,
-            scope=coordinator.computation_scope, state=anchor.physics_state, dependency_versions=versions,
-            ledger_id=ledger.ledger_identity, damage_remaining=remaining)
-
-    def deliver_activation(self, transaction: PreparedActivationTransaction, accepted: PreparedActivationAcceptance):
-        control = self._prepared_approval_control
-        if not self._activation_is_current(transaction):
-            if control is not None and control.activation_registry is not None:
-                control.activation_registry.abort_activation(accepted)
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        handle = control.executor._prepared_handle(self._prepared_approval.proposal.new_action_index)
-        delivered = control.executor.deliver_prepared_activation(handle, transaction, accepted)
-        if type(delivered) is ActivationResult:
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-        return delivered
-
-    def commit_activation(self, transaction: PreparedActivationTransaction, accepted: PreparedActivationAcceptance,
-                          delivered: PreparedActivationDelivery) -> ActivationResult:
-        control = self._prepared_approval_control
-        if not self._activation_is_current(transaction):
-            if control is not None and control.activation_registry is not None:
-                control.activation_registry.abort_activation(accepted)
-                control.executor.abort_prepared_activation()
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        handle = control.executor._prepared_handle(self._prepared_approval.proposal.new_action_index)
-        if handle is None or not self._refresh_activation_observation(control, handle):
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-            return ActivationResult._from_native_references(ActivationStatus.STALE_GENERATION, ActivationRejectReason.GENERATION)
-        frame = self._prepared_approval_frame
-        if (type(frame) is not NavigationFrame
-                or frame.body.sequence_id
-                    != self._prepared_approval.proposal.observation_sequence_id):
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-            return ActivationResult._from_native_references(
-                ActivationStatus.ACTIVATION_MISMATCH,
-                ActivationRejectReason.HANDOFF,
-            )
-        commit = control.prepare_prepared_activation_commit(
-            delivered,
-            frame=frame,
-            observation_sequence_id=(
-                self._prepared_approval.proposal.observation_sequence_id
-            ),
-        )
-        if type(commit) is ActivationResult:
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-            return commit
-        result = control.activation_registry.commit_activation(
-            accepted, delivered, action_commit=commit,
-        )
-        if result.status is not ActivationStatus.ACTIVATED:
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-        else:
-            commit.finalize()
-        return result
+    def record_selected_route_input(
+        self, control: RouteControl, action_index: int, *,
+        control_sequence: int | None = None,
+        body_phase: BodyControlPhase | None = None,
+    ) -> None:
+        """Record an actual Runtime selection, never a prepared proposal."""
+        if control is not self._route and control is not self._pending_route:
+            raise ContractViolation("selected route input belongs to another owner")
+        self._selected_route_input = (control, action_index, control_sequence, body_phase)
 
     @property
-    def active_activation(self):
-        control = self._route
-        controller = None if control is None else control.executor.prepared_controller
-        return None if controller is None else controller.stream_tracker.activation_binding
+    def last_offer_diagnostic(self) -> dict | None:
+        """Last responsibility gate result; never consulted for control."""
+        return self._last_offer_diagnostic
 
-    @property
-    def next_command_index(self) -> int:
-        control = self._route
-        controller = None if control is None else control.executor.prepared_controller
-        return 0 if controller is None else controller._command_index
-
-    def record_application(self, application: FirstStreamApplication) -> StreamApplicationResult:
-        control = self._route
-        controller = None if control is None else control.executor.prepared_controller
-        ledger = None if control is None else control.executor.preparation_ledger
-        fact = None if ledger is None else ledger.stream_command(application.control_sequence)
-        if (controller is None or fact is None
-                or fact.generation_id != application.generation_id
-                or controller.prepared_handle.generation_id != application.generation_id):
-            return StreamApplicationResult._from_native_references(StreamApplicationStatus.REJECTED, reason=StreamApplicationReason.GENERATION)
-        record = ledger.record(application.control_sequence)
-        sample = next((sample for sample in record.samples if sample.movement_tick_id == application.effect_tick), None)
-        movement = application.movement
-        if (record.status not in {InputApplicationStatus.APPLIED, InputApplicationStatus.APPLIED_OUTSIDE_WINDOW}
-                or sample is None or sample.state not in {"leased", "neutral"}
-                or (sample.forward, sample.strafe, sample.jump, sample.sneak, sample.sprint)
-                != (movement.forward, movement.strafe, movement.jump, movement.sneak, movement.sprint)):
-            return controller.record_missing_application(command_index=fact.command_index)
-        return controller.record_application(application, command_index=fact.command_index)
-
-    def record_missing_application(self, *, command_index: int):
-        controller = None if self._route is None else self._route.executor.prepared_controller
-        return None if controller is None else controller.record_missing_application(command_index=command_index)
-
-    def abort_activation(self, accepted):
-        control = self._prepared_approval_control
-        if control is not None and control.activation_registry is not None:
-            control.activation_registry.abort_activation(accepted)
-            control.executor.abort_prepared_activation()
-
-    def record_command(self, action):
-        """Associate the next actual command with the already executing proof."""
-        control = self._route
-        controller = None if control is None else control.executor.prepared_controller
-        if controller is None or controller.state.value != "running":
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.HANDOFF)
-        handle, tracker, index = controller.prepared_handle, controller.stream_tracker, controller._command_index
-        if tracker.start_branch is None or index >= len(handle.hot_view.commands):
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.WINDOW)
-        ledger = control.executor.preparation_ledger
-        command = handle.hot_view.commands[index]
-        if (ledger is None or ledger.ledger_identity != handle.hot_view.ledger_id
-                or ledger.latest_movement_tick_id + 1 != tracker.expected_effect_tick(index)
-                or action.movement != command.movement or action.valid_for_ticks != 1):
-            return ActivationResult._from_native_references(ActivationStatus.ACTIVATION_MISMATCH, ActivationRejectReason.MOVEMENT)
-        result = control.activation_registry.record_command(handle, command_index=index, action=action)
-        from mc2p.motion_nav.prepared_motion import ReferenceStatus
-        return ActivationResult._from_native_references(
-            ActivationStatus.ACTIVATED if result.status is ReferenceStatus.RETAINED else ActivationStatus.ACTIVATION_MISMATCH,
-            None if result.status is ReferenceStatus.RETAINED else ActivationRejectReason.PROOF)
+    def route_has_selected_input(self, control: RouteControl, action_index: int | None) -> bool:
+        selected = self._selected_route_input
+        return (action_index is not None and selected is not None
+                and (control is self._route or control is self._pending_route)
+                and selected[0] is control and selected[1] == action_index)
 
     @property
     def async_work_diagnostics(self):
@@ -457,6 +134,8 @@ class ExecutionSupervisor:
         return tuple(self._async_history) + current
 
     def _retire_control_work(self, control, cause) -> None:
+        if self._selected_route_input is not None and self._selected_route_input[0] is control:
+            self._selected_route_input = None
         control.request_stop(cause)
         if control.coordinator is not None:
             self._async_history.append(control.coordinator.async_diagnostics)
@@ -519,7 +198,9 @@ class ExecutionSupervisor:
         allow_grounded_reprepare: bool = False,
         result_poll_sequence: int | None = None,
         current_scope: AsyncComputationScope | None = None,
+        remaining_damage_points: float | None = None,
     ) -> BodyFrameAdvance:
+        self._offer_rolling_refinement(frame, ledger, anchor, current_scope)
         validation = self._validate_routes(frame)
         control = self.route
         if control is None:
@@ -535,8 +216,18 @@ class ExecutionSupervisor:
                                      and not self.has_pending_route),
             result_poll_sequence=result_poll_sequence,
             current_scope=current_scope,
+            remaining_damage_points=remaining_damage_points,
         )
+        if control is self._route and control.refinement is not None:
+            if self._rolling_guard is not None and not self._rolling_guard(control.route, frame, False):
+                control.refinement.retire("task_or_planning_changed")
+            else:
+                control.refinement.advance(frame, advance.decision, current_scope,
+                    physics_state=None if anchor is None else anchor.physics_state)
         progress = advance.progress_validation
+        if (control is self._route
+                and self.route_has_selected_input(control, control.action_index)):
+            control.retire_replaced_admission_proof(advance)
         if (progress is not None
                 and progress.disposition
                     is ActiveRouteValidationDisposition.STOP):
@@ -548,6 +239,7 @@ class ExecutionSupervisor:
                 self._pending_route_input_floor = 0
                 validation = BodyRouteValidation(
                     frame.body.sequence_id, validation.incumbent, progress,
+                    control.route.refinement_parent_id is not None,
                 )
                 return self._advance_incumbent_prefix(
                     advance, frame, ledger, anchor,
@@ -556,14 +248,16 @@ class ExecutionSupervisor:
                     ),
                     result_poll_sequence=result_poll_sequence,
                     current_scope=current_scope,
+                    remaining_damage_points=remaining_damage_points,
                     route_validation=validation,
                 )
             control.request_stop(StopCause.DEPENDENCY_CHANGED)
-            advance = control.stop_protection(advance, frame, anchor)
+            advance = control.stop_protection(advance, frame, anchor, input_ledger=ledger,
+                                              remaining_damage_points=remaining_damage_points)
             validation = BodyRouteValidation(
                 frame.body.sequence_id, progress, validation.pending,
             )
-        if self._pending_route is None or advance.decision.submit_input:
+        if self._pending_route is None:
             return BodyFrameAdvance(advance, route_validation=validation)
         if advance.decision.state in _REJECTED_CANDIDATE_STATES:
             self.discard_pending_route()
@@ -572,13 +266,75 @@ class ExecutionSupervisor:
             return BodyFrameAdvance(
                 advance, advance, advance, validation,
             )
+        if advance.decision.submit_input:
+            return BodyFrameAdvance(advance, route_validation=validation)
         return self._advance_incumbent_prefix(
             advance, frame, ledger, anchor,
             conditioned_yaw_delta_degrees=conditioned_yaw_delta_degrees,
             result_poll_sequence=result_poll_sequence,
             current_scope=current_scope,
+            remaining_damage_points=remaining_damage_points,
             route_validation=validation,
         )
+
+    def _offer_rolling_refinement(self, frame, ledger, anchor, current_scope):
+        incumbent = self._route
+        if (incumbent is None or incumbent.refinement is None
+                or self._pending_route is not None or self._refinement_admitter is None):
+            return
+        work = incumbent.refinement
+        if self._rolling_guard is not None and not self._rolling_guard(incumbent.route, frame, False):
+            work.retire("task_or_planning_changed")
+            return
+        if not work.can_offer(frame, current_scope):
+            return
+        changed = frame.world.changes_since(work.ready.geometry_revision)
+        if changed is None:
+            work.retire("change_history_unavailable")
+            return
+        admitted = self._refinement_admitter.admit_surface(
+            work.ready, frame, expected_request_id=incumbent.route.source_request_id,
+            goal_id=incumbent.route.goal_id, goal_revision=incumbent.route.goal_revision,
+            changed_cells=tuple(changed), connection_fallback_allowed=True,
+            refinement_revision=incumbent.route.route_revision+1,
+            refinement_cursor=work.next_cursor, refinement_parent_id=incumbent.route.route_id)
+        if admitted.route is None:
+            work.retire("admission_rejected")
+            return
+        remaining = incumbent.executor.remaining_ground_length(frame)
+        if (remaining is None
+                or admitted.route.fixed_route_length_blocks + .05 >= remaining):
+            work.retire("no_remaining_saving")
+            return
+        first = admitted.route.action_route.actions[0]
+        points = action_spec(first).following_fixed_route(first).points
+        x, _, z = frame.body.position
+        vx, _, vz = frame.body.velocity_blocks_per_second
+        target = next((p for p in points[1:]
+                       if math.hypot(p.x-x, p.z-z) > 1.e-9), None)
+        if (target is not None
+                and math.hypot(vx, vz) > FixedRouteConfig().stopped_speed_blocks_per_second
+                and vx*(target.x-x) + vz*(target.z-z) < 0.):
+            work.retire("reverse_connection")
+            return
+        if self._rolling_guard is not None and not self._rolling_guard(admitted.route, frame, True):
+            work.retire("risk_rejected")
+            return
+        from mc2p.motion_nav.action_route_executor import ActionRouteExecutor
+        executor = ActionRouteExecutor(incumbent.executor.ground_profile,
+            incumbent.executor.action_profiles, incumbent.executor.ground_modes,
+            goal_motion_sprint_state=incumbent.executor.goal_motion_sprint_state,
+            goal_motion=(incumbent.executor.goal_motion
+                         if admitted.route.goal_state == incumbent.route.goal_state
+                         and admitted.route.goal_revision == incumbent.route.goal_revision
+                         else None))
+        executor.start(admitted.route.action_route, frame)
+        successor = RouteControl(admitted.route, executor)
+        if self.offer_route(successor, frame, ledger, anchor):
+            work.retire("offered")
+        else:
+            work.retire("handoff_unavailable")
+            successor.request_stop(StopCause.ROUTE_REPLACED)
 
     def _validate_routes(self, frame: NavigationFrame) -> BodyRouteValidation:
         """Validate incumbent then pending under one per-frame query budget."""
@@ -603,13 +359,15 @@ class ExecutionSupervisor:
                 "ground_profile": getattr(
                     control.executor, "ground_profile", None,
                 ),
+                "ground_modes": getattr(control.executor, "ground_modes", None),
                 "action_index": control.action_index,
                 "expected_identity": control.validation_identity,
             }
-            if frame.changed_cells:
+            changes = control.changes_since_admission(frame)
+            if changes:
                 kwargs.update(query_cache=cache, budget=budget)
             return control.tracker.validate(
-                frame.world, frame.changed_cells, **kwargs,
+                frame.world, changes, **kwargs,
             )
 
         incumbent = validate(incumbent_control)
@@ -617,7 +375,10 @@ class ExecutionSupervisor:
                 and incumbent.disposition
                     is ActiveRouteValidationDisposition.STOP):
             assert incumbent_control is not None
-            incumbent_control.request_stop(StopCause.DEPENDENCY_CHANGED)
+            incumbent_control.request_stop(
+                StopCause.DEPENDENCY_CHANGED,
+                current_action_affected=incumbent.current_action_affected,
+            )
         pending = validate(pending_control)
         if (pending is not None
                 and pending.disposition
@@ -630,6 +391,7 @@ class ExecutionSupervisor:
             self._pending_route_input_floor = 0
         return BodyRouteValidation(
             frame.body.sequence_id, incumbent, pending,
+            pending_control is not None and pending_control.route.refinement_parent_id is not None,
         )
 
     def continue_rejected_candidate(
@@ -639,6 +401,7 @@ class ExecutionSupervisor:
         conditioned_yaw_delta_degrees: float | None = None,
         result_poll_sequence: int | None = None,
         current_scope: AsyncComputationScope | None = None,
+        remaining_damage_points: float | None = None,
     ) -> BodyFrameAdvance:
         """Resume only after Session routes the typed candidate rejection."""
         if (advance.rejected_candidate is None
@@ -651,6 +414,7 @@ class ExecutionSupervisor:
             conditioned_yaw_delta_degrees=conditioned_yaw_delta_degrees,
             result_poll_sequence=result_poll_sequence,
             current_scope=current_scope,
+            remaining_damage_points=remaining_damage_points,
             rejected=advance.rejected_candidate,
             route_validation=advance.route_validation,
         )
@@ -663,6 +427,7 @@ class ExecutionSupervisor:
         result_poll_sequence: int | None,
         rejected: RouteAdvance | None = None,
         current_scope: AsyncComputationScope | None = None,
+        remaining_damage_points: float | None = None,
         route_validation: BodyRouteValidation | None = None,
     ) -> BodyFrameAdvance:
         incumbent = self._route
@@ -674,13 +439,17 @@ class ExecutionSupervisor:
             allow_grounded_reprepare=False,
             result_poll_sequence=result_poll_sequence,
             current_scope=current_scope,
+            remaining_damage_points=remaining_damage_points,
         )
         progress = prefix.progress_validation
+        if self.route_has_selected_input(incumbent, incumbent.action_index):
+            incumbent.retire_replaced_admission_proof(prefix)
         if (progress is not None
                 and progress.disposition
                     is ActiveRouteValidationDisposition.STOP):
             incumbent.request_stop(StopCause.DEPENDENCY_CHANGED)
-            prefix = incumbent.stop_protection(prefix, frame, anchor)
+            prefix = incumbent.stop_protection(prefix, frame, anchor, input_ledger=ledger,
+                                                remaining_damage_points=remaining_damage_points)
             route_validation = BodyRouteValidation(
                 frame.body.sequence_id,
                 progress,
@@ -738,17 +507,20 @@ class ExecutionSupervisor:
         ledger: InputApplicationLedger | None,
         anchor: StateAnchor | None, *,
         current_scope: AsyncComputationScope | None = None,
+        remaining_damage_points: float | None = None,
     ) -> BodyFrameAdvance:
         """Keep the real incumbent after Session accepts the ending request."""
         incumbent = self._route
         if incumbent is None:
             raise ContractViolation("stop protection requires a retained incumbent")
         if incumbent is advance.route_advance.control:
-            protected = incumbent.stop_protection(advance.route_advance, frame, anchor)
+            protected = incumbent.stop_protection(advance.route_advance, frame, anchor, input_ledger=ledger,
+                                                  remaining_damage_points=remaining_damage_points)
         else:
             # A refused pending route never owned input.  Its predecessor was
             # not advanced this frame and now supplies its normal cancel step.
-            protected = incumbent.advance(frame, ledger, anchor, current_scope=current_scope)
+            protected = incumbent.advance(frame, ledger, anchor, current_scope=current_scope,
+                                          remaining_damage_points=remaining_damage_points)
         return BodyFrameAdvance(
             protected, route_validation=advance.route_validation,
         )
@@ -783,16 +555,51 @@ class ExecutionSupervisor:
                 default=0,
             ) if ledger is not None else 0
             return True
+        if (anchor is None and ledger is not None and frame.body.is_on_ground
+                and frame.body.movement_tick_id is not None
+                and self._is_ordinary_ground_route(self._route)
+                and self._is_ordinary_ground_route(candidate)):
+            anchor = GroundHandoffAnchor(
+                frame.session, frame.body.sequence_id, frame.body.movement_tick_id,
+            )
         responsibility = assess_input_responsibility(
             ledger, anchor,
             previous_sequence_floor=self._route_input_floor,
         )
-        if (ledger is None or anchor is None
-                or responsibility.disposition not in {
-                    InputResponsibilityDisposition.CLEAR,
-                    InputResponsibilityDisposition.TRANSFERABLE_FROM_CURRENT_ANCHOR,
-                }
-                or self._route.requires_safe_handoff(frame)):
+        transferable = responsibility.disposition in {
+            InputResponsibilityDisposition.CLEAR,
+            InputResponsibilityDisposition.TRANSFERABLE_FROM_CURRENT_ANCHOR,
+        }
+        ground_lease = (
+            responsibility.disposition is InputResponsibilityDisposition.IN_FLIGHT
+            and self._can_replace_ground_lease(
+                candidate, frame, ledger, anchor, responsibility.blocking_sequences,
+            )
+        )
+        branch = (
+            "missing_ledger" if ledger is None else
+            "missing_anchor" if anchor is None else
+            "input_responsibility_" + responsibility.disposition.value
+            if not transferable and not ground_lease else
+            "incumbent_requires_safe_handoff" if self._route.requires_safe_handoff(frame) else
+            "sampled_ground_lease" if ground_lease else "accepted_gates"
+        )
+        accepted = (ledger is not None and anchor is not None
+                    and (transferable or ground_lease)
+                    and not self._route.requires_safe_handoff(frame))
+        self._last_offer_diagnostic = {
+            "offered": accepted,
+            "branch": branch,
+            "blocking_records": tuple({
+                "control_sequence": record.control_sequence,
+                "status": record.status.value,
+                "applied_ticks": record.applied_ticks,
+                "remaining_lease_ticks": (None if anchor is None else
+                    max(0, record.requested_last_tick - anchor.movement_tick_id)),
+            } for record in (() if ledger is None else ledger.snapshot())
+                if record.control_sequence in responsibility.blocking_sequences),
+        }
+        if not accepted:
             return False
         self._pending_route = candidate
         self._pending_route_input_floor = max(
@@ -800,6 +607,61 @@ class ExecutionSupervisor:
             default=0,
         )
         return True
+
+    @staticmethod
+    def _is_ordinary_ground_route(control: RouteControl) -> bool:
+        return all(is_ordinary_walk_segment(action)
+                   for action in control.route.action_route.actions)
+
+    def _can_replace_ground_lease(
+        self, candidate: RouteControl, frame: NavigationFrame,
+        ledger: InputApplicationLedger | None, anchor: StateAnchor | GroundHandoffAnchor | None,
+        blocking_sequences: tuple[int, ...],
+    ) -> bool:
+        """Permit the same sampled ground-input overlap as an ordinary frame.
+
+        This admits a candidate, without resolving any ledger responsibility.
+        A delayed successor may consume the remainder of this unchanged lease.
+        """
+        incumbent = self._route
+        selected = self._selected_route_input
+        if (incumbent is None or ledger is None or anchor is None
+                or selected is None or selected[0] is not incumbent
+                or selected[1] != incumbent.action_index
+                or selected[2] is None or blocking_sequences != (selected[2],)
+                or selected[3] is not BodyControlPhase.TRACKING
+                or incumbent.executor.state is not ActionRouteState.RUNNING
+                or not frame.body.is_on_ground
+                or (isinstance(anchor, StateAnchor) and not anchor.physics_state.on_ground)
+                or anchor.session != frame.session
+                or anchor.observation_sequence_id != frame.body.sequence_id
+                or anchor.movement_tick_id != ledger.latest_movement_tick_id
+                or any(record.session == frame.session
+                       and record.status is InputApplicationStatus.AMBIGUOUS
+                       for record in ledger.snapshot())
+                or (self._probe is not None and self._probe.probe.owned)
+                or incumbent.requires_safe_handoff(frame)
+                or type(incumbent.route.action_route.actions[incumbent.action_index]) is not WalkSegment
+                or type(candidate.route.action_route.actions[0]) is not WalkSegment
+                or (incumbent.coordinator is not None
+                    and (incumbent.coordinator.recovering_grounded_entry
+                         or incumbent.coordinator.retry_ledger.active_recovery_id is not None))):
+            return False
+        record = ledger.record(selected[2])
+        if (record is None or record.session != frame.session
+                or record.status is not InputApplicationStatus.PARTIALLY_APPLIED
+                or record.action.safe_default is not None
+                or record.action.cancel_request_sequence_id is not None
+                or record.action.movement.jump
+                or not record.applied_ticks
+                or not record.requested_first_tick <= anchor.movement_tick_id < record.requested_last_tick):
+            return False
+        expected = tuple(range(record.requested_first_tick, anchor.movement_tick_id + 1))
+        movement = record.action.movement
+        return (record.applied_ticks == expected
+                and all((sample.forward, sample.strafe, sample.jump, sample.sneak, sample.sprint)
+                        == (movement.forward, movement.strafe, movement.jump, movement.sneak, movement.sprint)
+                        for sample in record.samples))
 
     def adopt_route_selection(
         self, frame: NavigationFrame, *, selected: bool,
@@ -834,6 +696,19 @@ class ExecutionSupervisor:
         self._last_handoff = handoff
         return handoff
 
+    def accept_route_completion(self, control: RouteControl) -> None:
+        if control is not self._pending_route:
+            return
+        assert control.executor.state is ActionRouteState.COMPLETE
+        predecessor = self._route
+        assert predecessor is not None
+        self._retire_control_work(predecessor, StopCause.ROUTE_REPLACED)
+        # Completion without selected movement still carries the predecessor's
+        # input responsibility through the normal body release check.
+        self._route = control
+        self._pending_route = None
+        self._pending_route_input_floor = 0
+
     def evaluate_quiescence(
         self, frame: NavigationFrame,
         ledger: InputApplicationLedger | None,
@@ -846,8 +721,6 @@ class ExecutionSupervisor:
             if probe is not None and probe.probe.owned else
             (route.owner_id if route is not None else "navigation-session")
         )
-        reason = "body_owner_still_active"
-        quiescent = False
         if probe is not None and probe.probe.owned:
             evidence = probe.safe_to_release(
                 frame, ledger, anchor, input_floor=0,
@@ -859,69 +732,14 @@ class ExecutionSupervisor:
             evidence = route.safe_to_release(
                 frame, ledger, anchor, input_floor=self._route_input_floor,
             )
-            if (evidence.disposition is HandoffDisposition.QUIESCENT
-                    and not self._release_completed_prepared_uses(route, evidence, ledger)):
-                evidence = replace(evidence, disposition=HandoffDisposition.RETAIN,
-                    reason="prepared_command_terminal_evidence_incomplete")
             self._last_handoff = evidence
             self._last_handoff_controller = route
             return evidence
-        retired = self._last_handoff_controller
-        previous = self._last_handoff
-        if (type(retired) is RouteControl and retired.executor.has_committed_execution
-                and previous is not None and previous.disposition is HandoffDisposition.QUIESCENT):
-            controller = retired.executor._controller
-            from mc2p.motion_nav.world_snapshot import DependencyStatus
-            valid = (self._pending_route is None and ledger is retired.executor.preparation_ledger
-                and anchor is not None and anchor.session == frame.session
-                and anchor.observation_sequence_id == frame.body.sequence_id
-                and previous.owner_id == retired.owner_id and previous.world_session == frame.session
-                and frame.world._owner is not None
-                and frame.world._owner.dependency_changes(
-                    controller._candidate.proof.world_dependency_versions).status is DependencyStatus.UNCHANGED
-                and controller.retired_release_still_current(anchor, ledger,
-                    confirmed_tick=previous.movement_tick_id))
-            evidence = HandoffEvidence(previous.owner_id, frame.session,
-                HandoffDisposition.QUIESCENT if valid else HandoffDisposition.RETAIN,
-                frame.body.sequence_id, None if ledger is None else ledger.latest_movement_tick_id,
-                MovementV1(), "consumed_exact_fallback_source_release" if valid
-                else "retired_fallback_release_fact_invalid")
-            if valid:
-                self._last_handoff_controller = None
-                self._last_handoff = evidence
-            return evidence
-        if (ledger is None or anchor is None
-                or anchor.session != frame.session
-                or anchor.observation_sequence_id != frame.body.sequence_id):
-            reason = "current_body_or_input_evidence_missing"
-        elif assess_input_responsibility(
-            ledger, anchor,
-            previous_sequence_floor=self._route_input_floor,
-        ).disposition not in {
-            InputResponsibilityDisposition.CLEAR,
-            InputResponsibilityDisposition.TRANSFERABLE_FROM_CURRENT_ANCHOR,
-        }:
-            reason = "input_responsibility_unresolved"
-        elif math.hypot(
-            frame.body.velocity_blocks_per_second[0],
-            frame.body.velocity_blocks_per_second[2],
-        ) > .10:
-            reason = "current_body_still_moving"
-        else:
-            predicted = verified_ground_rollout(
-                frame, anchor.physics_state, MovementV1(),
-                control_ticks=0, tail_ticks=8, minimum_support=.01,
-            )
-            if predicted is None:
-                reason = "released_input_tail_unproven"
-            elif math.hypot(
-                predicted.velocity_blocks_per_tick[0],
-                predicted.velocity_blocks_per_tick[2],
-            ) * 20.0 > .10:
-                reason = "released_input_tail_still_moving"
-            else:
-                quiescent = True
-                reason = "supported_released_input_tail_verified"
+        release = evaluate_body_release(
+            frame, ledger, anchor, input_floor=self._route_input_floor,
+            query_cache=WorldQueryCache.for_proposal(frame.world, frame.body.sequence_id),
+        )
+        quiescent, reason = release.can_release, release.reason
         handoff = HandoffEvidence(
             owner, frame.session,
             HandoffDisposition.QUIESCENT if quiescent
@@ -934,53 +752,6 @@ class ExecutionSupervisor:
         self._last_handoff_controller = None
         return handoff
 
-    def _release_completed_prepared_uses(self, control, handoff, ledger):
-        """Release both body uses only after this owner's observed safe exit.
-
-        The same ordinary completion check serves existing D117 and explicit
-        D121 executions. Registry validation still owns command-terminal checks.
-        """
-        registry = control.activation_registry
-        if registry is None:
-            return True
-        controller = control.executor.prepared_controller
-        completed_handle = None if controller is None else controller.prepared_handle
-        for handle in registry.registered_handles:
-            if (handle is not completed_handle
-                    or handle.owner_id != control.owner_id
-                    or handle.route_id != control.route.route_id
-                    or not any(registry.usage_active(handle, use)
-                        for use in (ProofUse.EXECUTING, ProofUse.SAFE_TAIL))):
-                continue
-            if ledger is None or ledger.ledger_identity != handle.hot_view.ledger_id:
-                return False
-            terminals = tuple(record for record in ledger.snapshot()
-                if record.stream_command is not None
-                and record.stream_command.generation_id == handle.generation_id)
-            for use in (ProofUse.EXECUTING, ProofUse.SAFE_TAIL):
-                if not registry.usage_active(handle, use):
-                    continue
-                consumer = ProofConsumerIdentity.from_handle(handle, use)
-                exit_id = f"{handle.proof_token}/{use.value}/{handoff.movement_tick_id}"
-                evidence = ProofReleaseEvidence(consumer, terminals,
-                    ProofActionExitEvidence(consumer, exit_id, handoff),
-                    ProofSupervisorReleaseEvidence(consumer, exit_id, handoff))
-                released = control.executor.release_prepared_usage(handle, use=use, evidence=evidence)
-                if (released.status is ReferenceStatus.REJECTED
-                        and released.reason is ReferenceRejectReason.COMMAND_TERMINALS_MISSING
-                        and terminals):
-                    # Existing recovery may append a real ordinary neutral to
-                    # this proof use without calling it a successor stream.
-                    # Borrow the ledger interval; registry still requires exact
-                    # action identities/counts and rejects unrelated commands.
-                    complete = tuple(record for record in ledger.snapshot()
-                        if record.control_sequence >= terminals[0].control_sequence
-                        and record.requested_first_tick <= handoff.movement_tick_id)
-                    evidence = replace(evidence, command_terminals=complete)
-                    released = control.executor.release_prepared_usage(handle, use=use, evidence=evidence)
-                if released.status is not ReferenceStatus.RELEASED:
-                    return False
-        return True
 
     def incumbent_release_evidence(
         self, frame: NavigationFrame,
@@ -1014,6 +785,22 @@ class ExecutionSupervisor:
         self._route = None
         self._route_input_floor = 0
         return True
+
+    def transfer_body_to_successor(self, reason: str, *, input_floor: int) -> None:
+        """Retire navigation controls after another owner accepted the body."""
+        for control in (self._pending_route, self._route):
+            if control is not None:
+                self._retire_control_work(control, StopCause.CANCELLED)
+        if self._probe is not None:
+            self._probe.probe.end(reason)
+        self._pending_route = None
+        self._route = None
+        self._probe = None
+        self._selected_route_input = None
+        self._pending_route_input_floor = 0
+        self._route_input_floor = input_floor
+        self._last_handoff = None
+        self._last_handoff_controller = None
 
     @property
     def probe(self):

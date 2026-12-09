@@ -1,3 +1,4 @@
+from itertools import product
 import math
 import unittest
 from unittest.mock import patch
@@ -7,10 +8,14 @@ from mc2p.contracts.observation_v3 import AabbV3, CollisionShapeV3, ObservedBloc
 from mc2p.motion_nav.legacy.air_confirmation import (
     AirConfirmationBatch, AirConfirmationService,
 )
-from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
+from mc2p.motion_nav.geometry import (
+    QueryStatus, _possible_owner_cells, occupied_cells_for_sweep, query_support,
+    required_cells_for_sweep, sweep,
+)
 from mc2p.motion_nav.observed_block_adapter import apply_observed_blocks
 from mc2p.motion_nav.world_model import (
-    Aabb, BlockGeometry, CellKnowledge, ObservationStamp, WorldKnowledge,
+    Aabb, BlockGeometry, COLLISION_OWNER_BELOW_REACH_CELLS, CellKnowledge,
+    ObservationStamp, WorldKnowledge,
     WorldQueryCache, WorldSessionId, WorldUpdateStatus, elapsed_seconds,
 )
 import mc2p.motion_nav.world_model as world_model
@@ -227,6 +232,23 @@ class WorldKnowledgeTests(unittest.TestCase):
         self.assertEqual(fact.block.material_key, "minecraft:stone")
         self.assertEqual(fact.block.collision_kind, "full_cube")
 
+    def test_observed_shape_beyond_vertical_extent_is_unsupported_not_fatal(self):
+        session = WorldSessionId("moving-piston")
+        world = WorldKnowledge(session)
+        fence = ObservedBlockV3(
+            (0, 0, 0), "minecraft:oak_fence",
+            CollisionShapeV3("boxes", (AabbV3(.375, 0, .375, .625, 1.5, .625),)),
+            None, ("surface_depth",),
+        )
+        pushed = ObservedBlockV3(
+            (1, 0, 0), "minecraft:moving_piston",
+            CollisionShapeV3("boxes", (AabbV3(0, .7, 0, 1, 1.7, 1),)),
+            None, ("surface_depth",),
+        )
+        apply_observed_blocks(world, stamp(session, 1, 1), (fence, pushed))
+        self.assertEqual(world.view().cell((0, 0, 0)).block.collision_kind, "boxes")
+        self.assertEqual(world.view().cell((1, 0, 0)).block.collision_kind, "unsupported")
+
     def test_weak_visual_air_does_not_erase_known_partial_or_hidden_contact_block(self):
         session = WorldSessionId("visual-air-precedence")
         world = WorldKnowledge(session)
@@ -250,6 +272,45 @@ class WorldKnowledgeTests(unittest.TestCase):
         self.assertEqual(changed, ())
         self.assertEqual(world.view().cell((0, 0, 0)).block.material_key, "minecraft:oak_slab")
         self.assertEqual(world.view().cell((1, 0, 0)).block.material_key, "minecraft:barrier")
+
+    def test_body_contact_air_replaces_remembered_slab(self):
+        session = WorldSessionId("state-air-replaces-slab")
+        world = WorldKnowledge(session)
+        position = (0, 0, 0)
+        slab = ObservedBlockV3(
+            position, "minecraft:oak_slab",
+            CollisionShapeV3("boxes", (AabbV3(0, 0, 0, 1, .5, 1),)),
+            None, ("surface_depth",),
+        )
+        apply_observed_blocks(world, stamp(session, 1, 1), (slab,))
+        air = ObservedBlockV3(
+            position, "minecraft:air", CollisionShapeV3("empty"), None, ("body_contact",),
+        )
+        updated = stamp(session, 2, 2)
+
+        self.assertEqual(apply_observed_blocks(world, updated, (air,)), (position,))
+        fact = world.view().cell(position)
+        self.assertIs(fact.knowledge, CellKnowledge.AIR)
+        self.assertEqual(fact.stamp, updated)
+
+    def test_compact_visual_air_preserves_remembered_slab_and_barrier(self):
+        from mc2p.contracts.observation_v3 import VisibleAirCellsV3
+
+        session = WorldSessionId("compact-air-preserves-collision")
+        world = WorldKnowledge(session)
+        slab, barrier = (0, 0, 0), (1, 0, 0)
+        world.observe_blocks(stamp(session, 1, 1), {
+            slab: BlockGeometry("minecraft:oak_slab", "boxes", (Aabb(0, 0, 0, 1, .5, 1),)),
+            barrier: BlockGeometry.full_cube("minecraft:barrier"),
+        })
+        changed = apply_observed_blocks(
+            world, stamp(session, 2, 2), (),
+            visible_air_cells=VisibleAirCellsV3((0, 0, 0), (slab, barrier)),
+        )
+
+        self.assertEqual(changed, ())
+        self.assertEqual(world.view().cell(slab).block.material_key, "minecraft:oak_slab")
+        self.assertEqual(world.view().cell(barrier).block.material_key, "minecraft:barrier")
 
     def test_batch_block_observation_reports_only_semantic_changes(self):
         session = WorldSessionId("classified-block-refresh")
@@ -280,6 +341,118 @@ class WorldKnowledgeTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_sweep_cells_match_translated_aabb_in_order(self):
+        for body, delta in (
+            (Aabb(-2, -1, -1, -1, 0, 0), (0., 0., 0.)),
+            (Aabb(-1, -1, -1, 0, 0, 0), (2, 0, 0)),
+            (Aabb(1, 0, 1, 2, 2, 2), (-2., 1., -3.)),
+            (Aabb(-1.e-10, .2, .9, 1.e-10, .8, 1.1), (0., -.5, .2)),
+            (Aabb(.2, 1., .2, .8, 2.8, .8), (-.2, .2, 1.2)),
+        ):
+            with self.subTest(body=body, delta=delta):
+                end = body.moved(*delta)
+                start_bounds, end_bounds = body.as_tuple(), end.as_tuple()
+                axes = (
+                    range(math.floor(min(start_bounds[i], end_bounds[i]) + 1.e-9),
+                          math.floor(max(start_bounds[i + 3], end_bounds[i + 3]) - 1.e-9) + 1)
+                    for i in range(3)
+                )
+                self.assertEqual(occupied_cells_for_sweep(body, delta), tuple(product(*axes)))
+
+    def test_sweep_cells_reject_invalid_translations(self):
+        body = Aabb(0., 0., 0., 1., 1., 1.)
+        for box, delta in (
+            (body, (math.nan, 0., 0.)),
+            (body, (0., math.inf, 0.)),
+            (body, (0., 0., -math.inf)),
+            (body, (0., 0., float(2**53))),
+            (Aabb(0., 2**53, 0., 1., 2**53 + 1, 1.), (1., 0., 0.)),
+            (Aabb(8.e307, 0., 0., 9.e307, 1., 1.), (1.e308, 0., 0.)),
+        ):
+            with self.subTest(box=box, delta=delta):
+                with self.assertRaises(ContractViolation):
+                    box.moved(*delta)
+                with self.assertRaises(ContractViolation):
+                    occupied_cells_for_sweep(box, delta)
+
+    def test_owner_expansion_is_sorted_and_unique_across_cache_cutoff(self):
+        for size in (0, 32, 33):
+            with self.subTest(size=size):
+                cells = tuple((i // 3 - 5, i % 2, -1) for i in reversed(range(size)))
+                expected = tuple(sorted({
+                    (x, y - depth, z) for x, y, z in cells
+                    for depth in range(COLLISION_OWNER_BELOW_REACH_CELLS + 1)
+                }))
+                self.assertEqual(_possible_owner_cells(cells), expected)
+                self.assertEqual(_possible_owner_cells(cells), expected)
+
+    def _sweep_world_except_unknown(self, body, delta, unknown):
+        session = WorldSessionId("unknown-owner-sweep")
+        world = WorldKnowledge(session)
+        world.confirm_air(stamp(session, 1, 1), tuple(
+            p for p in required_cells_for_sweep(body, delta) if p not in unknown
+        ))
+        return world
+
+    def test_scatter15_suggested_leg_ignores_unknowns_outside_actual_sweep(self):
+        body = Aabb(34.2, 64., 33.2, 34.8, 65.8, 33.8)
+        delta = (2., 0., 3.)
+        unknown = ((34, 63, 36), (34, 64, 36), (34, 65, 36))
+        world = self._sweep_world_except_unknown(body, delta, unknown)
+
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                view = world.view()
+                result = sweep(body, delta, view,
+                               query_cache=WorldQueryCache(view) if cached else None)
+                self.assertIs(result.status, QueryStatus.FEASIBLE)
+                self.assertEqual(result.missing_cells, ())
+                self.assertTrue(set(unknown) <= set(result.dependencies))
+                self.assertEqual(result.dependencies, required_cells_for_sweep(body, delta))
+
+    def test_straight_sweep_ignores_unknown_owner_below_its_maximum_top(self):
+        body = Aabb(.2, 64.5, .2, .8, 66.3, .8)
+        delta = (2., 0., 0.)
+        unknown = ((1, 63, 0),)
+        world = self._sweep_world_except_unknown(body, delta, unknown)
+
+        result = sweep(body, delta, world.view())
+
+        self.assertIs(result.status, QueryStatus.FEASIBLE)
+        self.assertEqual(result.missing_cells, ())
+        self.assertIn(unknown[0], result.dependencies)
+
+    def test_sweep_keeps_unknown_owners_that_can_intersect_motion_or_initial_body(self):
+        cases = (
+            (Aabb(.2, 64., .2, .8, 65.8, .8), (2., 0., 0.), (1, 63, 0)),
+            (Aabb(.2, 64., .2, .8, 65.8, .8), (2., 0., 2.), (1, 64, 1)),
+            (Aabb(.2, 64., .2, .8, 65.8, .8), (0., 0., 0.), (0, 64, 0)),
+            (Aabb(.2, 64., .2, .8, 65.8, .8), (-2., 0., 0.), (0, 63, 0)),
+        )
+        for body, delta, owner in cases:
+            with self.subTest(delta=delta, owner=owner):
+                world = self._sweep_world_except_unknown(body, delta, (owner,))
+                result = sweep(body, delta, world.view())
+                self.assertIs(result.status, QueryStatus.NEEDS_INFORMATION)
+                self.assertEqual(result.missing_cells, (owner,))
+                self.assertIn(owner, result.dependencies)
+
+    def test_unknown_sweep_filter_preserves_known_geometry_and_fluid_results(self):
+        body = Aabb(.2, 64., .2, .8, 65.8, .8)
+        delta = (2., 0., 2.)
+        for owner, block, status in (
+            ((1, 64, 1), BlockGeometry.full_cube("minecraft:stone"), QueryStatus.BLOCKED),
+            ((0, 64, 2), BlockGeometry.full_cube("minecraft:stone"), QueryStatus.FEASIBLE),
+            ((0, 64, 2), BlockGeometry.full_cube("minecraft:water", fluid=True), QueryStatus.UNSUPPORTED),
+        ):
+            with self.subTest(owner=owner, status=status):
+                world = self._sweep_world_except_unknown(body, delta, ())
+                world.observe_blocks(stamp(world.session, 2, 2), {owner: block})
+                result = sweep(body, delta, world.view())
+                self.assertIs(result.status, status)
+                self.assertEqual(result.missing_cells, ())
+                self.assertIn(owner, result.dependencies)
+
     def test_query_cache_validates_each_new_position_only_once(self):
         session = WorldSessionId("query-cache-validation")
         world = WorldKnowledge(session)
@@ -353,7 +526,7 @@ class GeometryTests(unittest.TestCase):
     def test_collision_box_extent_is_finite_and_bounded_to_neighbor_cells(self):
         BlockGeometry(
             "minecraft:cobblestone_wall", "boxes",
-            (Aabb(0.0, 0.0, 0.0, 1.0, 2.0, 1.0),),
+            (Aabb(0.0, 0.0, 0.0, 1.0, 1.5, 1.0),),
         )
         with self.assertRaisesRegex(ContractViolation, "vertical neighbor extent"):
             BlockGeometry(
@@ -363,8 +536,42 @@ class GeometryTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractViolation, "vertical neighbor extent"):
             BlockGeometry(
                 "minecraft:custom", "boxes",
-                (Aabb(0.0, 0.0, 0.0, 1.0, 2.01, 1.0),),
+                (Aabb(0.0, 0.0, 0.0, 1.0, 1.51, 1.0),),
             )
+
+    def test_integer_support_does_not_read_unreachable_lower_owner(self):
+        for height in (64., -60.):
+            with self.subTest(height=height):
+                session = WorldSessionId("support-owner-reach")
+                world = WorldKnowledge(session)
+                world.observe_blocks(stamp(session, 1, 1), {
+                    (0, int(height)-1, 0): BlockGeometry(
+                        "minecraft:smooth_stone_slab", "boxes",
+                        (Aabb(0, .5, 0, 1, 1, 1),),
+                    ),
+                })
+                result = query_support(Aabb(.2, height, .2, .8, height+1.8, .8), world.view())
+                self.assertIs(result.status, QueryStatus.FEASIBLE)
+                self.assertEqual(result.missing_cells, ())
+                self.assertNotIn((0, int(height)-2, 0), result.dependencies)
+
+    def test_half_height_support_still_reads_reachable_lower_owner(self):
+        session = WorldSessionId("half-height-support-owner")
+        world = WorldKnowledge(session)
+        world.confirm_air(stamp(session, 1, 1), ((0, 63, 0),))
+        body = Aabb(.2, 63.5, .2, .8, 65.3, .8)
+        missing = query_support(body, world.view())
+        self.assertIs(missing.status, QueryStatus.NEEDS_INFORMATION)
+        self.assertIn((0, 62, 0), missing.missing_cells)
+        world.observe_blocks(stamp(session, 2, 2), {
+            (0, 62, 0): BlockGeometry(
+                "minecraft:oak_fence", "boxes",
+                (Aabb(.375, 0, .375, .625, 1.5, .625),),
+            ),
+        })
+        supported = query_support(body, world.view())
+        self.assertIs(supported.status, QueryStatus.FEASIBLE)
+        self.assertIn((0, 62, 0), supported.dependencies)
 
     def test_support_tolerance_checks_the_block_below_an_integer_boundary(self) -> None:
         session = WorldSessionId("support-tolerance")

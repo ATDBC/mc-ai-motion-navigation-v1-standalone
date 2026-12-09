@@ -12,7 +12,7 @@ from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
 from mc2p.motion_nav.ground_modes import observed_ground_mode
 from mc2p.motion_nav.physics_types import PhysicsState
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.safe_ground_control import verified_ground_rollout
+from mc2p.motion_nav.safety import probe_release_tail, probe_stopping_tick
 from mc2p.motion_nav.segment_entry import (
     SegmentEntryWindow, body_fits_segment_entry,
 )
@@ -194,10 +194,7 @@ class LandingEdgeProbe:
         # not required: an external push may have placed the body on another
         # stable support from which the old point is no longer reachable.
         # Unknown material or a missing anchor still retains ownership.
-        return verified_ground_rollout(
-            frame, state, MovementV1(), control_ticks=0,
-            tail_ticks=8, minimum_support=.80,
-        ) is not None
+        return probe_release_tail(frame, state).completed
 
     def _choose_stop_target(self, frame: NavigationFrame) -> tuple[float, float] | None:
         body = frame.body
@@ -255,12 +252,11 @@ class LandingEdgeProbe:
                                                    frame.body.yaw_radians))
         best = None
         for movement in candidates:
-            predicted = verified_ground_rollout(
-                frame, state, movement, control_ticks=1, tail_ticks=4,
-                minimum_support=.01,
-            )
-            if predicted is None:
+            evaluation = probe_stopping_tick(frame, state, movement)
+            if not evaluation.completed:
                 continue
+            predicted = evaluation.final_state
+            assert predicted is not None
             distance = math.hypot(self.stop_target[0] - predicted.position[0],
                                   self.stop_target[1] - predicted.position[2])
             if best is None or distance < best[0]:

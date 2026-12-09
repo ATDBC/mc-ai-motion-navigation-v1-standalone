@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """Action declarations are consumed at the existing owner boundaries."""
 from dataclasses import dataclass, fields, replace
 from types import SimpleNamespace
@@ -13,7 +15,6 @@ from mc2p.motion_nav.action_preconditions import (
 from mc2p.motion_nav.action_route import ControlledDropSegment
 from mc2p.motion_nav.action_route_executor import ActionRouteExecutor
 from mc2p.motion_nav.actions.contracts import BodyCommitment
-from mc2p.motion_nav.motion_solver import MotionSolveKind
 from mc2p.motion_nav import motion_coordination
 from mc2p.motion_nav.navigation_session import NavigationSession
 from tests.motion_nav.test_action_preconditions import _drop_route
@@ -27,6 +28,24 @@ class RegisteredDescentProbe(ControlledDropSegment):
 
 
 class ActionSpecOwnerBoundaryTests(TestCase):
+    def test_jump_up_and_drop_wait_for_proof_without_caller_selected_indices(self):
+        from tests.motion_nav.test_air_transition_solver import AirTransitionSolverTests, fixture
+        from tests.motion_nav.test_fixed_route_walk import profile as ground_profile
+        from tests.motion_nav.test_jump_up import jump_profile
+        helper = AirTransitionSolverTests()
+        for kind in ('jump_up', 'controlled_drop'):
+            with self.subTest(kind=kind):
+                anchor, world, _ = fixture(kind, speed=1.5)
+                route = helper.active_route(kind)
+                frame = motion_candidate.VerifiedMotionRouteIntegrationTests.frame(
+                    world._world, anchor.physics_state, 1)
+                executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile()}))
+                executor.start(route.action_route, frame)
+                decision = executor.decide(frame)
+                self.assertTrue(decision.requires_verified_motion)
+                self.assertFalse(decision.submit_input)
+                self.assertEqual(decision.reason_code, 'awaiting_verified_motion')
+
     def registry_with(self, **changes):
         return ActionRegistry(tuple(
             replace(spec, **changes) if spec.segment_type is ControlledDropSegment else spec
@@ -52,9 +71,10 @@ class ActionSpecOwnerBoundaryTests(TestCase):
 
     def test_body_handoff_reads_the_explicit_commitment(self):
         from mc2p.motion_nav.action_route_executor import ActionRouteState
+        from mc2p.motion_nav.actions.common import ControllerDefaults
         anchor, world = world_and_anchor(direct_height=6, speed=0.0)
         frame = motion_candidate.VerifiedMotionRouteIntegrationTests.frame(world._world, anchor.physics_state, 1)
-        owner = SimpleNamespace(route=_drop_route().action_route, _controller=object(),
+        owner = SimpleNamespace(route=_drop_route().action_route, _controller=ControllerDefaults(),
                                 state=ActionRouteState.RUNNING, action_index=0)
         with patch('mc2p.motion_nav.actions.registry.ACTION_REGISTRY',
                    self.registry_with(body_commitment=BodyCommitment.GROUND)):
@@ -95,25 +115,24 @@ class ActionSpecOwnerBoundaryTests(TestCase):
         with self.assertRaises((AttributeError, TypeError)):
             choice.action_index = 1
         route = replace(route, action_route=ActionRoute(route.route_id, route.action_route.actions * 2))
-        self.assertEqual(select_upcoming_boundary(route, 0, frame, probe_binding=None, grant=None).action_index, 1)
+        self.assertEqual(select_upcoming_boundary(route, 0, frame, probe_binding=None, grant=None, require_landing_sight=True).action_index, 1)
         airborne = replace(frame, body=replace(frame.body, is_on_ground=False))
-        self.assertIsNone(select_upcoming_boundary(route, 0, airborne, probe_binding=None, grant=None))
+        self.assertIsNone(select_upcoming_boundary(route, 0, airborne, probe_binding=None, grant=None, require_landing_sight=True))
         binding = (route.route_id, route.route_revision, 1)
-        self.assertEqual(select_upcoming_boundary(route, 0, airborne, probe_binding=binding, grant=None).action_index, 1)
-        self.assertIsNone(select_upcoming_boundary(route, 0, airborne, probe_binding=('old', 0, 1), grant=None))
+        self.assertEqual(select_upcoming_boundary(route, 0, airborne, probe_binding=binding, grant=None, require_landing_sight=True).action_index, 1)
+        self.assertIsNone(select_upcoming_boundary(route, 0, airborne, probe_binding=('old', 0, 1), grant=None, require_landing_sight=True))
 
     def test_solving_reads_kind_and_geometry_from_the_registered_spec(self):
         action = _drop_route().action_route.actions[0]
         geometry = ACTION_REGISTRY.require(action).solve_geometry(action, None)
         with patch('mc2p.motion_nav.actions.registry.ACTION_REGISTRY', self.registry_with(
-                solve_kind=MotionSolveKind.JUMP_GAP,
+                kind_name='probe_drop', solve_kind='probe_drop',
                 solve_geometry=lambda action, anchor: replace(geometry, direction=(-1, 0)))):
-            self.assertIs(motion_coordination._air_action_kind(action), MotionSolveKind.JUMP_GAP)
+            self.assertEqual(motion_coordination._air_action_kind(action), 'probe_drop')
             self.assertEqual(motion_coordination._air_action_direction(action), (-1, 0))
 
     def test_new_identity_enters_route_solver_and_executor_via_only_registration(self):
         from mc2p.motion_nav.action_route import ActionRoute
-        from mc2p.motion_nav.air_motion import AirMotionController
         from mc2p.motion_nav.movement_transition import MovementMode
         from tests.motion_nav.test_b09_air_transitions import air_profile
         from tests.motion_nav.test_fixed_route_walk import profile as ground_profile
@@ -125,7 +144,11 @@ class ActionSpecOwnerBoundaryTests(TestCase):
                                           for field in fields(original)})
         action = replace(action, edge=replace(action.edge, profile_id=profile.profile_id))
         registry = ActionRegistry(ACTION_REGISTRY.specs + (
-            replace(ACTION_REGISTRY.require(original), segment_type=RegisteredDescentProbe),))
+            replace(ACTION_REGISTRY.require(original), segment_type=RegisteredDescentProbe,
+                    kind_name='registered_descent_probe', solve_kind='registered_descent_probe',
+                    edge_type=type('RegisteredDescentProbeEdge', (), {}),
+                    edge_generation_order=max(spec.edge_generation_order
+                                              for spec in ACTION_REGISTRY.specs) + 1),))
         anchor, world = world_and_anchor(direct_height=6, speed=0.0)
         frame = motion_candidate.VerifiedMotionRouteIntegrationTests.frame(world._world, anchor.physics_state, 1)
         with self.assertRaises(ContractViolation):
@@ -133,17 +156,34 @@ class ActionSpecOwnerBoundaryTests(TestCase):
         with patch('mc2p.motion_nav.actions.registry.ACTION_REGISTRY', registry):
             route = replace(base, action_route=ActionRoute(base.route_id, (action,)))
             self.assertEqual(NavigationSession._route_expected_damage_points(route), 3.0)
-            self.assertIs(motion_coordination._air_action_kind(action), MotionSolveKind.CONTROLLED_DROP)
+            self.assertEqual(motion_coordination._air_action_kind(action), 'registered_descent_probe')
             self.assertEqual(motion_coordination._air_action_direction(action), (0, 1))
-            self.assertIs(check_action_precondition(route, 0, frame, task_id='probe').status,
+            self.assertIs(check_action_precondition(route, 0, frame, task_id='probe', require_landing_sight=True).status,
                           ActionPreconditionStatus.NEEDS_ACQUISITION)
-            executor = ActionRouteExecutor(ground_profile(), jump_profile(), air_profiles=(profile,))
-            executor.start(route.action_route, frame, require_verified_gap_motion=False)
-            self.assertIs(type(executor._controller), AirMotionController)
+            from mc2p.motion_nav.motion_solver import DEFAULT_AIR_TRANSITION_POLICIES
+            policies = {**DEFAULT_AIR_TRANSITION_POLICIES, 'registered_descent_probe': replace(
+                DEFAULT_AIR_TRANSITION_POLICIES['controlled_drop'], kind='registered_descent_probe')}
+            profiles = ActionProfiles({'jump_up': jump_profile(), 'registered_descent_probe': profile})
+            executor = ActionRouteExecutor(ground_profile(), profiles, air_transition_policies=policies)
+            from mc2p.motion_nav.motion_coordination import prepare_planned_air_transition
+            from mc2p.motion_nav.motion_risk import TaskDamageBudget
+            from mc2p.motion_nav.motion_solver import solve_air_transition
+            from mc2p.motion_nav.actions.common import VerifiedMotionExecutor
+            from tests.motion_nav.test_continuous_descent import ContinuousDescentTests
+            budget = TaskDamageBudget('registered-descent', 3.0)
+            helper = ContinuousDescentTests()
+            request = replace(helper.request(anchor, 6, budget=budget), kind='registered_descent_probe',
+                              policy=policies['registered_descent_probe'])
+            solved = solve_air_transition(anchor, world, request)
+            prepared = prepare_planned_air_transition(route, 0, anchor, world,
+                candidate_revision=1, intended_start_tick=11, damage_budget=budget, precomputed=solved,
+                policies=policies)
+            executor.start(route.action_route, frame, damage_budget=budget,
+                verified_motion=(prepared.candidate,))
+            self.assertIs(type(executor._controller), VerifiedMotionExecutor)
             self.assertTrue(executor.requires_safe_handoff(frame))
-            waiting = ActionRouteExecutor(ground_profile(), jump_profile(), air_profiles=(profile,))
-            waiting.start(route.action_route, frame, require_verified_gap_motion=False,
-                          require_verified_motion_actions=frozenset({0}))
+            waiting = ActionRouteExecutor(ground_profile(), profiles, air_transition_policies=policies)
+            waiting.start(route.action_route, frame)
             self.assertIsNone(waiting._controller)
 
 

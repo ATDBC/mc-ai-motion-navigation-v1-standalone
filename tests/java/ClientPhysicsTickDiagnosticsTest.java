@@ -1,6 +1,8 @@
 import com.mc2p.diagnostics.ClientPhysicsTickDiagnostics;
 import com.mc2p.diagnostics.ClientTimeDiagnostics;
+import java.util.Optional;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.util.math.BlockPos;
 
 public final class ClientPhysicsTickDiagnosticsTest {
     public static void main(String[] args) {
@@ -15,6 +17,9 @@ public final class ClientPhysicsTickDiagnosticsTest {
         client.player.horizontalCollision = false;
         client.player.verticalCollision = false;
         client.player.velocity = new MinecraftClient.Velocity(.1, 0, 0);
+        client.player.supportingBlockPos = Optional.of(new BlockPos(0, 64, 2));
+        client.player.velocityAffectingPos = new BlockPos(0, 63, 2);
+        client.player.landingPos = new BlockPos(0, 64, 2);
         ClientPhysicsTickDiagnostics.beforeMovement(client);
         ClientPhysicsTickDiagnostics.afterInputSample(
             client, "physics", 7, 2_000_000_010L, "leased",
@@ -29,6 +34,9 @@ public final class ClientPhysicsTickDiagnosticsTest {
         client.player.x = 1.62; client.player.y = 64.42; client.player.z = 2.48;
         client.player.onGround = false;
         client.player.velocity = new MinecraftClient.Velocity(.12, .42, -.02);
+        client.player.supportingBlockPos = Optional.empty();
+        client.player.velocityAffectingPos = new BlockPos(1, 63, 2);
+        client.player.landingPos = new BlockPos(1, 64, 2);
         ClientPhysicsTickDiagnostics.afterMovement(client);
         ClientTimeDiagnostics.close();
         System.out.println("CLIENT_PHYSICS_TICK_DIAGNOSTICS_OK");

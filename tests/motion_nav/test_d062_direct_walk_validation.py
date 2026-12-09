@@ -1,8 +1,9 @@
 """D062 direct Walks must enter execution with one exact proof owner."""
 from __future__ import annotations
 
-from dataclasses import asdict, replace
-import json
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
+from dataclasses import replace
 import math
 import unittest
 from unittest.mock import Mock, patch
@@ -34,8 +35,6 @@ from mc2p.motion_nav.route_admission import (
     AdmissionReason,
     AdmissionResult,
     AdmissionStatus,
-    LocalDirectAdmissionEvidence,
-    LocalDirectAdmissionPhase,
     RouteAdmitter,
 )
 from mc2p.motion_nav.route_validation import (
@@ -112,7 +111,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
     @staticmethod
     def _admit_local(world):
         profile = ordinary_profile()
-        return RouteAdmitter().admit_local_direct(
+        return RouteAdmitter().admit_ground_direct(
             D062DirectWalkValidationTests._local_request(world),
             frame(world, 64, (.5, -60.0, 9.1)),
             ground_profile=profile,
@@ -149,7 +148,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
             goal_state=goal,
         )
 
-    def test_local_direct_is_admitted_with_one_walk_leg_recipe(self):
+    def test_same_support_ground_direct_is_admitted_with_one_walk_leg_recipe(self):
         world = _world(62, 16)
         result = self._admit_local(world)
 
@@ -179,205 +178,61 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         )
         leg = route.validation_plan.action_plans[0].legs[0]
         self.assertEqual((leg.start_point_index, leg.end_point_index), (0, 1))
-        evidence = result.local_direct_evidence
-        self.assertIsInstance(evidence, LocalDirectAdmissionEvidence)
-        self.assertIs(evidence.phase, LocalDirectAdmissionPhase.ROUTE_BUILD)
-        self.assertIs(evidence.final_status, AdmissionStatus.ACCEPTED)
-        self.assertIs(evidence.final_reason, AdmissionReason.CANDIDATE_ADMITTED)
-        self.assertEqual(evidence.body_surface_node, result.route.corridor.stop_node)
-        self.assertEqual(evidence.selected_position, (.5, -60.0, 9.8))
-        self.assertIs(evidence.selector_status, QueryStatus.FEASIBLE)
-        self.assertIs(evidence.exact_status, QueryStatus.FEASIBLE)
-        self.assertEqual(
-            evidence.exact_dependency_count,
-            len(result.route.action_route.actions[0].dependencies),
-        )
-        persisted = json.loads(json.dumps(asdict(evidence)))
-        self.assertEqual(persisted["request_id"], "d062-local-request")
-        self.assertEqual(persisted["goal_revision"], 13)
-        self.assertEqual(
-            persisted["goal_region"],
-            asdict(self._local_request(world).goal_state.region),
-        )
 
-    def test_local_direct_evidence_covers_each_admission_phase(self):
+    def test_same_support_ground_admission_keeps_typed_failure_boundaries(self):
         world = _world(626, 16)
         request = self._local_request(world)
         current = frame(world, 64, (.5, -60.0, 9.1))
         profile = ordinary_profile()
         capability = GroundCapabilityIdentity.from_profile(profile)
-        start_surface = SupportSurface(
-            request.start,
-            (.5, -60.0, 9.5),
-            HorizontalRegion(0.0, 9.0, 1.0, 10.0),
-            1.0,
-            ("minecraft:stone",),
-            ((0, -61, 9),),
-        )
-        other_surface = replace(
-            start_surface,
-            node_id=SurfaceNodeId(0, 10, -60, 0),
-        )
         endpoint = (.5, -60.0, 9.8)
-        exact_dependencies = ((0, -61, 9),)
-
         cases = (
-            (
-                "request",
-                dict(capability_identity=replace(
-                    capability, environment_id="other-environment",
-                )),
-                (),
-                LocalDirectAdmissionPhase.REQUEST,
-                None,
-            ),
-            (
-                "body_surface",
-                dict(capability_identity=capability),
-                (("RouteAdmitter._surface_for_local_body", (
-                    QueryStatus.NEEDS_INFORMATION,
-                    None,
-                    (),
-                    ((0, -59, 10),),
-                )),),
-                LocalDirectAdmissionPhase.BODY_SURFACE,
-                QueryStatus.NEEDS_INFORMATION,
-            ),
-            (
-                "surface_identity",
-                dict(capability_identity=capability),
-                (("RouteAdmitter._surface_for_local_body", (
-                    QueryStatus.FEASIBLE, other_surface, (), (),
-                )),),
-                LocalDirectAdmissionPhase.SURFACE_IDENTITY,
-                None,
-            ),
-            (
-                "goal_selection",
-                dict(capability_identity=capability),
-                (("RouteAdmitter._surface_for_local_body", (
-                    QueryStatus.FEASIBLE, start_surface, (), (),
-                )), ("standable_region_in_goal", _region_result(
-                    QueryStatus.BLOCKED,
-                ))),
-                LocalDirectAdmissionPhase.GOAL_SELECTION,
-                QueryStatus.BLOCKED,
-            ),
-            (
-                "exact_connection",
-                dict(capability_identity=capability),
-                (("RouteAdmitter._surface_for_local_body", (
-                    QueryStatus.FEASIBLE, start_surface, (), (),
-                )), ("standable_region_in_goal", _region_result(
-                    QueryStatus.FEASIBLE, endpoint,
-                )), ("query_standable_connection", StandablePointResult(
-                    QueryStatus.BLOCKED,
-                ))),
-                LocalDirectAdmissionPhase.EXACT_CONNECTION,
-                QueryStatus.BLOCKED,
-            ),
-            (
-                "material_capability",
-                dict(capability_identity=capability),
-                (("RouteAdmitter._surface_for_local_body", (
-                    QueryStatus.FEASIBLE, start_surface, (), (),
-                )), ("standable_region_in_goal", _region_result(
-                    QueryStatus.FEASIBLE, endpoint,
-                )), ("query_standable_connection", StandablePointResult(
-                    QueryStatus.FEASIBLE,
-                    endpoint,
-                    dependencies=exact_dependencies,
-                )), ("ground_profile_allows_dependency_blocks", False)),
-                LocalDirectAdmissionPhase.MATERIAL_CAPABILITY,
-                QueryStatus.UNSUPPORTED,
-            ),
+            ("capability", dict(capability_identity=replace(
+                capability, environment_id="other-environment")), (),
+             AdmissionStatus.REJECTED, AdmissionReason.ROUTE_CAPABILITIES_CHANGED),
+            ("body_information", {}, (("RouteAdmitter._surface_for_local_body",
+                (QueryStatus.NEEDS_INFORMATION, None, (), ((0, -59, 10),))),),
+             AdmissionStatus.NEEDS_INFORMATION,
+             AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION),
+            ("body_unavailable", {}, (("RouteAdmitter._surface_for_local_body",
+                (QueryStatus.BLOCKED, None, (), ())),),
+             AdmissionStatus.NOT_APPLICABLE, AdmissionReason.CURRENT_BODY_CANNOT_CONNECT),
+            ("goal_blocked", {}, (("standable_region_in_goal",
+                _region_result(QueryStatus.BLOCKED)),),
+             AdmissionStatus.NOT_APPLICABLE, AdmissionReason.CURRENT_BODY_CANNOT_CONNECT),
+            ("goal_mode", {}, (("standable_region_in_goal",
+                _region_result(QueryStatus.UNSUPPORTED)),),
+             AdmissionStatus.NOT_APPLICABLE, AdmissionReason.ROUTE_CAPABILITIES_CHANGED),
+            ("exact_mode", {}, (
+                ("standable_region_in_goal", _region_result(QueryStatus.FEASIBLE, endpoint)),
+                ("query_standable_connection", StandablePointResult(QueryStatus.UNSUPPORTED))),
+             AdmissionStatus.NOT_APPLICABLE, AdmissionReason.ROUTE_CAPABILITIES_CHANGED),
         )
-        for (name, kwargs, patches, expected_phase,
-             expected_query_status) in cases:
+        for name, overrides, patches, status, reason in cases:
             with self.subTest(name=name):
-                contexts = [patch(
-                    "mc2p.motion_nav.route_admission." + target,
-                    return_value=value,
-                ) for target, value in patches]
+                contexts = [patch("mc2p.motion_nav.route_admission." + target,
+                                  return_value=value) for target, value in patches]
                 for context in contexts:
                     context.start()
                 try:
-                    result = RouteAdmitter().admit_local_direct(
-                        request,
-                        current,
-                        ground_profile=profile,
-                        **kwargs,
+                    result = RouteAdmitter().admit_ground_direct(
+                        request, current, ground_profile=profile,
+                        **({"capability_identity": capability} | overrides),
                     )
                 finally:
                     for context in reversed(contexts):
                         context.stop()
+                self.assertIs(result.status, status)
+                self.assertIs(result.reason, reason)
+                self.assertIsNone(result.route)
 
-                evidence = result.local_direct_evidence
-                self.assertIs(evidence.phase, expected_phase)
-                self.assertIs(
-                    evidence.phase_query_status,
-                    expected_query_status,
-                )
-                self.assertIs(evidence.final_status, result.status)
-                self.assertIs(evidence.final_reason, result.reason)
-                self.assertEqual(
-                    evidence.missing_count,
-                    len(result.missing_cells),
-                )
-                self.assertEqual(evidence.request_id, request.request_id)
-                self.assertEqual(evidence.goal_revision, request.goal_revision)
-                self.assertEqual(evidence.start, request.start)
-                self.assertEqual(evidence.goal, request.goal)
-                self.assertEqual(evidence.goal_region, request.goal_state.region)
-                self.assertEqual(evidence.body_position, current.body.position)
-
-    def test_session_replaces_local_evidence_and_clears_it_for_graph_request(self):
-        world = _world(627, 20)
-        first_request = self._local_request(world)
-        current = frame(world, 64, (.5, -60.0, 9.1))
-        session = NavigationSession(
-            "d062-local-evidence-lifecycle",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
-            planner_worker=_InlinePlanner(hold_first=True),
-            clock_ns=lambda: 1_000_000_000,
-        )
-        session.bind_source(_source())
-        session.start(first_request, current)
-        ledger = InputApplicationLedger()
-        try:
-            session.propose(
-                current,
-                _ground_anchor(current),
-                2_000_000_000,
-                input_ledger=ledger,
-            )
-            first = session.diagnostics.local_direct_admission
-            self.assertIsNotNone(first)
-            self.assertEqual(first.goal_revision, 13)
-
-            self.assertTrue(session.update_goal(
-                "d062-local-goal", 14, _goal(15.8),
-            ))
-            next_frame = frame(world, 65, (.5, -60.0, 9.1))
-            session.propose(
-                next_frame,
-                _ground_anchor(next_frame),
-                2_050_000_000,
-                input_ledger=ledger,
-            )
-            self.assertIsNone(session.diagnostics.local_direct_admission)
-        finally:
-            session.close()
-
-    def test_local_direct_selects_standable_point_from_goal_surface_overlap(self):
+    def test_same_support_ground_direct_selects_standable_point_from_goal_surface_overlap(self):
         world = _world(621, 16)
         request = self._edge_overlap_request(world)
         current = frame(world, 64, (.5, -60.0, 9.338))
         profile = ordinary_profile()
 
-        result = RouteAdmitter().admit_local_direct(
+        result = RouteAdmitter().admit_ground_direct(
             request,
             current,
             ground_profile=profile,
@@ -421,7 +276,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         self.assertIs(replay_status, QueryStatus.FEASIBLE)
         self.assertEqual(replay_dependencies, recipe.dependencies)
 
-    def test_local_direct_discards_selector_only_dependencies(self):
+    def test_same_support_ground_direct_discards_selector_only_dependencies(self):
         world = _world(624, 16)
         extra = (4, -61, 4)
         exact = ((0, -61, 9),)
@@ -452,7 +307,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 dependencies=exact,
             ),
         ):
-            result = RouteAdmitter().admit_local_direct(
+            result = RouteAdmitter().admit_ground_direct(
                 request,
                 current,
                 ground_profile=profile,
@@ -519,15 +374,13 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         self.assertIs(connected.status, QueryStatus.FEASIBLE)
         self.assertNotEqual(connected.position, endpoint_only.position)
 
-    def test_session_accepts_edge_overlap_local_route_without_terminal_failure(self):
+    def test_session_accepts_edge_overlap_ground_route_without_terminal_failure(self):
         world = _world(622, 16)
         request = self._edge_overlap_request(world)
         current = frame(world, 64, (.5, -60.0, 9.338))
         session = NavigationSession(
             "d062-edge-overlap-session",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
@@ -551,12 +404,12 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 "same_support_local_path_unavailable",
             )
             self.assertIsNotNone(session.active_route)
-            self.assertTrue(session.active_route.route_id.endswith("-local"))
+            self.assertTrue(session.active_route.route_id.endswith("-direct"))
             self.assertIsNotNone(proposal.route_decision)
         finally:
             session.close()
 
-    def test_pending_revision_blocks_stale_local_and_direct_activation(self):
+    def test_pending_revision_blocks_stale_ground_activation(self):
         half_extent = 2.5 / math.sqrt(2.0)
         cases = (
             (9, 10, 11.923964938366375, 11),
@@ -581,17 +434,12 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                     .6,
                 )
                 admitter = RouteAdmitter()
-                admitter.admit_local_direct = Mock(
-                    wraps=admitter.admit_local_direct,
-                )
                 admitter.admit_ground_direct = Mock(
                     wraps=admitter.admit_ground_direct,
                 )
                 session = NavigationSession(
                     f"d062-pending-{initial_goal_z}-session",
-                    NavigationSessionProfiles(
-                        ordinary_profile(), jump_profile(), step_profile(),
-                    ),
+                    NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
                     planner_worker=_InlinePlanner(),
                     route_admitter=admitter,
                     clock_ns=lambda: 1_000_000_000,
@@ -612,7 +460,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                     self.assertIsNotNone(initial)
                     if initial_goal_z == 9:
                         self.assertEqual(
-                            session._local_goal_request_id,
+                            session._direct_goal_request_id,
                             initial.request_id,
                         )
                     else:
@@ -635,7 +483,6 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                         proposal.report.state,
                         NavigationSessionState.NEEDS_INFORMATION,
                     )
-                    admitter.admit_local_direct.assert_not_called()
                     admitter.admit_ground_direct.assert_not_called()
                     newly_known = session.observation_request().air_positions
                     self.assertTrue(newly_known)
@@ -666,7 +513,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 finally:
                     session.close()
 
-    def test_local_direct_query_failures_keep_typed_admission_reasons(self):
+    def test_same_support_ground_direct_query_failures_keep_typed_admission_reasons(self):
         expected = {
             QueryStatus.NEEDS_INFORMATION:
                 AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION,
@@ -685,14 +532,16 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 ),
             ) as selector:
                 result = self._admit_local(_world(63, 16))
-                self.assertIs(result.status, AdmissionStatus.REJECTED)
+                self.assertIs(result.status, AdmissionStatus.NEEDS_INFORMATION
+                              if status is QueryStatus.NEEDS_INFORMATION
+                              else AdmissionStatus.NOT_APPLICABLE)
                 self.assertIs(result.reason, reason)
                 self.assertEqual(
                     selector.call_args.kwargs["connection_from"],
                     (.5, -60.0, 9.1),
                 )
 
-    def test_local_direct_exact_replay_failures_keep_typed_reasons(self):
+    def test_same_support_ground_direct_exact_replay_failures_keep_typed_reasons(self):
         expected = {
             QueryStatus.NEEDS_INFORMATION:
                 AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION,
@@ -719,7 +568,9 @@ class D062DirectWalkValidationTests(unittest.TestCase):
             ) as exact_query:
                 result = self._admit_local(_world(625, 16))
 
-                self.assertIs(result.status, AdmissionStatus.REJECTED)
+                self.assertIs(result.status, AdmissionStatus.NEEDS_INFORMATION
+                              if status is QueryStatus.NEEDS_INFORMATION
+                              else AdmissionStatus.NOT_APPLICABLE)
                 self.assertIs(result.reason, reason)
                 self.assertEqual(
                     exact_query.call_args.args[2],
@@ -754,7 +605,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 request = self._local_request(world)
 
                 class RejectingAdmitter(RouteAdmitter):
-                    def admit_local_direct(self, *args, **kwargs):
+                    def admit_ground_direct(self, *args, **kwargs):
                         return AdmissionResult(
                             AdmissionStatus.REJECTED,
                             admission_reason,
@@ -768,9 +619,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 current = frame(world, 64, (.5, -60.0, 9.1))
                 session = NavigationSession(
                     f"d062-session-{admission_reason.value}",
-                    NavigationSessionProfiles(
-                        ordinary_profile(), jump_profile(), step_profile(),
-                    ),
+                    NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
                     planner_worker=_InlinePlanner(),
                     route_admitter=RejectingAdmitter(),
                     clock_ns=lambda: 1_000_000_000,
@@ -789,7 +638,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 finally:
                     session.close()
 
-    def test_zero_length_local_direct_settles_until_goal_speed_is_satisfied(self):
+    def test_zero_length_same_support_ground_settles_until_goal_speed_is_satisfied(self):
         world = _world(66, 16)
         ledger = InputApplicationLedger()
         moving = frame(
@@ -800,16 +649,14 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         )
         session = NavigationSession(
             "d062-zero-length-local",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
         session.bind_source(_source())
         session.start_goal("d062-zero-length-goal", 1, _goal(9.8), moving)
         try:
-            admission = RouteAdmitter().admit_local_direct(
+            admission = RouteAdmitter().admit_ground_direct(
                 self._local_request(world),
                 moving,
                 ground_profile=ordinary_profile(),
@@ -823,15 +670,6 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 AdmissionReason.CANDIDATE_HAS_NO_ACTIONS,
             )
             self.assertIsNone(admission.route)
-            self.assertIs(
-                admission.local_direct_evidence.phase,
-                LocalDirectAdmissionPhase.ROUTE_BUILD,
-            )
-            self.assertIs(
-                admission.local_direct_evidence.exact_status,
-                QueryStatus.FEASIBLE,
-            )
-
             settling = session.propose(
                 moving,
                 _ground_anchor(moving),
@@ -876,16 +714,14 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_seq64_equivalent_air_fact_admits_and_revalidates_local_route(self):
+    def test_seq64_equivalent_air_fact_admits_and_revalidates_ground_route(self):
         world = _world(62, 10)
         ledger = InputApplicationLedger()
         position = (.5, -60.0, 9.1)
         initial = frame(world, 63, position)
         session = NavigationSession(
             "d062-seq64-local",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
@@ -926,7 +762,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
 
             route = session.active_route
             self.assertIsNotNone(route)
-            self.assertTrue(route.route_id.endswith("-local"))
+            self.assertTrue(route.route_id.endswith("-direct"))
             self.assertEqual(route.goal_revision, 13)
             self.assertIs(
                 proposal.report.state,
@@ -938,6 +774,29 @@ class D062DirectWalkValidationTests(unittest.TestCase):
                 ActionRouteState.RUNNING,
             )
             self.assertNotEqual(proposal.route_decision.movement, MovementV1())
+            validation = session.diagnostics.route_validation
+            self.assertIsNotNone(validation)
+            self.assertIsNotNone(validation.incumbent)
+            self.assertEqual(route.admission_observation_sequence_id, 64)
+            self.assertIs(validation.incumbent.disposition,
+                          ActiveRouteValidationDisposition.UNAFFECTED)
+            self.assertIs(validation.incumbent.reason,
+                          ActiveRouteValidationReason.NO_INTERSECTION)
+            self.assertEqual(validation.incumbent.affected_cells, ())
+            self.assertEqual(validation.incumbent.queries_used, 0)
+
+            # Admission consumed sequence 64's facts. A later equivalent
+            # observation still exercises dependency revalidation.
+            world.confirm_air(
+                ObservationStamp(world.session, 65, 65, "test-clock", 3_250_000_000),
+                changed,
+            )
+            refreshed = replace(frame(world, 65, position), changed_cells=changed)
+            continuing = session.propose(
+                refreshed, _ground_anchor(refreshed), 2_000_000_000, input_ledger=ledger,
+            )
+            self.assertIs(continuing.report.state, NavigationSessionState.EXECUTING)
+            self.assertIs(session.active_route, route)
             validation = session.diagnostics.route_validation
             self.assertIsNotNone(validation)
             self.assertIsNotNone(validation.incumbent)
@@ -962,7 +821,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_local_direct_selected_geometry_revalidates_and_stops(self):
+    def test_same_support_ground_direct_selected_geometry_revalidates_and_stops(self):
         for kind in ("support", "clearance"):
             with self.subTest(kind=kind):
                 world = _world(64, 16)
@@ -1016,12 +875,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
         )
         goal_node = SurfaceNodeId(0, 12, -60, 0)
         self.assertEqual(goal_node, SurfaceNodeId(0, 12, -60, 0))
-        graph = build_surface_graph(
-            world.view(),
-            KnownMapBounds(0, 0, -60, -60, 11, 12, False),
-            ordinary_profile(),
-            step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, -60, -60, 11, 12, False), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         request = SurfacePlanningRequest(
             21,
             "f1-d/straight_2_0-request-21",
@@ -1083,10 +937,7 @@ class D062DirectWalkValidationTests(unittest.TestCase):
             .6,
         )
         goal_node = SurfaceNodeId(0, 12, -60, 0)
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, -60, -60, 11, 12, False),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, -60, -60, 11, 12, False), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         request = SurfacePlanningRequest(
             21, "d062-retire-request", "d062-retire-goal", 16,
             world.session.value, SurfaceNodeId(0, 11, -60, 0), goal_node,

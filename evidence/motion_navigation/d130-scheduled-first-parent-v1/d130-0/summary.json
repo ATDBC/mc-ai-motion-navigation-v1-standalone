@@ -1,0 +1,37 @@
+{
+  "schema": "mc2p.d130-tooling-repair.v1",
+  "status": "PASS",
+  "source_commit": "bed060a3",
+  "public_classification": {
+    "manifest": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/classification-manifest.json",
+    "public_file_count": 4,
+    "full_manifest_file_count": 50,
+    "full_manifest_sha256": "0c69ea7f59de5513e62b6c748d6aae0319e2620ac46ef30754273969f36f4f5d",
+    "private_logs_required_for_public_validation": false,
+    "missing_or_tampered_public_file_rejected": true,
+    "public_entry_must_match_full_manifest": true
+  },
+  "timing_order": {
+    "same_tick_events": [
+      "default_exhausted",
+      "window_applied"
+    ],
+    "pending_movement_sampled": true,
+    "java_modified": false
+  },
+  "verification": {
+    "direct": "31/31",
+    "adjacent": "94/95",
+    "adjacent_known_baseline_failure": "tests.test_d122_python_timing_repair.TimingRepairTests.test_unaccepted_cancel_does_not_retire_default",
+    "standalone_config": "39/39",
+    "standalone_export_file_count": 3570,
+    "standalone_d129": "7/7"
+  },
+  "boundaries": {
+    "minecraft_or_fabric_run": false,
+    "production_motion_code_modified": false,
+    "java_or_wire_modified": false,
+    "session_modified": false,
+    "historical_manifest_or_log_rewritten": false
+  }
+}

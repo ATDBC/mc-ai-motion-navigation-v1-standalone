@@ -1,0 +1,18 @@
+{
+  "files": {
+    "AGENTS.md": "7aa5d5326f9be7f36f5fa9b1f439fb4580a3a06a549d9cf97d10d994d2784af4",
+    "config/motion-navigation/standalone-export-v1.json": "bf12b9c4a2575a514878b5cb8efd5890bcdf257057460451438ea521cd332a00",
+    "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/DeploymentStepV3.java": "d79de9ccb10c66dc1c96c70ee1b8a120fac404cd8d9d76be40544c1bd50f9ba2",
+    "docs/motion_navigation/acceptance/d134-bounded-scheduled-movement-stream.md": "216003a306fcb55e4491d0ab950d8e36c666a2d491c5efb6ca8c97b6514705e3",
+    "docs/motion_navigation/acceptance/defect-ledger.md": "d46e6b55e410732058926948539dfe7567f7888df5e22f85ef5367a22f4d966c",
+    "docs/motion_navigation/decisions/0135-admit-d134-stream-through-deployment-step.md": "508f7ca8293369d814347200a9ce8d5f6c821b1d71618c196d39f4c160ca4701",
+    "docs/motion_navigation/stages/d134-bounded-scheduled-movement-stream-plan.md": "f40a882d65986f59136c3336844ab159c2a3487d9ccb0916ea299cb7600a9a7a",
+    "packaging/motion-navigation-standalone/AGENTS.md": "c0beb4aed7ecbb2cb547d94e23c13c84d7ef8638c59562edc44ed27866e14e4a",
+    "packaging/motion-navigation-standalone/README.md": "10bb66e9694a4b8adf6c964e8ea48f26b231757b6437cdacc195b19282817eac",
+    "tests/java/DeploymentStepV3Test.java": "acbea915370f7936bcad7e0740b24ee4d4df8bc42e6726dbec17e0bed2558121",
+    "tests/motion_nav/test_standalone_export.py": "93621178de6d552984808648fe97c4ee8a8e90a3ed5dd210e0b17dd47a01efda",
+    "tests/test_java_observation_request_v3_protocol.py": "30bc92750cf20517ee0de6d2c3a653664e075fe1c00a6bc0c3520780fe9c9f9c"
+  },
+  "normalization": "CRLF_TO_LF",
+  "schema": "mc2p.d135-semantic-hashes.v1"
+}

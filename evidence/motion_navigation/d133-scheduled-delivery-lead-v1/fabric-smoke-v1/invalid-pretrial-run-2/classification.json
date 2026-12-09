@@ -1,0 +1,10 @@
+{
+  "source_run": "D:\\My_project\\mc_ai\\artifacts\\fabric-deployment\\20261023T114546771824Z-592c80c7",
+  "repair": "record Fabric dispatch timestamp directly before formal driver tick",
+  "classification": "INVALID_PRETRIAL_RUN/fixture-adapter",
+  "fabric_started": true,
+  "first_movement_trial_started": false,
+  "schema": "mc2p.d133-invalid-pretrial.v1",
+  "consumes_attempt": false,
+  "error": "FabricScheduledTrial missing calculator-only realtime field before dispatch"
+}

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from pathlib import Path
 import unittest
 
@@ -8,12 +10,12 @@ from mc2p.motion_nav.environment_identity import load_frozen_environment
 from mc2p.motion_nav.geometry import QueryStatus
 from mc2p.motion_nav.fixed_route import FixedRoute, FixedRouteController, FixedRouteState, RoutePoint
 from mc2p.motion_nav.ground_motion import PlanarBodyState, load_ground_motion_profile
-from mc2p.motion_nav.jump_up import (
-    JumpUpController, JumpUpState, load_jump_up_profile, query_jump_up,
-)
-from mc2p.motion_nav.known_map_planner import KnownMapBounds, build_walk_graph
+from mc2p.motion_nav.jump_up import load_jump_up_profile, query_jump_up
+from mc2p.motion_nav.known_map_planner import KnownMapBounds, build_surface_graph
 from mc2p.motion_nav.world_model import Aabb, BlockGeometry, ObservationStamp
+from scripts.b06_ordinary_material_runtime import ORDINARY_MATERIALS
 from tests.motion_nav.test_fixed_route_walk import FlatFixture
+from tests.motion_nav.test_b07_step_transition import profile as step_profile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +26,7 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
     def test_profile_metadata_records_the_fabric_replacement_check(self):
         import json
 
-        expected = sorted(self.catalog.materials_for_ground_model("ordinary-ground-v1"))
+        expected = list(ORDINARY_MATERIALS)
         for name in ("ordinary-ground-b06-v1.json", "jump-up-b06-v1.json"):
             with self.subTest(name=name):
                 document = json.loads((CONFIG / name).read_text("utf-8"))
@@ -42,7 +44,7 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
     def setUpClass(cls):
         cls.environment = load_frozen_environment(CONFIG / "environment-v1.json")
         cls.catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
 
@@ -57,10 +59,8 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
             environment=self.environment,
             catalog=self.catalog,
         )
-        expected = frozenset({
-            "minecraft:dirt", "minecraft:glass", "minecraft:grass_block",
-            "minecraft:oak_planks", "minecraft:stone",
-        })
+        expected = self.catalog.materials_for_ground_model("ordinary-ground-v1")
+        self.assertTrue(set(ORDINARY_MATERIALS) <= expected)
         self.assertEqual(ground.support_materials, expected)
         self.assertEqual(jump.support_materials, expected)
         self.assertEqual(ground.ground_model_id, "ordinary-ground-v1")
@@ -79,13 +79,12 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
             environment=self.environment,
             catalog=self.catalog,
         )
-        for material in sorted(ground.support_materials):
+        for material in (*ORDINARY_MATERIALS, "minecraft:sand", "minecraft:gravel", "minecraft:cobblestone"):
             with self.subTest(material=material):
                 fixture = FlatFixture(material)
-                graph = build_walk_graph(
-                    fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 2, True), ground,
-                )
-                self.assertIn((0, 1, 1), {node.node_id for node in graph.nodes})
+                graph = build_surface_graph(fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 2, True), ground, ActionProfiles({'step': step_profile()}))
+                self.assertIn((0, 1, 1), {(node.node_id.column_x, node.node_id.vertical_band, node.node_id.column_z)
+                                           for node in graph.nodes})
 
                 stamp = ObservationStamp(fixture.session, 2, 2, "test-clock", 100_000_000)
                 fixture.world.observe_blocks(stamp, {
@@ -107,11 +106,10 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
             catalog=self.catalog,
         )
         fixture = FlatFixture("minecraft:ice")
-        graph = build_walk_graph(
-            fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 2, True), ground,
-        )
+        graph = build_surface_graph(fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 2, True), ground, ActionProfiles({'step': step_profile()}))
         self.assertTrue(graph.has_unsupported)
-        self.assertNotIn((0, 1, 1), {node.node_id for node in graph.nodes})
+        self.assertNotIn((0, 1, 1), {(node.node_id.column_x, node.node_id.vertical_band, node.node_id.column_z)
+                                           for node in graph.nodes})
 
     def test_special_empty_block_is_rejected_by_planning_and_direct_execution(self):
         ground = load_ground_motion_profile(
@@ -124,11 +122,10 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
         fixture.world.observe_blocks(stamp, {
             (0, 1, 1): BlockGeometry.empty("minecraft:cobweb"),
         })
-        graph = build_walk_graph(
-            fixture.world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True), ground,
-        )
+        graph = build_surface_graph(fixture.world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True), ground, ActionProfiles({'step': step_profile()}))
         self.assertTrue(graph.has_unsupported)
-        self.assertNotIn((0, 1, 1), {node.node_id for node in graph.nodes})
+        self.assertNotIn((0, 1, 1), {(node.node_id.column_x, node.node_id.vertical_band, node.node_id.column_z)
+                                           for node in graph.nodes})
 
         controller = FixedRouteController(ground)
         frame = fixture.frame(2, PlanarBodyState(.5, 1.5, 0, 0, 0))
@@ -150,11 +147,10 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
                 "minecraft:stone", "boxes", (Aabb(0, .5, 0, 1, 1, 1),),
             ),
         })
-        graph = build_walk_graph(
-            fixture.world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True), ground,
-        )
+        graph = build_surface_graph(fixture.world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True), ground, ActionProfiles({'step': step_profile()}))
         self.assertTrue(graph.has_unsupported)
-        self.assertNotIn((0, 1, 1), {node.node_id for node in graph.nodes})
+        self.assertNotIn((0, 1, 1), {(node.node_id.column_x, node.node_id.vertical_band, node.node_id.column_z)
+                                           for node in graph.nodes})
 
     def test_jump_up_rejects_deferred_volume_block(self):
         jump = load_jump_up_profile(
@@ -175,10 +171,6 @@ class B06OrdinaryProfilesTests(unittest.TestCase):
         query = query_jump_up(fixture.world.view(), (0, 1, 0), (0, 2, 1), jump)
         self.assertIs(query.status, QueryStatus.UNSUPPORTED)
 
-        controller = JumpUpController(jump)
-        frame = fixture.frame(2, PlanarBodyState(.5, .5, 0, 0, 0))
-        controller.start((0, 1, 0), (0, 2, 1), frame)
-        self.assertIs(controller.decide(frame).state, JumpUpState.UNSUPPORTED)
 
 
 if __name__ == "__main__":

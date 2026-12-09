@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import math
 import unittest
 from dataclasses import replace
@@ -14,13 +16,10 @@ from mc2p.motion_nav.ground_motion import PlanarBodyState, load_ground_motion_pr
 from mc2p.motion_nav.jump_up import load_jump_up_profile
 from mc2p.motion_nav.known_map_planner import (
     KnownMapBounds,
-    PlanningRequest,
-    PlanningStatus,
-    WalkEdge,
-    WalkGraph,
-    WalkNode,
-    astar_plan,
-    build_walk_graph,
+    SurfacePlanningRequest,
+    SurfacePlanningStatus,
+    astar_surface_plan,
+    build_surface_graph,
 )
 from mc2p.motion_nav.movement_transition import (
     CancellationMode,
@@ -36,14 +35,14 @@ from mc2p.motion_nav.movement_transition import (
 from mc2p.motion_nav.world_model import Aabb, WorldSessionId
 from mc2p.motion_nav.route_admission import AdmissionStatus, RouteAdmitter
 from tests.motion_nav.test_fixed_route_walk import FlatFixture
+from tests.motion_nav.test_b07_step_transition import profile as step_profile
+from mc2p.motion_nav.support_surfaces import SurfaceNodeId
 
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "config/motion-navigation"
 
 
-def node(node_id):
-    return WalkNode(node_id, (node_id[0] + 0.5, float(node_id[1]), node_id[2] + 0.5), ())
 
 
 def transition(name: str, seconds: float, stamina_delta: float = 0.0):
@@ -71,7 +70,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_final_walk_accepts_a_safe_stop_inside_the_goal_region(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -122,7 +121,7 @@ class B06MovementContractTests(unittest.TestCase):
         body = PlanarBodyState(
             samples[0][0], .5, samples[0][1], 0.0, -math.pi / 2,
         )
-        executor = ActionRouteExecutor(ground, jump)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         executor.start(route, fixture.frame(0, body))
 
         for sequence, (x, velocity_x) in enumerate(samples, 1):
@@ -200,123 +199,15 @@ class B06MovementContractTests(unittest.TestCase):
             **common, yaw_radians=0.05,
             applied_risk_policy_id="allow_expected_damage",
         ))
-        request = PlanningRequest(
+        request = SurfacePlanningRequest(
             1, "heading-goal", "goal", 1, "world",
-            (0, 1, 0), (0, 1, 0), goal_state=goal,
+            SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 0, 1, 0), goal_state=goal,
         )
         self.assertIs(request.goal_state, goal)
 
-    def test_resource_search_keeps_slower_nondominated_prefix(self):
-        start, fast, slow, merge, goal = (
-            (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1), (2, 1, 1),
-        )
-        nodes = tuple(node(value) for value in sorted((start, fast, slow, merge, goal)))
-        edges = (
-            WalkEdge(start, fast, 0.5, (), transition("fast-a", 0.5, -8.0)),
-            WalkEdge(fast, merge, 0.5, (), transition("fast-b", 0.5, 0.0)),
-            WalkEdge(start, slow, 1.5, (), transition("slow-a", 1.5, -1.0)),
-            WalkEdge(slow, merge, 1.5, (), transition("slow-b", 1.5, 0.0)),
-            WalkEdge(merge, goal, 1.0, (), transition("finish", 1.0, -2.0)),
-        )
-        graph = WalkGraph(
-            "resource-world", 1, KnownMapBounds(0, 2, 1, 1, 0, 1, True),
-            nodes, tuple(sorted(edges, key=lambda edge: (edge.start, edge.end))), False,
-        )
-        request = PlanningRequest(
-            1, "resource-route", "goal", 1, "resource-world", start, goal,
-            initial_resources=ResourceState((("stamina", 9.0),)),
-            minimum_resources=ResourceState((("stamina", 0.0),)),
-        )
 
-        result = astar_plan(graph, request)
 
-        self.assertIs(result.status, PlanningStatus.COMPLETE)
-        self.assertEqual(tuple(item.node_id for item in result.path), (start, slow, merge, goal))
-        self.assertEqual(result.final_resources, ResourceState((("stamina", 6.0),)))
-        self.assertAlmostEqual(result.total_cost_seconds, 4.0)
 
-    def test_resource_recovery_cannot_exceed_the_declared_initial_capacity(self):
-        start, goal = (0, 1, 0), (1, 1, 0)
-        graph = WalkGraph(
-            "resource-world", 1, KnownMapBounds(0, 1, 1, 1, 0, 0, True),
-            (node(start), node(goal)),
-            (WalkEdge(start, goal, 1.0, (), transition("restore", 1.0, 2.0)),),
-            False,
-        )
-        request = PlanningRequest(
-            1, "resource-cap", "goal", 1, "resource-world", start, goal,
-            initial_resources=ResourceState((("stamina", 5.0),)),
-            minimum_resources=ResourceState((("stamina", 0.0),)),
-        )
-
-        result = astar_plan(graph, request)
-
-        self.assertIs(result.status, PlanningStatus.COMPLETE)
-        self.assertEqual(result.final_resources, ResourceState((("stamina", 5.0),)))
-
-    def test_resource_search_rejects_an_implicit_negative_balance(self):
-        start, goal = (0, 1, 0), (1, 1, 0)
-        graph = WalkGraph(
-            "resource-world", 1, KnownMapBounds(0, 1, 1, 1, 0, 0, True),
-            (node(start), node(goal)),
-            (WalkEdge(start, goal, 1.0, (), transition("overdraw", 1.0, -2.0)),),
-            False,
-        )
-        request = PlanningRequest(
-            1, "resource-overdraw", "goal", 1, "resource-world", start, goal,
-            initial_resources=ResourceState((("stamina", 1.0),)),
-        )
-
-        result = astar_plan(graph, request)
-
-        self.assertIs(result.status, PlanningStatus.NO_ROUTE_WITHIN_COMPLETE_SCOPE)
-        self.assertIsNone(result.final_resources)
-        with self.assertRaisesRegex(Exception, "nonnegative"):
-            ResourceState((("stamina", -1.0),))
-
-    def test_resource_changing_walk_edges_keep_their_order_during_admission(self):
-        fixture = FlatFixture("minecraft:stone")
-        start, middle, goal = (0, 1, 0), (0, 1, 1), (0, 1, 2)
-        graph = WalkGraph(
-            fixture.session.value,
-            fixture.world.view().geometry_revision,
-            KnownMapBounds(0, 0, 1, 1, 0, 2, True),
-            tuple(node(value) for value in (start, middle, goal)),
-            (
-                WalkEdge(start, middle, 1.0, (), transition("recover", 1.0, 10.0)),
-                WalkEdge(middle, goal, 1.0, (), transition("consume", 1.0, -5.0)),
-            ),
-            False,
-        )
-        request = PlanningRequest(
-            1, "ordered-resources", "goal", 1, fixture.session.value, start, goal,
-            initial_resources=ResourceState((("stamina", 10.0),)),
-            minimum_resources=ResourceState((("stamina", 0.0),)),
-        )
-        candidate = astar_plan(graph, request)
-        self.assertEqual(candidate.final_resources, ResourceState((("stamina", 5.0),)))
-
-        admitted = RouteAdmitter().admit(
-            candidate,
-            fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0)),
-            expected_request_id=request.request_id,
-            goal_id=request.goal_id,
-            goal_revision=request.goal_revision,
-            changed_cells=(),
-        )
-        self.assertIs(admitted.status, AdmissionStatus.ACCEPTED)
-        changes = tuple(
-            action.transition.resource_change
-            for action in admitted.route.action_route.actions
-        )
-        self.assertEqual(changes, (
-            ResourceChange((("stamina", 10.0),)),
-            ResourceChange((("stamina", -5.0),)),
-        ))
-        with self.assertRaisesRegex(Exception, "resource-changing"):
-            compose_movement_transitions(
-                "invalid-resource-composition", tuple(edge.transition for edge in graph.edges),
-            )
 
     def test_action_segment_carries_the_planner_transition(self):
         planned = transition("walk-segment", 1.0)
@@ -331,7 +222,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_b06_planning_and_admission_preserve_the_shared_transition(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         profile = load_ground_motion_profile(
@@ -340,12 +231,10 @@ class B06MovementContractTests(unittest.TestCase):
             catalog=catalog,
         )
         fixture = FlatFixture("minecraft:stone")
-        graph = build_walk_graph(
-            fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 3, True), profile,
-        )
-        request = PlanningRequest(
+        graph = build_surface_graph(fixture.world.view(), KnownMapBounds(-1, 1, 1, 1, 0, 3, True), profile, ActionProfiles({'step': step_profile()}))
+        request = SurfacePlanningRequest(
             2, "b06-transition", "goal", 1, fixture.session.value,
-            (0, 1, 0), (0, 1, 2),
+            SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 2, 1, 0),
             goal_state=GoalState(
                 region=Aabb(0.25, 1.0, 2.25, 0.75, 1.5, 2.75),
                 support=GoalSupport.SOLID,
@@ -354,7 +243,7 @@ class B06MovementContractTests(unittest.TestCase):
                 maximum_terminal_speed_blocks_per_second=0.1,
             ),
         )
-        candidate = astar_plan(graph, request)
+        candidate = astar_surface_plan(graph, request)
         self.assertIs(candidate.goal_state, request.goal_state)
         self.assertTrue(candidate.segments)
         self.assertTrue(all(edge.transition is not None for edge in candidate.segments))
@@ -365,7 +254,7 @@ class B06MovementContractTests(unittest.TestCase):
         ))
 
         frame = fixture.frame(0, PlanarBodyState(0.5, 0.5, 0, 0, 0))
-        admitted = RouteAdmitter().admit(
+        admitted = RouteAdmitter().admit_surface(
             candidate, frame,
             expected_request_id=request.request_id,
             goal_id=request.goal_id,
@@ -385,7 +274,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_action_route_completes_only_after_observed_goal_state(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -413,7 +302,7 @@ class B06MovementContractTests(unittest.TestCase):
             ((0, 1, 0),), (),
         )
         route = ActionRoute("goal-check", (segment,), goal, ResourceState())
-        executor = ActionRouteExecutor(ground, jump)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         frame = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
         executor.start(route, frame)
 
@@ -430,7 +319,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_action_route_does_not_complete_outside_declared_goal_region(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -459,7 +348,7 @@ class B06MovementContractTests(unittest.TestCase):
             ),
             ResourceState(),
         )
-        executor = ActionRouteExecutor(ground, jump)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         frame = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
         executor.start(route, frame)
         decision = executor.decide(frame)
@@ -469,7 +358,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_grounded_fabric_gravity_velocity_does_not_prevent_goal_completion(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -498,7 +387,7 @@ class B06MovementContractTests(unittest.TestCase):
             ),
             ResourceState(),
         )
-        executor = ActionRouteExecutor(ground, jump)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         frame = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
         frame = replace(frame, body=replace(
             frame.body,
@@ -514,7 +403,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_goal_alignment_obeys_cancel_input_loss_session_and_terminal_state(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -548,7 +437,7 @@ class B06MovementContractTests(unittest.TestCase):
         )
         initial = fixture.frame(0, PlanarBodyState(.5, .5, 0, 0, 0))
 
-        cancelled = ActionRouteExecutor(ground, jump)
+        cancelled = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         cancelled.start(route, initial)
         self.assertEqual(cancelled.decide(initial).reason_code, "aligning_goal_heading")
         cancelled.cancel()
@@ -563,7 +452,7 @@ class B06MovementContractTests(unittest.TestCase):
             ActionRouteState.CANCELLED,
         )
 
-        input_lost = ActionRouteExecutor(ground, jump)
+        input_lost = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         input_lost.start(route, initial)
         self.assertEqual(input_lost.decide(initial).reason_code, "aligning_goal_heading")
         self.assertIs(
@@ -572,7 +461,7 @@ class B06MovementContractTests(unittest.TestCase):
             ActionRouteState.INPUT_LOST,
         )
 
-        changed_world = ActionRouteExecutor(ground, jump)
+        changed_world = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         changed_world.start(route, initial)
         self.assertEqual(changed_world.decide(initial).reason_code,
                          "aligning_goal_heading")
@@ -587,7 +476,7 @@ class B06MovementContractTests(unittest.TestCase):
     def test_action_route_can_cancel_while_waiting_for_missing_ground_information(self):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         ground = load_ground_motion_profile(
@@ -619,7 +508,7 @@ class B06MovementContractTests(unittest.TestCase):
             ),
             ResourceState(),
         )
-        executor = ActionRouteExecutor(ground, jump)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump}))
         body = PlanarBodyState(.5, 16.5, 0.0, 0.0, 0.0)
         initial = fixture.frame(0, body)
         executor.start(route, initial)

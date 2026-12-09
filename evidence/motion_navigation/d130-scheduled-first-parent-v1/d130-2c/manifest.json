@@ -1,0 +1,60 @@
+{
+  "schema": "mc2p.evidence-manifest.v1",
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "sha256": "7a5991153977bf885859297291d52a1ff4ce82b4658f836d839f3c8195fbb0b8",
+      "bytes": 102035
+    },
+    {
+      "path": "docs/motion_navigation/stages/d130-scheduled-first-parent-plan.md",
+      "sha256": "adb6c28e0e38f91bd9c85eff5c2f0da118fd9a5eba5bb6e2b9d8e845dcb79fba",
+      "bytes": 8476
+    },
+    {
+      "path": "docs/motion_navigation/acceptance/d130-scheduled-first-parent.md",
+      "sha256": "1e346a5810b6681d2c10f9e58880d7789a7b58554c1cc82aaff9bd89810f32a5",
+      "bytes": 9516
+    },
+    {
+      "path": "scripts/d123_fabric_transport.py",
+      "sha256": "2c570a45e1e27cda0232fc96fcd851d057b42c865acfcfe2dcab087793d83478",
+      "bytes": 63350
+    },
+    {
+      "path": "scripts/d130_scheduled_trial.py",
+      "sha256": "cbacab688aaf1169980a4250b538883fbd97ddf7bc8ec66d05cb1cc3a732ef21",
+      "bytes": 30532
+    },
+    {
+      "path": "tests/motion_nav/test_d130_shared_trial_runner.py",
+      "sha256": "ccf83b06343dce29e98707325423b9eb9405739fcb1161b3e8b44ba75ab28f1b",
+      "bytes": 7873
+    },
+    {
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2c/README.md",
+      "sha256": "b0864016c81ad0b17a6cb2448799c60a3e53fa8dc1df9d77f1fcf4373883ed00",
+      "bytes": 1046
+    },
+    {
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2c/summary.json",
+      "sha256": "6e746262493604bc5887ebc51ab46a914a28e4405edf43e097e28076206f9747",
+      "bytes": 998
+    },
+    {
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2c/red.txt",
+      "sha256": "01f4f5d0ee99f37b1d5f4e54a7b1b1590a456d4e5a48bbcd56a04983db1fcd55",
+      "bytes": 4391
+    },
+    {
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2c/green.txt",
+      "sha256": "e1941c4d6dcb97fcb99639b3f024e39ede91caccf66ec2849a4bb62ca302066d",
+      "bytes": 3259
+    },
+    {
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2c/adjacent-tool-record.txt",
+      "sha256": "09c3b7830bc1e86989069fd104096f003f1c5940f48a1c45b63f842a3f7f1b01",
+      "bytes": 3931
+    }
+  ]
+}

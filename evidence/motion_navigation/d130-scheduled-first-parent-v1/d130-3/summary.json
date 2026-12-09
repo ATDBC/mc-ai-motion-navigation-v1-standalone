@@ -1,0 +1,54 @@
+{
+  "adjacent_tests": "25/25",
+  "calibration": {
+    "absolute_drift_ratio": 0.0036939949197986014,
+    "after_hot_ms": [
+      390.0705,
+      374.4248,
+      375.8195,
+      391.4507,
+      389.8383
+    ],
+    "after_median_ms": 389.8383,
+    "before_hot_ms": [
+      391.2837,
+      398.4074,
+      378.0791,
+      375.167,
+      391.8187
+    ],
+    "before_median_ms": 391.2837,
+    "comparable": true,
+    "samples_each": 5
+  },
+  "candidate_k": 11,
+  "candidate_wait_ms": 550,
+  "component_matrix": {
+    "all_passed": true,
+    "passed": 19,
+    "total": 19
+  },
+  "fabric_authorized": false,
+  "fabric_ran": false,
+  "hot_path": {
+    "max_ms": 418.2512,
+    "median_ms": 388.1773,
+    "p95_ms": 392.7192,
+    "p99_ms": 412.1056,
+    "samples": 100
+  },
+  "invalid_performance_runs": 1,
+  "preanchor_prepare": {
+    "max_ms": 1515.0895,
+    "median_ms": 1418.21735,
+    "p95_ms": 1450.2619,
+    "p99_ms": 1460.079,
+    "samples": 100
+  },
+  "release_gate": "not_run",
+  "schema": "mc2p.d130-stage-3-summary.v1",
+  "status": "completed",
+  "targeted_tests": "34/34",
+  "timing_samples": 100,
+  "within_stage_limit": true
+}

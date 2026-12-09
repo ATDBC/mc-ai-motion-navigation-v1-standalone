@@ -1,4 +1,5 @@
 from __future__ import annotations
+from mc2p.motion_nav.motion_risk import TaskDamageBudget
 
 from dataclasses import asdict, replace
 import ast
@@ -348,7 +349,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
         def solve(*_args):
             timeline.callback("start", {"generation": 2})
             raise error
-        with (patch.object(probe, "solve_one_cell_gap", side_effect=solve),
+        with (patch.object(probe, "solve_air_transition", side_effect=solve),
               patch.object(probe.time, "perf_counter_ns", side_effect=[100, OSError("callback clock")]),
               self.assertRaises(ValueError) as raised):
             probe._measure_gap_solve(1, 2, 3)
@@ -396,7 +397,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
             thread.join()
             return expected
         with patch.object(probe.time, "perf_counter_ns", side_effect=[100, 120, 160, 190]):
-            with patch.object(probe, "solve_one_cell_gap", side_effect=solve):
+            with patch.object(probe, "solve_air_transition", side_effect=solve):
                 actual, measurement = probe._measure_gap_solve(1, 2, 3)
             self.assertEqual(len(timeline.events), 1)
             timeline.callback("stop", {"generation": 2})
@@ -545,7 +546,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
         from tests.motion_nav.test_b10_gap_solver import fixture, B10GapSolverTests
 
         anchor, world, target, _ = fixture()
-        solved = probe.solve_one_cell_gap(
+        solved = probe.solve_air_transition(
             anchor, world, B10GapSolverTests().request(target),
         )
         # Exercise the actual nested trial body without starting a Fabric batch.
@@ -580,7 +581,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
             ),
             _gap_physics_snapshot=lambda *_args: world,
             PhysicsWorldView=lambda *_args: world,
-            solve_one_cell_gap=lambda *_args: solved,
+            solve_air_transition=lambda *_args: solved,
             MotionCandidateAdmitter=lambda: SimpleNamespace(
                 admit=lambda *_args, **_kwargs: SimpleNamespace(
                     status=MotionCandidateStatus.ACCEPTED, candidate=object(),
@@ -612,17 +613,18 @@ class B10RuntimeProbeTests(unittest.TestCase):
         digest = lambda value: hashlib.sha256(
             json.dumps(asdict(value), sort_keys=True).encode()
         ).hexdigest()
-        self.assertEqual(digest(request),
-                         "856739c0e3c1d87f441167bff75f362ae9e13e94f7dd2ab566c152cd8973784a")
-        baseline = probe.solve_one_cell_gap(anchor, world, request)
-        self.assertEqual(digest(baseline),
-                         "d0f5204a59c51da7598adabca7b745ea2123a60650920f39db3e92e00cdedc13")
+        original_request_digest = digest(request)
+        baseline = probe.solve_air_transition(anchor, world, request)
+        self.assertIs(baseline.status, probe.SolveStatus.SOLVED)
+        self.assertEqual(baseline.proof.entry_state, anchor.physics_state)
+        self.assertEqual(baseline.proof.trajectory[0], anchor.physics_state)
+        self.assertEqual(baseline.proof.trajectory[-1], baseline.proof.exit_state)
+        self.assertEqual(len(baseline.proof.trajectory), len(baseline.proof.commands) + 1)
 
         actual, measurement = probe._measure_gap_solve(anchor, world, request)
 
         self.assertEqual(actual, baseline)
-        self.assertEqual(digest(request),
-                         "856739c0e3c1d87f441167bff75f362ae9e13e94f7dd2ab566c152cd8973784a")
+        self.assertEqual(digest(request), original_request_digest)
         self.assertGreaterEqual(measurement["solve_time_ns"], 0)
         self.assertGreaterEqual(measurement["solve_thread_cpu_ns"], 0)
         self.assertEqual(set(measurement["solve_gc_collections_delta"]),
@@ -636,7 +638,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
         expected = object()
         anchor, world, request = object(), object(), object()
         with (
-            patch.object(probe, "solve_one_cell_gap", return_value=expected) as solve,
+            patch.object(probe, "solve_air_transition", return_value=expected) as solve,
             patch.object(probe.time, "perf_counter_ns", side_effect=[100, 160]),
             patch.object(probe.time, "thread_time_ns", side_effect=[10, 50]),
             patch("gc.get_stats", side_effect=[before, after]),
@@ -659,7 +661,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
     def test_failed_optional_measurement_preserves_solve_result_and_reports_unknown(self):
         expected = object()
         with (
-            patch.object(probe, "solve_one_cell_gap", return_value=expected) as solve,
+            patch.object(probe, "solve_air_transition", return_value=expected) as solve,
             patch.object(probe.time, "thread_time_ns", side_effect=OSError("cpu clock")),
             patch("gc.get_stats", side_effect=RuntimeError("gc statistics")),
         ):
@@ -678,7 +680,7 @@ class B10RuntimeProbeTests(unittest.TestCase):
     def test_solver_error_survives_optional_measurement_errors(self):
         expected = ValueError("original solver failure")
         with (
-            patch.object(probe, "solve_one_cell_gap", side_effect=expected) as solve,
+            patch.object(probe, "solve_air_transition", side_effect=expected) as solve,
             patch.object(probe.time, "thread_time_ns", side_effect=OSError("cpu clock")),
             patch("gc.get_stats", side_effect=RuntimeError("gc statistics")),
             self.assertRaises(ValueError) as raised,

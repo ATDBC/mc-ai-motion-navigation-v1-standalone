@@ -55,6 +55,7 @@ class ActionPreconditionTests(unittest.TestCase):
 
         result = check_action_precondition(
             _drop_route(), 0, frame, task_id="navigation-task",
+            require_landing_sight=True,
         )
 
         self.assertIs(
@@ -85,6 +86,7 @@ class ActionPreconditionTests(unittest.TestCase):
 
         result = check_action_precondition(
             _drop_route(), 0, frame, task_id="navigation-task",
+            require_landing_sight=True,
         )
 
         self.assertIs(result.status, ActionPreconditionStatus.READY)
@@ -126,6 +128,7 @@ class ActionPreconditionTests(unittest.TestCase):
         result = check_action_precondition(
             route, 0, frame, task_id="navigation-task",
             acquisition_grant=grant,
+            require_landing_sight=True,
         )
 
         self.assertIs(result.status, ActionPreconditionStatus.READY)
@@ -177,6 +180,7 @@ class ActionPreconditionTests(unittest.TestCase):
                 result = check_action_precondition(
                     route, 0, frame, task_id="navigation-task",
                     acquisition_grant=grant,
+                    require_landing_sight=True,
                 )
 
                 self.assertIs(
@@ -201,6 +205,7 @@ class ActionPreconditionTests(unittest.TestCase):
 
         result = check_action_precondition(
             _drop_route(), 0, frame, task_id="navigation-task",
+            require_landing_sight=True,
         )
 
         self.assertIs(result.status, ActionPreconditionStatus.REJECTED)
@@ -223,6 +228,7 @@ class ActionPreconditionTests(unittest.TestCase):
 
         result = check_action_precondition(
             _drop_route(), 0, frame, task_id="navigation-task",
+            require_landing_sight=True,
         )
 
         self.assertIs(

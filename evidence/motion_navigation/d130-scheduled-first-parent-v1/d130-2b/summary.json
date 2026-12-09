@@ -1,0 +1,50 @@
+{
+  "schema_version": "mc2p.d130-shared-trial-runner-summary.v1",
+  "status": "partial",
+  "completed_scope": [
+    "shared_phase_runner",
+    "formal_calculator_two_jump",
+    "d130_component_wrapper",
+    "d130_fabric_wrapper_entry"
+  ],
+  "open_scope": [
+    "concrete_fabric_phase_adapter",
+    "formal_d123_launcher_integration",
+    "windows_k_calibration"
+  ],
+  "component_results": {
+    "pre_anchor_380_ms": "completed_at_reserved_tick",
+    "pre_anchor_1400_ms": "completed_at_reserved_tick",
+    "post_anchor_100_ms_k8": "completed_at_reserved_tick",
+    "post_anchor_150_ms_k3": "scheduled_start_missed/local_before_dispatch"
+  },
+  "checks": {
+    "d130_targeted": {
+      "passed": 23,
+      "failed": 0
+    },
+    "d116_adjacent": {
+      "passed": 6,
+      "failed": 0
+    },
+    "standalone_config": {
+      "passed": 39,
+      "failed": 0
+    },
+    "standalone_d130": {
+      "passed": 23,
+      "failed": 0
+    },
+    "standalone_files": 3607
+  },
+  "code_budget": {
+    "net_runner_lines": 584,
+    "new_test_lines": 144,
+    "other_test_lines": 44,
+    "wrapper_lines": 15,
+    "limit": 800,
+    "further_framework_expansion_stopped": true
+  },
+  "fabric_run": false,
+  "product_conclusion_from_interrupted_runs": "none"
+}

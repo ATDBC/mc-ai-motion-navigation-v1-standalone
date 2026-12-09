@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from uuid import UUID
 
 from scripts.fabric_deployment_launch import ROOT, _hash
 from scripts.build_fabric_deployment_probe import (
@@ -20,6 +21,10 @@ JAVA = ROOT / ".venv/Library/lib/jvm/bin/java.exe"
 SURFACE_NATIVE_LIBRARY = (
     ROOT / "artifacts/surface-cache/native-build/Release/surface_cache.dll"
 )
+SERVER_OBSERVATION_NAMED_JAR = (
+    ROOT / "deployment/fabric-server-observation/build/devlibs/mc2p-server-observation-0.1.0-dev.jar"
+)
+FIXTURE_ENTITY_TRUTH_FILENAME = "fixture-entity-truth.jsonl"
 SERVER_SHA1 = "450698d1863ab5180c25d7c804ef0fe6369dd1ba"
 
 
@@ -52,8 +57,9 @@ def prepare_server(target: Path, *, seed: int, port: int, world_name: str = "wor
     if (type(world_name) is not str
             or re.fullmatch(r"world|mc2p-visibility-[a-z0-9-]{1,80}", world_name) is None):
         raise ValueError("unapproved local test world name")
-    if type(fixture_animals) is not bool or (fixture_animals and not world_name.startswith('mc2p-visibility-')):
-        raise ValueError('authored animals require an explicit visibility fixture')
+    # Animals are opt-in: the visibility fixtures and the entity demo (D173 cows) author them.
+    if type(fixture_animals) is not bool:
+        raise ValueError('fixture_animals must be a bool')
     fixture_evidence = []
     if c1_fixture is not None:
         from scripts.build_fabric_c1_fixture import (
@@ -129,7 +135,8 @@ def client_environment(base: dict[str, str], *, token: str, server_port: int, ip
                        physics_tick_diagnostics: bool = False,
                        control_diagnostics: bool = False,
                        ftick_diagnostics: bool = False,
-                       session_timeout_seconds: float = 240.0) -> dict[str, str]:
+                       session_timeout_seconds: float = 240.0,
+                       allow_respawn: bool = False) -> dict[str, str]:
     _port(server_port)
     _port(ipc_port)
     if type(token) is not str or re.fullmatch("[0-9a-f]{64}", token) is None:
@@ -148,6 +155,8 @@ def client_environment(base: dict[str, str], *, token: str, server_port: int, ip
         raise ValueError('control diagnostics selection must be boolean')
     if type(ftick_diagnostics) is not bool:
         raise ValueError('F-TICK diagnostics selection must be boolean')
+    if type(allow_respawn) is not bool:
+        raise ValueError("respawn selection must be boolean")
     if (type(session_timeout_seconds) not in (int, float)
             or not math.isfinite(session_timeout_seconds)
             or not 120 <= session_timeout_seconds <= 3600):
@@ -177,4 +186,76 @@ def client_environment(base: dict[str, str], *, token: str, server_port: int, ip
         result['MC2P_CONTROL_DIAGNOSTICS']='1'
     if ftick_diagnostics:
         result['MC2P_FTICK_DIAGNOSTICS']='1'
+    if allow_respawn:
+        result["MC2P_ALLOW_RESPAWN"] = "1"
     return result
+
+
+def _canonical_uuid(value: str) -> str:
+    if type(value) is not str:
+        raise ValueError("observer UUID must be a string")
+    try:
+        canonical = str(UUID(value))
+    except ValueError as error:
+        raise ValueError(f"invalid observer UUID: {value!r}") from error
+    if value != canonical:
+        raise ValueError(f"observer UUID must be canonical lowercase: {value!r}")
+    return canonical
+
+
+def prepare_server_aggro(
+    server_dir: Path,
+    *,
+    observer_uuids: tuple[str, ...] | list[str],
+    named_jar: Path | None = None,
+) -> dict:
+    """Install the verified production server-observation mod and return server JVM args."""
+    from scripts.build_fabric_server_observation import inspect_server_observation
+
+    if not isinstance(observer_uuids, (tuple, list)) or not observer_uuids:
+        raise ValueError("server_aggro requires at least one authorized observer UUID")
+    observers = tuple(_canonical_uuid(item) for item in observer_uuids)
+    source = (SERVER_OBSERVATION_NAMED_JAR if named_jar is None else Path(named_jar)).absolute()
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Missing built server observation dev jar: {source}. "
+            "Build it offline with: python scripts/build_fabric_server_observation.py"
+        )
+    _no_links(source)
+    evidence = inspect_server_observation(source)
+    source_sha256 = _hash(source)
+    fixture_dir = Path(server_dir).absolute() / "fixture-artifacts"
+    fixture_dir.mkdir(exist_ok=True)
+    copied = fixture_dir / source.name
+    shutil.copyfile(source, copied)
+    if _hash(copied) != source_sha256:
+        raise ValueError("server observation jar changed during installation")
+    jvm_args = [
+        "-Dfabric.addMods=" + str(copied.absolute()),
+        "-Dmc2p.serverObservation.observers=" + ",".join(observers),
+    ]
+    return {
+        "named_jar": str(copied.absolute()),
+        "sha256": source_sha256,
+        "observer_uuids": observers,
+        "provenance": evidence,
+        "jvm_args": jvm_args,
+    }
+
+
+def fixture_truth_jvm_args(
+    player_name: str,
+    *,
+    filename: str = FIXTURE_ENTITY_TRUTH_FILENAME,
+) -> list[str]:
+    """Return fixture-only server JVM properties for per-tick server entity truth logging."""
+    if type(player_name) is not str or re.fullmatch(r"[A-Za-z0-9_]{1,32}", player_name) is None:
+        raise ValueError(f"invalid fixture truth player name: {player_name!r}")
+    if (type(filename) is not str
+            or re.fullmatch(r"[A-Za-z0-9._-]{1,120}", filename) is None
+            or ".." in filename):
+        raise ValueError(f"invalid fixture truth filename: {filename!r}")
+    return [
+        "-Dmc2p.fixtureTruth.player=" + player_name,
+        "-Dmc2p.fixtureTruth.file=" + filename,
+    ]

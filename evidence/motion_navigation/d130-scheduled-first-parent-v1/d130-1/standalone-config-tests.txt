@@ -1,0 +1,16 @@
+.............................F.........
+======================================================================
+FAIL: test_f2_export_matches_frozen_production_fingerprints (tests.motion_nav.test_standalone_export.StandaloneExportTests.test_f2_export_matches_frozen_production_fingerprints)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_standalone_export.py", line 1237, in test_f2_export_matches_frozen_production_fingerprints
+    self.assertEqual(
+AssertionError: '7f6384f8afc6f8d59673ba5e0269f8ecdaf2cbb51f92b4645d422dee396a81e8' != '615d5455f0fdc540548c4f31ea988aca77b7ff69f57d8e15dd8a879cf3ecc998'
+- 7f6384f8afc6f8d59673ba5e0269f8ecdaf2cbb51f92b4645d422dee396a81e8
++ 615d5455f0fdc540548c4f31ea988aca77b7ff69f57d8e15dd8a879cf3ecc998
+ : mc2p/motion_nav/motion_solver.py
+
+----------------------------------------------------------------------
+Ran 39 tests in 62.497s
+
+FAILED (failures=1)

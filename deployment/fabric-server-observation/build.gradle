@@ -1,0 +1,46 @@
+import groovy.json.JsonOutput
+import java.security.MessageDigest
+
+plugins { id 'fabric-loom' version '1.6-SNAPSHOT' }
+
+version = '0.1.0'
+group = 'com.mc2p'
+base { archivesName = 'mc2p-server-observation' }
+repositories { maven { url = 'https://repo.huaweicloud.com/repository/maven/' }; mavenCentral() }
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21'
+    mappings 'net.fabricmc:yarn:1.21+build.9:v2'
+    modImplementation 'net.fabricmc:fabric-loader:0.15.11'
+    modImplementation 'net.fabricmc.fabric-api:fabric-api:0.100.6+1.21'
+}
+java { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.release = 21 }
+sourceSets.main.java.srcDir('../fabric-aggro-protocol/src/main/java')
+
+def repositoryRoot = projectDir.toPath().resolve('../..').normalize().toFile()
+def provenanceDir = layout.buildDirectory.dir('provenance')
+tasks.named('compileJava') {
+    outputs.dir(provenanceDir)
+    doFirst {
+        def hashes = new TreeMap<String, String>()
+        source.files.each { file ->
+            def relative = repositoryRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/')
+            hashes[relative] = MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString()
+        }
+        def classpathFiles = classpath.files.collect { file ->
+            def digest = MessageDigest.getInstance('SHA-256')
+            file.withInputStream { input ->
+                byte[] buffer = new byte[1024 * 1024]
+                int count
+                while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count)
+            }
+            [path: repositoryRoot.toPath().relativize(file.toPath()).toString().replace('\\', '/'),
+             size: file.length(), sha256: digest.digest().encodeHex().toString()]
+        }
+        def target = provenanceDir.get().file('mc2p-server-observation-sources.json').asFile
+        target.parentFile.mkdirs()
+        target.setText(JsonOutput.toJson([schema_version: 'mc2p.server-observation-sources.v1',
+            sources: hashes, classpath_files: classpathFiles]), 'UTF-8')
+    }
+}
+tasks.named('processResources') { dependsOn tasks.named('compileJava'); from(provenanceDir) }

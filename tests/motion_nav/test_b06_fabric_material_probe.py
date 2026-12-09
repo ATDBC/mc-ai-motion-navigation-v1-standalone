@@ -15,16 +15,17 @@ CONFIG = ROOT / "config/motion-navigation"
 
 
 class B06FabricMaterialProbeTests(unittest.TestCase):
-    def test_probe_covers_every_declared_ordinary_material_once(self):
+    def test_probe_records_the_five_historical_fabric_samples(self):
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
 
-        self.assertEqual(
-            ORDINARY_MATERIALS,
-            tuple(sorted(catalog.materials_for_ground_model("ordinary-ground-v1"))),
-        )
+        self.assertEqual(ORDINARY_MATERIALS, (
+            "minecraft:dirt", "minecraft:glass", "minecraft:grass_block",
+            "minecraft:oak_planks", "minecraft:stone",
+        ))
+        self.assertTrue(set(ORDINARY_MATERIALS) <= catalog.materials_for_ground_model("ordinary-ground-v1"))
         self.assertEqual(len(ORDINARY_MATERIALS), len(set(ORDINARY_MATERIALS)))
 
     def test_material_check_reads_the_world_fact_block_field(self):

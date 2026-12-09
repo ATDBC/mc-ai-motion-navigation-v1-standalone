@@ -6,7 +6,7 @@ are observed through V3; placement is a dispatched player operation.
 from dataclasses import replace
 import math
 
-from mc2p.contracts.action_v1 import InteractBlockV1
+from mc2p.contracts.action_v1 import InteractBlockV1, SelectHotbarV1
 from mc2p.contracts.common import FieldStatusV0
 from mc2p.contracts.observation import Vec3V0
 from mc2p.contracts.observation_v2 import ItemStackV2
@@ -15,9 +15,23 @@ from tests.follow_v3_fixtures import observed_block
 from tests.sim.backend import CalculatorBackend, Scene
 
 
+_EMPTY_STACK = ItemStackV2(True, None, 0, 0, 0, False, None)
+
+
 class PlacementCalculatorBackend(CalculatorBackend):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, hotbar: dict[int, tuple[str, int]] | None = None,
+                 selected_hotbar_slot: int = 0, **kwargs):
         self.items = 3
+        self.selected_hotbar_slot = selected_hotbar_slot
+        self.hotbar: list[ItemStackV2] | None = None
+        if hotbar is not None:
+            slots = [_EMPTY_STACK] * 9
+            for slot, (item_id, count) in hotbar.items():
+                slots[slot] = (
+                    ItemStackV2(False, item_id, count, 0, 0, False, None)
+                    if count > 0 else _EMPTY_STACK
+                )
+            self.hotbar = slots
         self.placements = []
         self.inventory_delivery_missing = False
         self.report_wrong_destination = False
@@ -27,6 +41,16 @@ class PlacementCalculatorBackend(CalculatorBackend):
         self.dispatch_lift = 0.
         self.requested_profile = "navigation_v1"
         super().__init__(*args, **kwargs)
+
+    def _current_hotbar(self) -> tuple[ItemStackV2, ...]:
+        if self.hotbar is not None:
+            return tuple(self.hotbar)
+        count = 3 if self.partial_world_only else self.items
+        held = (
+            ItemStackV2(False, "minecraft:dirt", count, 0, 0, False, None)
+            if count else _EMPTY_STACK
+        )
+        return (held,) + (_EMPTY_STACK,) * 8
 
     def _target(self):
         state = self.state
@@ -38,7 +62,7 @@ class PlacementCalculatorBackend(CalculatorBackend):
         best = None
         faces = (("west", "east"), ("down", "up"), ("north", "south"))
         for cell, block in self.scene.solids.items():
-            if block not in {"minecraft:stone", "minecraft:dirt"}:
+            if block == "minecraft:air":
                 continue
             near, far, face = 0., 4.5, None
             for axis in range(3):
@@ -81,11 +105,10 @@ class PlacementCalculatorBackend(CalculatorBackend):
             if cell in blocks:
                 block = blocks[cell]
                 blocks[cell] = replace(block, sources=tuple(sorted(set(block.sources) | {"current_target"})))
-        empty = ItemStackV2(True, None, 0, 0, 0, False, None)
-        count = 3 if self.partial_world_only else self.items
-        held = ItemStackV2(False, "minecraft:dirt", count, 0, 0, False, None) if count else empty
-        inventory = replace(snapshot.inventory.value, main=(held,) + (empty,) * 35,
-                            main_hand=held, selected_hotbar_slot=0)
+        hotbar = self._current_hotbar()
+        held = hotbar[self.selected_hotbar_slot]
+        inventory = replace(snapshot.inventory.value, main=hotbar + (_EMPTY_STACK,) * 27,
+                            main_hand=held, selected_hotbar_slot=self.selected_hotbar_slot)
         if self.report_wrong_destination:
             for cell in self.placements:
                 if cell in blocks:
@@ -108,17 +131,36 @@ class PlacementCalculatorBackend(CalculatorBackend):
         self.requested_profile = "navigation_v1" if request is None else request.field_profile
         operation = action.operation
         placed = False
-        if type(operation) is InteractBlockV1:
+        switched_slot = False
+        if type(operation) is SelectHotbarV1:
+            self.selected_hotbar_slot = operation.slot
+            switched_slot = True
+        elif type(operation) is InteractBlockV1:
             target = self._target()
             support = (operation.block_x, operation.block_y, operation.block_z)
             if target is not None and target[1:3] == (support, operation.face):
                 delta = {"east": (1, 0, 0), "west": (-1, 0, 0), "north": (0, 0, -1),
                          "south": (0, 0, 1), "up": (0, 1, 0), "down": (0, -1, 0)}[operation.face]
                 cell = tuple(support[i] + delta[i] for i in range(3))
-                if self.items and cell not in self.scene.solids:
-                    self.scene = Scene({**self.scene.solids, cell: "minecraft:dirt"}, self.scene.volume)
+                held = self._current_hotbar()[self.selected_hotbar_slot]
+                box = self.state.body_box
+                intersects_body = (
+                    box.min_x < cell[0] + 1.0 and box.max_x > cell[0]
+                    and box.min_y < cell[1] + 1.0 and box.max_y > cell[1]
+                    and box.min_z < cell[2] + 1.0 and box.max_z > cell[2]
+                )
+                if (not held.empty and held.item_id is not None
+                        and cell not in self.scene.solids and not intersects_body):
+                    self.scene = Scene({**self.scene.solids, cell: held.item_id}, self.scene.volume)
                     self._build_truth()
-                    self.items -= 1
+                    if self.hotbar is not None:
+                        remaining = held.count - 1
+                        self.hotbar[self.selected_hotbar_slot] = (
+                            ItemStackV2(False, held.item_id, remaining, 0, 0, False, None)
+                            if remaining > 0 else _EMPTY_STACK
+                        )
+                    else:
+                        self.items -= 1
                     self.placements.append(cell)
                     self.confirmation_started = self.movement_tick + 1
                     if self.dispatch_impulse is not None:
@@ -131,4 +173,7 @@ class PlacementCalculatorBackend(CalculatorBackend):
         if placed:
             result = replace(result, receipt=replace(result.receipt,
                 status="pending_confirmation", reason="block_use_dispatched"))
+        elif switched_slot:
+            result = replace(result, receipt=replace(result.receipt,
+                status="pending_confirmation", reason="selected_locally"))
         return result

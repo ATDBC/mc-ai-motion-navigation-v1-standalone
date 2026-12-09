@@ -10,7 +10,7 @@ from mc2p.contracts.observation import Vec3V0
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
 from mc2p.motion_nav.world_model import Aabb
 from mc2p.skills.fixed_melee import COMBAT_GOAL_RADIUS_BLOCKS
-from mc2p.skills.known_world_follow_driver import KnownWorldFollowDriver
+from mc2p.skills.standoff import StandoffHeight, standoff_region
 from tests.sim.backend import Scene
 from tests.sim.continuous_height_matrix import _rotate_cell, _rotate_point, _YAW_BY_DIRECTION
 from tests.sim.runner import _goal, Scenario
@@ -18,6 +18,7 @@ from tests.sim.runner import _goal, Scenario
 
 TARGETS = ('product', 'melee', 'follow')
 DIRECTIONS = ('south', 'east', 'north', 'west')
+FOLLOW_REGION_DISTANCE_BLOCKS = 2.5
 
 
 def frozen_manifest():
@@ -32,7 +33,11 @@ def goal_for(position, target):
     if target == 'product':
         return _goal(position)
     if target == 'follow':
-        return KnownWorldFollowDriver._goal(Vec3V0(*position))
+        p = Vec3V0(*position)
+        return standoff_region(
+            p, p, half_extent_blocks=FOLLOW_REGION_DISTANCE_BLOCKS / math.sqrt(2.0),
+            height=StandoffHeight.AT_STAND,
+        )
     x, y, z = position
     r = COMBAT_GOAL_RADIUS_BLOCKS
     return GoalState(Aabb(x-r, y-.1, z-r, x+r, y+.1, z+r), GoalSupport.SOLID,

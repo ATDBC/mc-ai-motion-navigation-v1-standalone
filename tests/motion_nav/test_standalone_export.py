@@ -146,6 +146,27 @@ class StandaloneExportTests(unittest.TestCase):
         if cls.root.exists():
             shutil.rmtree(cls.root)
 
+    def test_d134_scheduled_stream_is_historical_and_current_java_sources_are_required(self):
+        java_root = PurePosixPath("mc2p/backends/runtime_overlays/mc121_actions")
+        stream = java_root / "ClientScheduledMovementStream.java"
+        record = self.root / (
+            "evidence/motion_navigation/d134-bounded-scheduled-movement-stream-v1/"
+            "production-semantic-hashes.json"
+        )
+        self.assertIn(stream.as_posix(), json.loads(record.read_text("utf-8"))["files"])
+        self.assertNotIn(stream, self.manifest.required_paths)
+        self.assertFalse((self.root / stream).exists())
+        for name in ("ClientActionRequest.java", "ClientBehaviorExecutor.java",
+                     "ClientBehaviorInput.java", "ClientTimingSchedule.java"):
+            relative = java_root / name
+            self.assertIn(relative, self.manifest.required_paths)
+            self.assertTrue((self.root / relative).is_file())
+
+    def test_d140_test_tiers_config_is_required_and_exported_unchanged(self):
+        relative = PurePosixPath("config/motion-navigation/test-tiers-v1.json")
+        self.assertIn(relative, self.manifest.required_paths)
+        self.assertEqual((self.root / relative).read_bytes(), (ROOT / relative).read_bytes())
+
     def test_d123_1_stop_evidence_and_its_compact_index_targets_are_required(self):
         base = "evidence/motion_navigation/d123-proof-and-transport-v1/d123-1/"
         for name in (base + "fixed-eye-run-2/stop.json", base + "index.json"):
@@ -364,7 +385,6 @@ class StandaloneExportTests(unittest.TestCase):
             "docs/motion_navigation/decisions/0117-close-prepared-successor-handoff.md",
             "docs/motion_navigation/stages/d117-prepared-successor-handoff-closure-plan.md",
             "docs/motion_navigation/acceptance/d117-prepared-successor-handoff-closure.md",
-            "scripts/d116_handoff_timeline.py",
             "tests/motion_nav/test_d117_prepared_liveness_monitor.py",
         ):
             self.assertIn(path, required)
@@ -454,10 +474,6 @@ class StandaloneExportTests(unittest.TestCase):
             "harness-semantic-hashes.json"
         )
         current_harness = json.loads(current_harness_path.read_text("utf-8"))
-        d124_current = json.loads((
-            self.root / "evidence/motion_navigation/d124-proof-dependency-projection-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
         d124_harness_record = json.loads((
             self.root / "evidence/motion_navigation/d124-proof-dependency-projection-v1/"
             "harness-semantic-hashes.json"
@@ -478,8 +494,6 @@ class StandaloneExportTests(unittest.TestCase):
         d126_manifest = json.loads(
             (d126_root / "manifest.json").read_text("utf-8")
         )
-        from scripts.d123_fabric_transport import current_harness_semantic_hashes
-        d123_current = current_harness_semantic_hashes()
         self.assertEqual(
             d126_manifest["files"]["summary.json"],
             hashlib.sha256(d126_summary_path.read_bytes()).hexdigest(),
@@ -488,32 +502,39 @@ class StandaloneExportTests(unittest.TestCase):
             current_harness["previous_d120_index_sha256"],
             hashlib.sha256((self.root / base / "index.json").read_bytes()).hexdigest(),
         )
-        for name,digest in index["implementation_semantic_hashes"].items():
-            expected = d123_current.get(
-                name, d124_current.get(name, current_harness["files"].get(name, digest))
-            )
-            self.assertEqual(hashlib.sha256((self.root/name).read_bytes().replace(b"\r\n",b"\n")).hexdigest(),expected,name)
-        for name, digest in current_harness["files"].items():
-            expected = d123_current.get(
-                name, d126_current.get(name, d124_harness.get(name, digest))
-            )
+        for name in (
+            "mc2p/motion_nav/physics_1_21.py",
+            "scripts/probe_fabric_deployment_observation.py",
+        ):
+            expected = hashlib.sha256((ROOT / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            self.assertEqual(hashlib.sha256((self.root / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest(), expected, name)
+        for name in (
+            "scripts/build_fabric_deployment_probe.py",
+            "scripts/d122_fabric_timing.py",
+            "scripts/fabric_deployment_launch.py",
+            "scripts/fabric_deployment_sandbox.py",
+            "scripts/probe_fabric_deployment_observation.py",
+        ):
+            digest = current_harness["files"][name]
+            expected = d126_current.get(name, d124_harness.get(name, digest))
             self.assertTrue((self.root / name).is_file(), name)
             self.assertEqual(len(expected), 64, name)
+            source_digest = hashlib.sha256(
+                (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+            ).hexdigest()
+            self.assertEqual(
+                hashlib.sha256((self.root / name).read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
+                source_digest, name,
+            )
         self.assertEqual(
             d126_current["scripts/d122_fabric_timing.py"],
             "650879798abd0f30b96fdc5d334cd3c9b161a3efea2f5d27acbb572c2e76090b",
         )
-        self.assertIn("scripts/d120_momentum_calibration.py",required)
-        self.assertIn("scripts/d120_momentum_entry_calibration.py",required)
-        self.assertIn("tests/motion_nav/test_d120_momentum_entry_calibration.py",required)
-        self.assertIn("scripts/d123_fabric_transport.py", required)
-        self.assertIn("tests/motion_nav/test_d123_fabric_transport.py", required)
 
     def test_d121_s0_diagnostics_keep_their_explicit_non_authority_boundary(self):
         base = "evidence/motion_navigation/d121-momentum-handoff-v1/s0/"
         required = {path.as_posix() for path in self.manifest.required_paths}
         for name in (
-            "scripts/d121_momentum_handoff_probe.py",
             "tests/motion_nav/test_d121_momentum_handoff.py",
             base + "diagnostic.json",
             base + "history/pre-receipt-gate/final.json",
@@ -595,15 +616,12 @@ class StandaloneExportTests(unittest.TestCase):
             d124["previous_d122_current_record_sha256"],
             hashlib.sha256((self.root / relative).read_bytes()).hexdigest(),
         )
-        self.assertTrue(all(
-            (self.root / name).is_file() and len(expected) == 64
-            for name, expected in report["files"].items()
-        ))
-
-        from scripts.d122_fabric_timing import _D127_CURRENT_HASHES
-        for name, expected in _D127_CURRENT_HASHES.items():
-            raw = (self.root / name).read_bytes().replace(b"\r\n", b"\n")
-            self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, name)
+        self.assertEqual(report["source_base_commit"], "0d433800")
+        for name, digest in report["files"].items():
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            self.assertEqual(
+                (self.root / name).read_bytes(), (ROOT / name).read_bytes(), name,
+            )
 
         d127_root = self.root / (
             "evidence/motion_navigation/d123-proof-and-transport-v1/"
@@ -740,10 +758,8 @@ class StandaloneExportTests(unittest.TestCase):
         )
         required = {path.as_posix() for path in self.manifest.required_paths}
         expected = (
-            Path("scripts/d125_three_fact_observation.py"),
             Path("scripts/surface_depth_probe/build.py"),
             Path("scripts/surface_depth_probe/native.py"),
-            Path("tests/motion_nav/test_d125_three_fact_observation.py"),
             Path("deployment/surface-depth-diagnostic/native/CMakeLists.txt"),
             Path("deployment/surface-depth-diagnostic/native/cache.cpp"),
             Path("deployment/surface-depth-diagnostic/native/geometry.hpp"),
@@ -774,22 +790,12 @@ class StandaloneExportTests(unittest.TestCase):
             self.assertEqual(stop["status"], "PARTIAL_STOPPED")
             self.assertFalse(stop["next_steps_authorized"])
 
-        final = json.loads((
-            self.root / evidence_root / "d125-0/run-2/stop.json"
-        ).read_text("utf-8"))
-        script = self.root / "scripts/d125_three_fact_observation.py"
-        self.assertEqual(
-            hashlib.sha256(script.read_bytes()).hexdigest(),
-            final["inputs"]["scripts/d125_three_fact_observation.py"],
-        )
-
     def test_d126_exports_known_map_gate_and_compact_evidence(self):
         evidence_root = Path(
             "evidence/motion_navigation/d126-known-map-motion-v1/run-1"
         )
         required = {path.as_posix() for path in self.manifest.required_paths}
         expected = (
-            Path("scripts/d126_known_map_motion.py"),
             Path("tests/motion_nav/test_d126_known_map_motion.py"),
             Path("tests/observation_v3_fixtures.py"),
             evidence_root / "README.md",
@@ -830,8 +836,6 @@ class StandaloneExportTests(unittest.TestCase):
         required = {path.as_posix() for path in self.manifest.required_paths}
         expected = (
             Path("mc2p/runtime/transport_lifecycle.py"),
-            Path("scripts/d123_transport_preflight.py"),
-            Path("scripts/d127_transport_lifecycle_evidence.py"),
             Path("tests/motion_nav/test_d127_transport_lifecycle.py"),
             Path("tests/test_fabric_behavior.py"),
             Path("tests/java/ClientNotAppliedTimingTest.java"),
@@ -944,7 +948,7 @@ class StandaloneExportTests(unittest.TestCase):
         self.assertFalse(stopped["full_matrix_started"])
         self.assertIn("UNKNOWN remained UNKNOWN", stopped["conclusion"])
 
-    def test_d119_current_semantics_cover_zero_height_step_bytes(self):
+    def test_d119_historical_semantics_cover_zero_height_step_and_current_exports(self):
         relative = (
             "evidence/motion_navigation/d119-zero-height-step-v1/"
             "published-production-semantic-hashes.json"
@@ -970,8 +974,253 @@ class StandaloneExportTests(unittest.TestCase):
             self.root / "evidence/motion_navigation/d124-proof-dependency-projection-v1/"
             "production-semantic-hashes.json"
         ).read_text("utf-8"))
-        current = (self.root / "mc2p/motion_nav/physics_1_21.py").read_bytes().replace(b"\r\n", b"\n")
-        self.assertEqual(hashlib.sha256(current).hexdigest(), d124["files"]["mc2p/motion_nav/physics_1_21.py"])
+        physics = "mc2p/motion_nav/physics_1_21.py"
+        self.assertEqual(
+            d124["files"][physics],
+            "43ee923079687bdcca4ec27cb0cd5bb774f261e3cab9968778ff15965fcc8181",
+        )
+        for name in (physics, "tests/motion_nav/test_b09r_physics_step.py"):
+            self.assertEqual((self.root / name).read_bytes(), (ROOT / name).read_bytes(), name)
+
+    def test_d130_public_d129_classification_manifest_is_required(self):
+        relative = (
+            "evidence/motion_navigation/d123-proof-and-transport-v1/d128/"
+            "smoke-run-10/classification-manifest.json"
+        )
+        required = {path.as_posix() for path in self.manifest.required_paths}
+        self.assertIn(relative, required)
+        report = json.loads((self.root / relative).read_text("utf-8"))
+        self.assertEqual(
+            report["schema"],
+            "mc2p.d130-public-invalid-harness-manifest.v1",
+        )
+        self.assertEqual(
+            report["full_manifest"]["sha256"],
+            "0c69ea7f59de5513e62b6c748d6aae0319e2620ac46ef30754273969f36f4f5d",
+        )
+        self.assertTrue(report["files"])
+        self.assertTrue(all(not item["path"].endswith(".log") for item in report["files"]))
+
+    def test_d130_release_evidence_is_compact_and_non_recursive(self):
+        base = "evidence/motion_navigation/d130-scheduled-first-parent-v1/"
+        compact_relative = base + "published-release-gates.json"
+        production_relative = base + "published-production-semantic-hashes.json"
+        harness_relative = base + "published-harness-semantic-hashes.json"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+
+        self.assertIn(base + "d130-4/**", self.manifest.exclude_globs)
+        self.assertTrue({compact_relative, production_relative, harness_relative} <= required)
+        self.assertFalse((self.root / base / "d130-4").exists())
+
+        compact = json.loads((self.root / compact_relative).read_text("utf-8"))
+        self.assertEqual(compact["schema"], "mc2p.d130-published-release-gates.v1")
+        self.assertEqual(compact["status"], "PASS")
+        self.assertEqual(compact["source"]["forward"], {"modules": 219, "tests": 2859})
+        self.assertEqual(compact["source"]["reverse"], {"modules": 219, "tests": 2859})
+        self.assertEqual(compact["standalone"]["forward"], {"modules": 218, "tests": 2835})
+        self.assertEqual(compact["standalone"]["reverse"], {"modules": 218, "tests": 2835})
+        self.assertEqual(compact["standalone"]["selected_source_files"], 3662)
+        self.assertEqual(compact["standalone"]["verify_files"], 3663)
+        self.assertEqual(compact["standalone"]["tree_files"], 3664)
+        self.assertFalse(compact["fabric_run"])
+        self.assertFalse(compact["smoke_authorized"])
+
+        raw_manifest = ROOT / base / "d130-4/manifest.json"
+        if raw_manifest.is_file():
+            self.assertEqual(
+                hashlib.sha256(raw_manifest.read_bytes()).hexdigest(),
+                compact["raw_evidence_manifest_sha256"],
+            )
+
+    def test_d131_release_evidence_is_compact_and_non_recursive(self):
+        base = "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/"
+        compact_relative = base + "published-release-gates.json"
+        production_relative = base + "published-production-semantic-hashes.json"
+        harness_relative = base + "published-harness-semantic-hashes.json"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+
+        self.assertIn(base + "d131-3/**", self.manifest.exclude_globs)
+        self.assertTrue({compact_relative, production_relative, harness_relative} <= required)
+        self.assertFalse((self.root / base / "d131-3").exists())
+
+        compact = json.loads((self.root / compact_relative).read_text("utf-8"))
+        self.assertEqual(compact["schema"], "mc2p.d131-published-release-gates.v1")
+        self.assertEqual(compact["status"], "PASS")
+        self.assertFalse(compact["fabric_run"])
+        self.assertFalse(compact["smoke_authorized"])
+
+        raw_manifest = ROOT / base / "d131-3/manifest.json"
+        if raw_manifest.is_file():
+            self.assertEqual(
+                hashlib.sha256(raw_manifest.read_bytes()).hexdigest(),
+                compact["raw_evidence_manifest_sha256"],
+            )
+            self.assertEqual(
+                json.loads(raw_manifest.read_text("utf-8"))["file_count"],
+                compact["raw_evidence_manifest_file_count"],
+            )
+
+    def test_d132_component_evidence_extends_d131_without_claiming_release(self):
+        base = "evidence/motion_navigation/d132-committed-route-admission-v1/"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+        expected = {
+            base + "production-semantic-hashes.json",
+            base + "harness-semantic-hashes.json",
+            base + "component-summary.json",
+            base + "manifest.json",
+        }
+        self.assertTrue(expected <= required)
+        production = json.loads((self.root / base / "production-semantic-hashes.json").read_text("utf-8"))
+        summary = json.loads((self.root / base / "component-summary.json").read_text("utf-8"))
+        self.assertEqual(production["status"], "current")
+        self.assertEqual(summary["status"], "COMPONENT_PASS")
+        self.assertEqual(summary["next_stage"], "D132-3 release gates")
+        self.assertFalse(summary["fabric_run"])
+        self.assertFalse(summary["matrix_run"])
+
+    def test_d132_release_evidence_is_compact_and_non_recursive(self):
+        base = "evidence/motion_navigation/d132-committed-route-admission-v1/"
+        compact_relative = base + "published-release-gates.json"
+        production_relative = base + "published-production-semantic-hashes.json"
+        harness_relative = base + "published-harness-semantic-hashes.json"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+
+        self.assertIn(base + "d132-3/**", self.manifest.exclude_globs)
+        self.assertIn(base + "d132-3-rerun/**", self.manifest.exclude_globs)
+        self.assertTrue({compact_relative, production_relative, harness_relative} <= required)
+        self.assertFalse((self.root / base / "d132-3").exists())
+        self.assertFalse((self.root / base / "d132-3-rerun").exists())
+
+        compact = json.loads((self.root / compact_relative).read_text("utf-8"))
+        self.assertEqual(compact["schema"], "mc2p.d132-published-release-gates.v1")
+        self.assertEqual(compact["status"], "PASS")
+        self.assertEqual(compact["source"]["forward"], {"modules": 221, "tests": 2886})
+        self.assertEqual(compact["source"]["reverse"], {"modules": 221, "tests": 2886})
+        self.assertEqual(compact["standalone"]["forward"], {"modules": 220, "tests": 2862})
+        self.assertEqual(compact["standalone"]["reverse"], {"modules": 220, "tests": 2862})
+        self.assertEqual(compact["standalone"]["selected_source_files"], 3779)
+        self.assertEqual(compact["standalone"]["verify_files"], 3780)
+        self.assertEqual(compact["standalone"]["tree_files"], 3781)
+        self.assertEqual(compact["java"]["source_adjacent"], {"passed": 10, "total": 10})
+        self.assertEqual(compact["java"]["standalone_adjacent"], {"passed": 10, "total": 10})
+        self.assertEqual(compact["java"]["source_overlay"], "PASS")
+        self.assertEqual(compact["java"]["standalone_overlay"], "PASS")
+        self.assertEqual(compact["next_gate"], "independent_review")
+        self.assertFalse(compact["fabric_run"])
+        self.assertFalse(compact["smoke_authorized"])
+
+        raw_manifest = ROOT / base / "d132-3-rerun/manifest.json"
+        if raw_manifest.is_file() and compact["status"] == "PASS":
+            self.assertEqual(
+                hashlib.sha256(raw_manifest.read_bytes()).hexdigest(),
+                compact["raw_evidence_manifest_sha256"],
+            )
+            self.assertEqual(
+                json.loads(raw_manifest.read_text("utf-8"))["file_count"],
+                compact["raw_evidence_manifest_file_count"],
+            )
+
+    def test_d133_release_evidence_is_compact_and_non_recursive(self):
+        base = "evidence/motion_navigation/d133-scheduled-delivery-lead-v1/"
+        compact_relative = base + "published-release-gates.json"
+        production_relative = base + "published-production-semantic-hashes.json"
+        harness_relative = base + "published-harness-semantic-hashes.json"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+
+        self.assertIn(base + "d133-4/**", self.manifest.exclude_globs)
+        self.assertTrue({compact_relative, production_relative, harness_relative} <= required)
+        self.assertFalse((self.root / base / "d133-4").exists())
+
+        compact = json.loads((self.root / compact_relative).read_text("utf-8"))
+        self.assertEqual(compact["schema"], "mc2p.d133-published-release-gates.v1")
+        self.assertEqual(compact["status"], "PASS")
+        self.assertEqual(compact["source"]["forward"], {"modules": 223, "tests": 2904})
+        self.assertEqual(compact["source"]["reverse"], {"modules": 223, "tests": 2904})
+        self.assertEqual(compact["standalone"]["forward"], {"modules": 222, "tests": 2880})
+        self.assertEqual(compact["standalone"]["reverse"], {"modules": 222, "tests": 2880})
+        self.assertEqual(compact["standalone"]["selected_source_files"], 3840)
+        self.assertEqual(compact["standalone"]["verify_files"], 3841)
+        self.assertEqual(compact["standalone"]["tree_files"], 3842)
+        self.assertEqual(compact["java"]["source_adjacent"], {"passed": 10, "total": 10})
+        self.assertEqual(compact["java"]["standalone_adjacent"], {"passed": 10, "total": 10})
+        self.assertEqual(compact["java"]["source_overlay"], "PASS")
+        self.assertEqual(compact["java"]["standalone_overlay"], "PASS")
+        self.assertFalse(compact["fabric_run"])
+        self.assertFalse(compact["smoke_authorized"])
+        self.assertEqual(compact["next_gate"], "independent_review")
+
+        raw_manifest = ROOT / base / "d133-4/manifest.json"
+        if raw_manifest.is_file():
+            self.assertEqual(
+                hashlib.sha256(raw_manifest.read_bytes()).hexdigest(),
+                compact["raw_evidence_manifest_sha256"],
+            )
+            self.assertEqual(
+                json.loads(raw_manifest.read_text("utf-8"))["file_count"],
+                compact["raw_evidence_manifest_file_count"],
+            )
+
+    def test_d134_release_evidence_is_compact_and_non_recursive(self):
+        base = "evidence/motion_navigation/d134-bounded-scheduled-movement-stream-v1/"
+        compact_relative = base + "published-release-gates.json"
+        production_relative = base + "published-production-semantic-hashes.json"
+        harness_relative = base + "published-harness-semantic-hashes.json"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+
+        self.assertIn(base + "d134-4/**", self.manifest.exclude_globs)
+        self.assertTrue({compact_relative, production_relative, harness_relative} <= required)
+        self.assertFalse((self.root / base / "d134-4").exists())
+
+        smoke = base + "fabric-smoke-v1/"
+        self.assertTrue({
+            smoke + "README.md",
+            smoke + "summary.json",
+            smoke + "verification.json",
+            smoke + "capability-preflight-after-fix.json",
+            smoke + "harness-semantic-hashes-after-fix.json",
+            smoke + "product-failure-run-1/root-cause.json",
+            smoke + "harness-semantic-hashes-after-deadline-fix.json",
+            smoke + "invalid-pretrial-run-2/classification.json",
+            smoke + "product-failure-run-2/root-cause.json",
+        } <= required)
+        self.assertFalse(
+            (self.root / (smoke + "product-failure-run-1/raw")).exists()
+        )
+
+        compact = json.loads((self.root / compact_relative).read_text("utf-8"))
+        self.assertEqual(compact["schema"], "mc2p.d134-published-release-gates.v1")
+        self.assertEqual(compact["status"], "PASS_AWAITING_INDEPENDENT_REVIEW")
+        self.assertEqual(compact["source"]["forward"], {"modules": 228, "tests": 2932})
+        self.assertEqual(compact["source"]["reverse"], {"modules": 228, "tests": 2932})
+        self.assertEqual(compact["standalone"]["forward"], {"modules": 227, "tests": 2909})
+        self.assertEqual(compact["standalone"]["reverse"], {"modules": 227, "tests": 2909})
+        self.assertEqual(compact["standalone"]["selected_source_files"], 3938)
+        self.assertEqual(compact["standalone"]["verify_files"], 3939)
+        self.assertEqual(compact["standalone"]["tree_files"], 3940)
+        self.assertEqual(compact["java"]["source_adjacent"], {"passed": 13, "total": 13})
+        self.assertEqual(compact["java"]["standalone_adjacent"], {"passed": 13, "total": 13})
+        self.assertEqual(compact["java"]["source_overlay"], "PASS")
+        self.assertEqual(compact["java"]["standalone_overlay"], "PASS")
+        self.assertFalse(compact["fabric_run"])
+        self.assertFalse(compact["matrix_run"])
+        self.assertFalse(compact["smoke_authorized"])
+        self.assertEqual(compact["next_gate"], "independent_review")
+
+    def test_d135_exports_the_outer_decoder_red_and_targeted_result(self):
+        base = "evidence/motion_navigation/d135-deployment-step-depth-v1/"
+        required = {path.as_posix() for path in self.manifest.required_paths}
+        self.assertTrue({
+            base + "red.txt",
+            base + "depth7-mutation.txt",
+            base + "targeted-tests.txt",
+            base + "standalone-tests.txt",
+            base + "summary.json",
+            base + "semantic-hashes.json",
+            base + "manifest.json",
+            base + "release-gates/summary.json",
+            base + "release-gates/manifest.json",
+            "tests/test_java_observation_request_v3_protocol.py",
+        } <= required)
 
     def test_d110_historical_semantics_are_exported_without_claiming_current_bytes(self):
         relative = "evidence/motion_navigation/d110-evidence-lifecycle-v1/published-production-semantic-hashes.json"
@@ -1002,7 +1251,7 @@ class StandaloneExportTests(unittest.TestCase):
 
     def test_reviewed_missing_dependencies_are_real_export_files(self) -> None:
         required = (
-            "tests/test_navigation_motion.py",
+            "tests/navigation_motion_fixture.py",
             "tests/test_visible_equipment_projection.py",
             "scripts/b12b_partial_combat_runtime.py",
             "tests/test_b12b_partial_combat_runtime.py",
@@ -1087,120 +1336,90 @@ class StandaloneExportTests(unittest.TestCase):
             if path.is_file() and "__pycache__" not in path.parts:
                 self.assertEqual((exported/path.relative_to(source)).read_bytes(), path.read_bytes())
 
-    def test_f2_export_matches_frozen_production_fingerprints(self):
+    def test_f2_export_preserves_historical_fingerprints_and_current_sources(self):
         source = self.root / "evidence/motion_navigation/F2R-piecewise-completion-v1/source-consistency.json"
-        report = json.loads(source.read_text("utf-8"))
-        canonical = json.loads((
-            ROOT / "evidence/motion_navigation/F2REC-recovery-v1/r0/"
-            "f2r-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        r1 = json.loads((
-            ROOT / "evidence/motion_navigation/F2REC-recovery-v1/r1/"
+        raw = source.read_bytes()
+        # This F2R record was published in public main at 7f1a95a.
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "ba5b74992da67a300b5452095ebb864a37b79862c72c95dafb2d0c1c023fee77",
+        )
+        report = json.loads(raw)
+        self.assertEqual(
+            hashlib.sha256((self.root / report["baseline_path"]).read_bytes()).hexdigest(),
+            "a50b68316684382b9261fa112d2407ab6e5139b7b09bab42dcc36ea94d8ac8c6",
+        )
+
+        d134_relative = (
+            "evidence/motion_navigation/d134-bounded-scheduled-movement-stream-v1/"
             "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        r2 = json.loads((
-            ROOT / "evidence/motion_navigation/F2REC-recovery-v1/r2-revalidation/"
+        )
+        self.assertIn(PurePosixPath(d134_relative), self.manifest.required_paths)
+        d134 = json.loads((self.root / d134_relative).read_text("utf-8"))["files"]
+        self.assertEqual(set(d134), {
+            "mc2p/motion_nav/motion_candidate.py",
+            "mc2p/contracts/action_v1.py",
+            "mc2p/contracts/action_receipt.py",
+            "mc2p/backends/client_behavior_payload.py",
+            "mc2p/backends/fabric_behavior.py",
+            "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/DeploymentSession.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientActionRequest.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorInput.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientScheduledMovementStream.java",
+            "mc2p/contracts/motion_activation.py",
+            "mc2p/motion_nav/action_route_executor.py",
+            "mc2p/motion_nav/navigation_session.py",
+            "mc2p/motion_nav/online_motion.py",
+            "mc2p/runtime/backend_v1.py",
+            "mc2p/runtime/player_runtime_v1.py",
+            "mc2p/runtime/transport_lifecycle.py",
+            "mc2p/skills/navigation_session_driver.py",
+        })
+        required = {
+            path.as_posix() for path in self.manifest.required_paths
+        }
+        retired_stream = (
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientScheduledMovementStream.java"
+        )
+        self.assertLessEqual(set(d134) - {retired_stream}, required)
+        d139_relative = (
+            "evidence/motion_navigation/d139-consequence-graded-air-actions-v1/"
             "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        r3 = json.loads((
-            ROOT / "evidence/motion_navigation/F2REC-recovery-v1/r3/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        handoff = json.loads((
-            ROOT / "evidence/motion_navigation/action-entry-handoff-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        late_handoff = json.loads((
-            ROOT / "evidence/motion_navigation/action-entry-late-hardening-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        post_loss = json.loads((
-            ROOT / "evidence/motion_navigation/post-input-loss-landing-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        tp0 = json.loads((
-            self.root / "evidence/motion_navigation/trajectory-proto-tp0-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        published = json.loads((
-            self.root / "evidence/motion_navigation/prepared-motion-proof-d102-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d105 = json.loads((
-            self.root / "evidence/motion_navigation/sound-motion-proof-d105-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d107 = json.loads((
-            self.root / "evidence/motion_navigation/d107-regression-recovery-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d108 = json.loads((
-            self.root / "evidence/motion_navigation/d108-snapshot-hardening-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d109 = json.loads((
-            self.root / "evidence/motion_navigation/d109-b10-lifecycle-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d112 = json.loads((
-            self.root / "evidence/motion_navigation/d112-worker-delivery-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d113 = json.loads((
-            self.root / "evidence/motion_navigation/d113-control-visible-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d114 = json.loads((
-            self.root / "evidence/motion_navigation/d114-formal-driver-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d115 = json.loads((
-            self.root / "evidence/motion_navigation/d115-two-jump-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d116 = json.loads((
-            self.root / "evidence/motion_navigation/d116-handoff-timeline-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d117 = json.loads((
-            self.root / "evidence/motion_navigation/d117-prepared-handoff-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d119 = json.loads((
-            self.root / "evidence/motion_navigation/d119-zero-height-step-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d121 = json.loads((
-            self.root / "evidence/motion_navigation/d121-momentum-handoff-v1/"
-            "published-production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d121_task3 = json.loads((
-            self.root / "evidence/motion_navigation/d121-momentum-handoff-v1/"
-            "task-3-preparation/repair/production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d121_task4 = json.loads((
-            self.root / "evidence/motion_navigation/d121-momentum-handoff-v1/"
-            "task-4-execution/production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d121_task4_repair = json.loads((
-            self.root / "evidence/motion_navigation/d121-momentum-handoff-v1/"
-            "release-repair/final/production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d122 = json.loads((
-            self.root / "evidence/motion_navigation/d122-client-timing-v1/d122-3/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        d124 = json.loads((
-            self.root / "evidence/motion_navigation/d124-proof-dependency-projection-v1/"
-            "production-semantic-hashes.json"
-        ).read_text("utf-8"))["files"]
-        from scripts.d122_fabric_timing import _D127_CURRENT_HASHES
-        current_semantics = {**canonical, **r1, **r2, **r3, **handoff,
-                             **late_handoff, **post_loss, **tp0, **published,
-                             **d105, **d107, **d108, **d109, **d112, **d113,
-                             **d114, **d115, **d116, **d117, **d119, **d121, **d121_task3, **d121_task4,
-                             **d121_task4_repair, **d122, **d124,
-                             **_D127_CURRENT_HASHES}
+        )
+        self.assertIn(PurePosixPath(d139_relative), self.manifest.required_paths)
+        d139_record = json.loads((self.root / d139_relative).read_text("utf-8"))
+        self.assertEqual(d139_record["schema"], "mc2p.public-production-semantic-hashes.v1")
+        self.assertEqual(d139_record["status"], "current")
+        self.assertEqual(d139_record["normalization"], "CRLF_TO_LF")
+        self.assertEqual(
+            d139_record["previous_d134_current_record_sha256"],
+            hashlib.sha256((self.root / d134_relative).read_bytes()).hexdigest(),
+        )
+        d139 = d139_record["files"]
+        self.assertEqual(set(d139), {
+            "mc2p/motion_nav/action_preconditions.py",
+            "mc2p/motion_nav/action_route_executor.py",
+            "mc2p/motion_nav/actions/contracts.py",
+            "mc2p/motion_nav/actions/controlled_drop.py",
+            "mc2p/motion_nav/known_map_planner.py",
+            "mc2p/motion_nav/motion_candidate.py",
+            "mc2p/motion_nav/motion_coordination.py",
+            "mc2p/motion_nav/motion_solver.py",
+            "mc2p/motion_nav/motion_worker.py",
+            "mc2p/motion_nav/navigation_session.py",
+            "mc2p/motion_nav/planning_coordinator.py",
+        })
+        retired_f2 = {
+            "mc2p/motion_nav/actions/existing.py",
+            "mc2p/motion_nav/safe_ground_control.py",
+        }
+        for name in retired_f2:
+            self.assertFalse((self.root / name).exists(), name)
+        recorded_paths = report["full_production_files"].keys() | d134.keys() | d139.keys()
+        for name in sorted(recorded_paths - retired_f2 - {retired_stream}):
+            self.assertEqual((self.root / name).read_bytes(), (ROOT / name).read_bytes(), name)
+
         tp0_root = self.root / "evidence/motion_navigation/trajectory-proto-tp0-v1"
         frozen = json.loads((tp0_root / "frozen-control-manifest.json").read_text("utf-8"))
         audit = json.loads((tp0_root / "fabric/audit-summary.json").read_text("utf-8"))
@@ -1210,16 +1429,6 @@ class StandaloneExportTests(unittest.TestCase):
         self.assertTrue(audit["passed"])
         self.assertFalse(direct["generated_by_run_motion_navigation_checks"])
         self.assertIsNone(direct["shared_scenario_hash_after"])
-        for name, expected in report["full_production_files"].items():
-            raw = (self.root/name).read_bytes()
-            lf = raw.replace(b"\r\n", b"\n")
-            raw_hash = hashlib.sha256(raw).hexdigest()
-            if raw_hash != expected:
-                self.assertEqual(
-                    hashlib.sha256(lf).hexdigest(),
-                    current_semantics[name],
-                    name,
-                )
 
     def test_export_has_no_local_artifacts_credentials_or_worlds(self):
         self.assertFalse(

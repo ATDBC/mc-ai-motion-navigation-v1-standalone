@@ -1,0 +1,17 @@
+F
+======================================================================
+FAIL: test_formal_launcher_fails_closed_until_phase_adapter_is_installed (tests.motion_nav.test_d130_shared_trial_runner.SharedWrapperTests.test_formal_launcher_fails_closed_until_phase_adapter_is_installed)
+----------------------------------------------------------------------
+AttributeError: 'str' object has no attribute 'navigation_observation_adapter'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_shared_trial_runner.py", line 190, in test_formal_launcher_fails_closed_until_phase_adapter_is_installed
+    with self.assertRaisesRegex(Exception, "phase adapter is not installed"):
+AssertionError: "phase adapter is not installed" does not match "'str' object has no attribute 'navigation_observation_adapter'"
+
+----------------------------------------------------------------------
+Ran 1 test in 0.035s
+
+FAILED (failures=1)

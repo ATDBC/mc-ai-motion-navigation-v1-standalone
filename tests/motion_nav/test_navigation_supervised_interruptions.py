@@ -12,6 +12,7 @@ from mc2p.contracts.intent_source import (
 from mc2p.contracts.report import ExecutionStatusV0, FailureCodeV0, FailureV0
 from mc2p.motion_nav.body_control import HandoffDisposition
 from mc2p.motion_nav.action_route_executor import ActionRouteState
+from mc2p.motion_nav.action_route import ControlledDropSegment
 from tests.sim.backend import Perturbations
 from tests.sim.runner import Event, late_ticks, run
 from tests.sim.runner import _goal
@@ -19,9 +20,8 @@ from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from mc2p.motion_nav.retry_ledger import RetryLedgerCapacityExceeded, WaitVerdict
 from mc2p.motion_nav.landing_edge_probe import LandingEdgeProbe
 from mc2p.motion_nav.navigation_session import NavigationSession
-from tests.sim.runner import Scenario
 from tests.sim.scenarios import (
-    SCENARIOS, airborne_in_drop, drop_ledge, revise_goal_back,
+    SCENARIOS, airborne_in_drop, revise_goal_back,
 )
 from tests.test_player_runtime import _task
 
@@ -54,6 +54,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
         self._assert_direct_client_failure_with_suspended_route(True)
 
     def _assert_direct_client_failure_with_suspended_route(self, missing_route_evidence):
+        # Exercises the edge-probe fallback; landing preview would supply ordinary evidence first.
         stopped = False
         injected = False
         saw_probe = None
@@ -108,7 +109,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
                     return
             driver.adopt_result(result)
 
-        result = run(replace(scenario("direct_drop_2"), name="direct_failure_probe_and_route"),
+        result = run(replace(scenario("direct_drop_5_budget_2"), name="direct_failure_probe_and_route", landing_preview=False, require_landing_sight=True),
                      control_step=control)
         self.assertTrue(stopped)
         self.assertTrue(injected)
@@ -178,10 +179,10 @@ class SupervisedInterruptionTests(unittest.TestCase):
                     else:
                         driver.adopt_result(result)
 
-                configured = replace(scenario("direct_drop_2"),
+                configured = replace(scenario("direct_drop_5_budget_2"),
                     name=f"client_failure_probe_quiescent_{evidence_kind}",
                     events=[Event("cancel_exposed_probe", exposed_edge, request_release)])
-                result = run(configured, control_step=control)
+                result = run(replace(configured, landing_preview=False, require_landing_sight=True), control_step=control)
                 self.assertTrue(injected, "current probe release boundary was not exercised")
                 self.assertEqual([entry for entry in result.violations
                     if entry[1] in {"I1", "I2", "I3", "I6"}], [])
@@ -217,8 +218,8 @@ class SupervisedInterruptionTests(unittest.TestCase):
                                                           deadline, proposals=proposals)
                     driver.adopt_result(result)
 
-                result = run(replace(scenario("direct_drop_2"),
-                    name=f"suspended_probe_{interrupt}"), control_step=control)
+                result = run(replace(scenario("direct_drop_5_budget_2"),
+                    name=f"suspended_probe_{interrupt}", landing_preview=False, require_landing_sight=True), control_step=control)
                 self.assertTrue(injected, "suspended route boundary was not exercised")
                 self.assert_safe_settled_result(result)
                 self.assertEqual(result.outcome,
@@ -242,8 +243,8 @@ class SupervisedInterruptionTests(unittest.TestCase):
                     return original_ready(probe, replace(frame, body=body))
 
                 with patch.object(LandingEdgeProbe, "handoff_ready", blocked_release):
-                    result = run(replace(scenario("direct_drop_2"),
-                        name=f"probe_releasing_missing_{missing}", expect="failed"))
+                    result = run(replace(scenario("direct_drop_5_budget_2"),
+                        name=f"probe_releasing_missing_{missing}", expect="failed", landing_preview=False, require_landing_sight=True))
                 self.assertTrue(releasing_seen)
                 self.assert_safe_settled_result(result)
                 self.assertEqual(result.reason, "edge_probe_acquisition_timeout")
@@ -271,8 +272,8 @@ class SupervisedInterruptionTests(unittest.TestCase):
             self.assertIn("landing_edge_probe", context.session.diagnostics.controller_ids)
             self.assertEqual(context.session.diagnostics.state.value, "stopping")
 
-        result = run(replace(scenario("direct_drop_2"),
-            name="probe_acquisition_capacity_full", expect="failed"), control_step=control)
+        result = run(replace(scenario("direct_drop_5_budget_2"),
+            name="probe_acquisition_capacity_full", expect="failed", landing_preview=False, require_landing_sight=True), control_step=control)
         self.assertTrue(injected)
         self.assert_safe_settled_result(result)
         self.assertEqual(result.reason, "acquisition_wait_capacity_exhausted")
@@ -364,10 +365,10 @@ class SupervisedInterruptionTests(unittest.TestCase):
 
         original_register = NavigationSession.register_verified_submission
         mismatched_action_zero = False
-        matching_action_one = False
+        matching_bound_action = False
 
         def register(session, proposal, **kwargs):
-            nonlocal mismatched_action_zero, matching_action_one
+            nonlocal mismatched_action_zero, matching_bound_action
             decision = proposal.route_decision
             route_control = (
                 None if proposal.route_owner_id is None else
@@ -390,11 +391,32 @@ class SupervisedInterruptionTests(unittest.TestCase):
                 decision.action_index,
             )
 
+            if matches and decision.action_index > 0 and not mismatched_action_zero:
+                unbound = replace(
+                    proposal, risk_action_id=None,
+                    route_decision=replace(
+                        decision, action_index=0, verified_command_index=None,
+                        expected_movement_tick=None, latest_movement_tick=None,
+                        requires_verified_motion=False,
+                    ),
+                )
+                original_register(session, unbound, **kwargs)
+                mismatched_action_zero = True
+                self.assertIs(session._edge_probe, probe)
+                self.assertTrue(probe.owned)
+                self.assertEqual(
+                    session._retry_ledger.active_waits(probe.owner_id), waits,
+                )
+
             result = original_register(session, proposal, **kwargs)
 
             if matches:
-                matching_action_one = True
-                self.assertEqual(decision.action_index, 1)
+                matching_bound_action = True
+                self.assertEqual(decision.action_index, probe.action_index)
+                self.assertIs(
+                    type(route_control.route.action_route.actions[decision.action_index]),
+                    ControlledDropSegment,
+                )
                 self.assertIsNone(session._edge_probe)
                 self.assertEqual(
                     session._retry_ledger.active_waits(probe.owner_id), (),
@@ -418,11 +440,11 @@ class SupervisedInterruptionTests(unittest.TestCase):
         with patch.object(
             NavigationSession, "register_verified_submission", register,
         ):
-            result = run(configured)
-            far_landing = run(scenario("far_landing_L_walkway"))
+            result = run(replace(configured, landing_preview=False, require_landing_sight=True))
+            far_landing = run(replace(scenario("far_landing_L_walkway"), require_landing_sight=True))
 
         self.assertTrue(mismatched_action_zero)
-        self.assertTrue(matching_action_one)
+        self.assertTrue(matching_bound_action)
         self.assertLess(result.ticks, configured.max_ticks)
         self.assertIn(
             result.outcome_class,
@@ -465,22 +487,21 @@ class SupervisedInterruptionTests(unittest.TestCase):
         self.assertNotEqual(result.reason, "recovery_unresolved")
 
     def test_removed_landing_support_is_rejected_before_drop_submission(self):
-        floor_removal = {
-            (x, 61, z): None
-            for x in (-1, 0, 1)
-            for z in (3, 4, 5)
-        }
+        base = scenario("direct_drop_5_budget_2")
+        floor_removal = dict.fromkeys(base.landing_support_cells)
         for removal_tick in (28, 33):
             with self.subTest(removal_tick=removal_tick):
                 configured = replace(
-                    scenario("direct_drop_2"),
+                    base,
                     name="landing_removed_before_drop_submission",
                     perturbations=Perturbations(
                         world_edits={removal_tick: floor_removal},
                     ),
                     expect="failed",
                 )
-                result = run(configured)
+                result = run(replace(configured, landing_preview=False, require_landing_sight=True))
+                self.assertIn(("remove_landing_support", removal_tick),
+                              result.applied_perturbations)
                 self.assertEqual(result.violations, [])
                 self.assertEqual(result.outcome, "failed")
                 self.assertEqual(
@@ -514,6 +535,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
         clean = run(replace(
             scenario("direct_drop_2"),
             name="landing_removal_departure_reference",
+            require_landing_sight=True,
         ))
         departure_tick = next(
             row["tick"] for row in clean.trace if not row["on_ground"]
@@ -530,6 +552,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
                 world_edits={departure_tick - 4: floor_removal},
             ),
             expect="failed",
+            require_landing_sight=True,
         ))
         self.assertEqual(result.violations, [])
         self.assertEqual(
@@ -537,14 +560,15 @@ class SupervisedInterruptionTests(unittest.TestCase):
             ("failed", "landing_support_missing", 0.0),
         )
         self.assertTrue(result.trace[-1]["on_ground"])
+        self.assertEqual(result.trace[-1]["position"][1], 64.0)
 
     def test_unsolved_side_landing_times_out_acquisition_and_releases(self):
-        result = run(Scenario(
-            "side_landing_unsolved",
-            drop_ledge(2),
-            (.5, 64.0, .5),
-            (1.5, 62.0, 4.5),
+        result = run(replace(
+            scenario("direct_drop_5_budget_2"),
+            name="side_landing_unsolved",
+            goal=(1.5, 59.0, 4.5),
             max_ticks=300,
+            require_landing_sight=True,
         ))
         self.assert_safe_settled_result(result)
         self.assertEqual(
@@ -556,14 +580,14 @@ class SupervisedInterruptionTests(unittest.TestCase):
 
     def test_edge_probe_handoff_finishes_with_constant_one_tick_latency(self):
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="direct_drop_fixed_one_tick_latency",
             perturbations=Perturbations(
                 late_ticks=frozenset(range(2, 800)),
             ),
             max_ticks=600,
         )
-        result = run(configured)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True))
         self.assert_safe_settled_result(result)
         self.assertEqual(
             (result.outcome, result.reason),
@@ -604,7 +628,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
 
     def test_revised_drop_solve_failure_stops_probe_before_route_restart(self):
         def revise_sideways(context):
-            position = (-.5, 62.0, 4.5)
+            position = (-.5, 59.0, 4.5)
             goal = _goal(position, context.risk_policy_id)
             context.driver.replace_goal(
                 "goal", 2, goal, context.clock[0],
@@ -616,7 +640,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
             context.goal_position = position
 
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="revised_drop_unsolved_after_probe",
             events=[Event(
                 "revise_during_probe",
@@ -627,7 +651,7 @@ class SupervisedInterruptionTests(unittest.TestCase):
             expect="failed",
         )
 
-        result = run(configured)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True))
 
         self.assertEqual(result.events, ["revise_during_probe@34"])
         self.assertEqual(result.outcome, "failed")
@@ -635,11 +659,11 @@ class SupervisedInterruptionTests(unittest.TestCase):
         self.assertLess(result.ticks, configured.max_ticks)
         self.assertTrue(result.trace[-1]["on_ground"])
 
-    def assert_safe_settled_result(self, result):
+    def assert_safe_settled_result(self, result, *, expected_damage=0.0):
         unsafe = [entry for entry in result.violations
                   if entry[1] in {"I1", "I2", "I3", "I6"}]
         self.assertEqual(unsafe, [], result.reason)
-        self.assertEqual(result.damage, 0.0, result.reason)
+        self.assertEqual(result.damage, expected_damage, result.reason)
         self.assertLess(result.ticks, 400, "known safe retreat did not finish")
         self.assertIn(result.outcome, {
             "success", "cancelled", "failed", "closed", "driver_failed/closed",
@@ -658,19 +682,25 @@ class SupervisedInterruptionTests(unittest.TestCase):
 
     def test_edge_probe_timeout_keeps_body_until_safe(self):
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="direct_drop_probe_timeout",
             perturbations=Perturbations(late_ticks=late_ticks(.2, 280001)),
             expect="failed",
         )
-        result = run(configured)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True))
         self.assert_safe_settled_result(result)
         self.assertEqual(result.reason, "edge_probe_acquisition_timeout")
         self.assertNotIn("I10", {entry[1] for entry in result.violations})
         self.assertFalse(result.trace[-1]["source_bound"])
 
     def test_probe_goal_revision_keeps_body_until_safe(self):
-        result = run(scenario("direct_drop_2_goal_revised_during_probe"))
+        result = run(replace(
+            scenario("direct_drop_5_budget_2"),
+            name="revise_goal_during_strict_drop_probe",
+            events=scenario("direct_drop_2_goal_revised_during_probe").events,
+            landing_preview=False,
+            require_landing_sight=True,
+        ))
         self.assertEqual(len(result.events), 1, "goal revision was never injected")
         self.assert_safe_settled_result(result)
         self.assertEqual(result.outcome, "success",
@@ -678,24 +708,24 @@ class SupervisedInterruptionTests(unittest.TestCase):
 
     def test_cancel_at_actual_exposed_edge_has_safe_physics_tail(self):
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="direct_drop_cancel_at_exposed_edge",
             events=[Event("cancel_at_exposed_edge", exposed_edge, request_release)],
             expect="cancelled",
         )
-        result = run(configured)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True))
         self.assertEqual(len(result.events), 1, "body never reached the tested edge")
         self.assert_safe_settled_result(result)
         self.assertEqual(result.outcome, "cancelled")
 
     def test_close_at_actual_exposed_edge_finishes_body_before_closing(self):
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="direct_drop_close_at_exposed_edge",
             events=[Event("close_at_exposed_edge", exposed_edge, request_close)],
             expect="closed",
         )
-        result = run(configured)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True))
         self.assertEqual(len(result.events), 1, "body never reached the tested edge")
         self.assert_safe_settled_result(result)
         # The existing driver maps CLOSED to its terminal "failed" label.
@@ -706,14 +736,14 @@ class SupervisedInterruptionTests(unittest.TestCase):
         for delayed in ({19}, {19, 21}, {20, 22, 24}):
             with self.subTest(delayed=delayed):
                 configured = replace(
-                    scenario("direct_drop_2"),
+                    scenario("direct_drop_5_budget_2"),
                     name="direct_drop_cancel_delayed_" + "_".join(map(str, delayed)),
                     perturbations=Perturbations(late_ticks=frozenset(delayed)),
                     events=[Event("cancel_at_exposed_edge", exposed_edge,
                                   request_release)],
                     expect="cancelled",
                 )
-                result = run(configured)
+                result = run(replace(configured, landing_preview=False, require_landing_sight=True))
                 self.assertEqual(len(result.events), 1,
                                  "body never reached the tested edge")
                 self.assert_safe_settled_result(result)
@@ -762,12 +792,12 @@ class SupervisedInterruptionTests(unittest.TestCase):
                 driver.tick(BehaviorProfileV0(), deadline)
 
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="edge_cancel_temporary_anchor_gap",
             events=[Event("cancel_at_exposed_edge", exposed_edge, request_release)],
             expect="cancelled",
         )
-        result = run(configured, control_step=shared_control)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True), control_step=shared_control)
         self.assertEqual(missing_frames, 3)
         self.assert_safe_settled_result(result)
         self.assertEqual(result.outcome, "cancelled")
@@ -797,12 +827,12 @@ class SupervisedInterruptionTests(unittest.TestCase):
                 driver.tick(BehaviorProfileV0(), deadline)
 
         configured = replace(
-            scenario("direct_drop_2"),
+            scenario("direct_drop_5_budget_2"),
             name="edge_cancel_anchor_gap_past_stop_deadline",
             events=[Event("cancel_at_exposed_edge", exposed_edge, request_release)],
             expect="cancelled",
         )
-        result = run(configured, control_step=shared_control)
+        result = run(replace(configured, landing_preview=False, require_landing_sight=True), control_step=shared_control)
         self.assertEqual(missing_frames, 45)
         self.assertGreater(exhausted_frames, 0,
                            "the controller never reported its exhausted recovery deadline")
@@ -868,11 +898,11 @@ class SupervisedInterruptionTests(unittest.TestCase):
                                          "old safety intent blocked successor look")
 
                 configured = replace(
-                    scenario("direct_drop_2"),
+                    scenario("direct_drop_5_budget_2"),
                     name="direct_drop_revision_with_combat_look",
                     events=[Event("revise_at_exposed_edge", exposed_edge, revise_goal_back)],
                 )
-                result = run(configured, control_step=shared_control)
+                result = run(replace(configured, landing_preview=False, require_landing_sight=True), control_step=shared_control)
                 self.assertEqual(len(result.events), 1)
                 self.assertGreater(protected_frames, 0, "no combined stopping frame tested")
                 self.assertEqual(successor_look_frames, 2, "successor never received look")
@@ -915,9 +945,9 @@ class SupervisedInterruptionTests(unittest.TestCase):
             if not result.decision.action.movement.sneak:
                 lost_sneak.append(context.tick)
 
-        result = run(scenario("direct_drop_2"), control_step=shared_control)
+        result = run(replace(scenario("direct_drop_5_budget_2"), landing_preview=False, require_landing_sight=True), control_step=shared_control)
         self.assertEqual(injected, 7, "active edge combination was not exercised")
-        self.assert_safe_settled_result(result)
+        self.assert_safe_settled_result(result, expected_damage=2.0)
         self.assertEqual(lost_sneak, [],
                          "combat view must not remove a live probe's edge guard")
 
@@ -950,12 +980,12 @@ class SupervisedInterruptionTests(unittest.TestCase):
             )
             driver.adopt_result(result)
 
-        configured = replace(scenario("direct_drop_2"),
+        configured = replace(scenario("direct_drop_5_budget_2"),
                              name="near_edge_continuous_combat_look",
                              start=(.5, 64.0, 2.5))
-        result = run(configured, control_step=shared_control)
+        result = run(replace(configured, require_landing_sight=True), control_step=shared_control)
         self.assertGreater(sequence, 3, "continuous look conflict was not exercised")
-        self.assert_safe_settled_result(result)
+        self.assert_safe_settled_result(result, expected_damage=2.0)
         self.assertEqual(result.outcome, "success",
                          "view competition must not starve a feasible acquisition")
 

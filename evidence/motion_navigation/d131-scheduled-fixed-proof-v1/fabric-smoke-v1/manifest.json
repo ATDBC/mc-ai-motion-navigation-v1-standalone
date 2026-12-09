@@ -1,0 +1,226 @@
+{
+  "schema": "mc2p.d131-fabric-smoke-manifest.v1",
+  "file_count": 44,
+  "entries": [
+    {
+      "path": "README.md",
+      "bytes": 715,
+      "sha256": "9e1b6f3fd14038f5bc1aa9a9e16885386ed649a87cc602b36a69d89dd2f2a3d4"
+    },
+    {
+      "path": "harness-semantic-hashes.json",
+      "bytes": 8286,
+      "sha256": "ccb0a11e5dbd5d3fa38e8983ae81c8ed44e76946d9029653a75ed08b32ed4681"
+    },
+    {
+      "path": "invalid-pretrial-run-1/classification.json",
+      "bytes": 422,
+      "sha256": "4911d3e109dce88a67cd7bf7511ad3132e7b3b9e4fb9b9d9c0e8940f4c887302"
+    },
+    {
+      "path": "invalid-pretrial-run-1/launch.txt",
+      "bytes": 743,
+      "sha256": "87b25f507df5b19ff78543f24fe97a50a0fa95b98277af9e71c97adadf3e1cbf"
+    },
+    {
+      "path": "invalid-pretrial-run-2/classification.json",
+      "bytes": 426,
+      "sha256": "d3e595817cf3b2db23eb94456a43f34f8c621c478f4e919860e102fa17596139"
+    },
+    {
+      "path": "invalid-pretrial-run-2/launch.txt",
+      "bytes": 254,
+      "sha256": "fdab8e989986aa2cd217b86c035daf99ee1c5529e26b1095c97f1131840a7bda"
+    },
+    {
+      "path": "invalid-pretrial-run-3/classification.json",
+      "bytes": 416,
+      "sha256": "3d0a2f911fc615952013b541b187d2c6c3df51e8f02c58b3726cc89fec84fd51"
+    },
+    {
+      "path": "invalid-pretrial-run-3/launch.txt",
+      "bytes": 359,
+      "sha256": "7ca8cce134b1e813e1ebb272a8a8fd019f45033dbcc95cc5b6343c3ee166852e"
+    },
+    {
+      "path": "invalid-tool-test-selection.json",
+      "bytes": 319,
+      "sha256": "e93baa50d05a88cb361ddaa8bd4907996c1b9c4884e28678a8b91da998c8dd75"
+    },
+    {
+      "path": "offline-preflight.json",
+      "bytes": 21457,
+      "sha256": "93352a1573ecdd8f47f571f26c8b88dc881d9b1534ffd0fdb96622fbbee9d641"
+    },
+    {
+      "path": "product-failure-run-1/classification.json",
+      "bytes": 887,
+      "sha256": "109334176154cbcedc56dbbf7108f01023b24a10d7c0cd333fc3a804eca23ae6"
+    },
+    {
+      "path": "product-failure-run-1/client-cleanup.json",
+      "bytes": 241,
+      "sha256": "88113e924f1fe52fbff6857aa21ca4aa0ac1fc3de7a71c8ee7fb53ca92858f38"
+    },
+    {
+      "path": "product-failure-run-1/client-connection-proof.json",
+      "bytes": 510,
+      "sha256": "eb2f3a3f729cc0cc20897e04cb5320a0ef2eb7d70f1aced4addaa7fe6ba878c4"
+    },
+    {
+      "path": "product-failure-run-1/client-console.txt",
+      "bytes": 8596,
+      "sha256": "a4f45c718059e5e74e04f05866a2ff35955574f82f76b49d34fece2f29a5da6f"
+    },
+    {
+      "path": "product-failure-run-1/client-diagnostics.jsonl",
+      "bytes": 934,
+      "sha256": "04e653d1e57ba87ce1f1fa32b73742bc8fb937186a9490fedd5804a797ad50f0"
+    },
+    {
+      "path": "product-failure-run-1/client-episode.json",
+      "bytes": 82436,
+      "sha256": "b97bab4bd698dfde50687683eb18e697de7a0d9ee43ad0acc34c05652ddd9b4d"
+    },
+    {
+      "path": "product-failure-run-1/client-identity.json",
+      "bytes": 50,
+      "sha256": "c57681dbecee6cdd29e257892f9efc7af6a270c9177ec61e6a5b435a94106009"
+    },
+    {
+      "path": "product-failure-run-1/client-mc2p-client-time.jsonl",
+      "bytes": 177961,
+      "sha256": "8cabcae2b72af039c31824b792bd5b68117fb1d5b55391b14c81728ee94f9ad3"
+    },
+    {
+      "path": "product-failure-run-1/client-observation-pipeline-report.json",
+      "bytes": 91,
+      "sha256": "8ae34f3992ae0d7099e494bca13bb90fd1ed60f37edac736e60b19daa569bee6"
+    },
+    {
+      "path": "product-failure-run-1/client-time-events.jsonl",
+      "bytes": 177961,
+      "sha256": "8cabcae2b72af039c31824b792bd5b68117fb1d5b55391b14c81728ee94f9ad3"
+    },
+    {
+      "path": "product-failure-run-1/client-time-report.json",
+      "bytes": 1253,
+      "sha256": "fa569ff7dc00bcd30b44d0b6f048a210f4c1c332453b4648cb3f79a9c5bc3484"
+    },
+    {
+      "path": "product-failure-run-1/client-trace.jsonl",
+      "bytes": 642389,
+      "sha256": "82cab3a30ea3f4f060eaf15ffe86d44dd723f5f9c6a74eba1fbf325f62fea4c7"
+    },
+    {
+      "path": "product-failure-run-1/d130-scheduled-trial/fixture-commands.jsonl",
+      "bytes": 55990,
+      "sha256": "89fc8fc4b31ba80336427532c8029d3787db39b2cb9efa87bfdb73b13de9faf3"
+    },
+    {
+      "path": "product-failure-run-1/d130-scheduled-trial/teleports.jsonl",
+      "bytes": 60,
+      "sha256": "e3bae35f7f781651d6769696ddccfa298a5bd0d5bc67702c06fcd32c277d289f"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/complete.json",
+      "bytes": 187,
+      "sha256": "75edfcef4ab48abd9327493c7f4d4c74e622454dfecd82acdbde4bf4391a4157"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/manifest.jsonl",
+      "bytes": 248,
+      "sha256": "78f99d9e0e0936e90e430e4d3422b6854e7b93d94bfded20320f2a1eb5ec7438"
+    },
+    {
+      "path": "product-failure-run-1/ftick-events/segment-00000000.jsonl",
+      "bytes": 28249,
+      "sha256": "1b36027a33ac988b1ecef3579f27f9c5668104e4361c6581d07898512c9eebc2"
+    },
+    {
+      "path": "product-failure-run-1/launch.json",
+      "bytes": 84687,
+      "sha256": "33c8ddd9bd6d7c35e22864f17f13a95c4d560d213fceb1d894a84eef0482db64"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/complete.json",
+      "bytes": 186,
+      "sha256": "bf2ffae3f2a8c4c16c1f2b0d9ba65d4ce437e0c64daf3c9b720d7d243413ad9a"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/manifest.jsonl",
+      "bytes": 246,
+      "sha256": "b39129cca4990c1fd53e052f78a98f63bee5954e3ec503d206d863c6774abd48"
+    },
+    {
+      "path": "product-failure-run-1/physics-tick-events/segment-00000000.jsonl",
+      "bytes": 39215,
+      "sha256": "620fcdc42921f6dd64d07b8476c3feca9c2c651fc730257bc641006f7cf84cdf"
+    },
+    {
+      "path": "product-failure-run-1/result.json",
+      "bytes": 99945,
+      "sha256": "ae40fe14d0f4c374e29307afc7145fd4cde225b7a7efd854f8e54abf73456d12"
+    },
+    {
+      "path": "product-failure-run-1/server-cleanup.json",
+      "bytes": 241,
+      "sha256": "a46cbf556abe94548db59ee1df7c354ea6cf0fc607a87e6547f65e2bfce718d1"
+    },
+    {
+      "path": "product-failure-run-1/server-command.json",
+      "bytes": 393,
+      "sha256": "eb75cb0a239b1a922a922752bf8d4d0afce8d4fa8ae309a4ad6776550a0a783e"
+    },
+    {
+      "path": "product-failure-run-1/server-console.txt",
+      "bytes": 253189,
+      "sha256": "9d8d3eb9721baf149bafa5122c80e3633290e6c519413e12876d73f38ece7b7b"
+    },
+    {
+      "path": "product-failure-run-1/server-identity.json",
+      "bytes": 50,
+      "sha256": "9c7db8bedbd37fa35e96c1679bd8ecbc4eb0528de9be5ede98cb800cfb9b136b"
+    },
+    {
+      "path": "product-failure-run-1/supervision.json",
+      "bytes": 477,
+      "sha256": "2e25dbc363b9e54345fc57454066db49185e180a84e0c6b1a2bab4dc532bd3a8"
+    },
+    {
+      "path": "product-failure-run-1/worker-result.json",
+      "bytes": 99425,
+      "sha256": "3867a5b2822adca5f9384b41341069e12f30d75a22fdb23339096e0ff4310e20"
+    },
+    {
+      "path": "production-raw-hashes.json",
+      "bytes": 4080,
+      "sha256": "ba38ac4b8ea02ebee109ec2b5ccc70965b0fe8d439372370a6d4eefb9ef663a3"
+    },
+    {
+      "path": "root-cause.json",
+      "bytes": 1147,
+      "sha256": "67a91807c3883d6b84e91e45e70dca931945194e84fd351633d94481214c1327"
+    },
+    {
+      "path": "smoke-run-1-launch.txt",
+      "bytes": 565,
+      "sha256": "b2a08dad93f03d23e5b97eee15aa1b248737459faf01f1cf191c9c26ccefe1f9"
+    },
+    {
+      "path": "summary.json",
+      "bytes": 1090,
+      "sha256": "f6780a5eec968a3479fff197aed7e9d983f3d18062da63579746ee2d18f53207"
+    },
+    {
+      "path": "targeted-regression.txt",
+      "bytes": 13744,
+      "sha256": "884b334ce90d6d690c88aa41f022a53e640dc69c193549e74a5b5b9230a70aa4"
+    },
+    {
+      "path": "verification.json",
+      "bytes": 319,
+      "sha256": "ef860a82ce85d04a97ad0e33bbd585b13fd97840e13b9eb83f7e37c8198f4dc3"
+    }
+  ]
+}

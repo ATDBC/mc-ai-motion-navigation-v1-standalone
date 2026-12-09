@@ -1,4 +1,9 @@
 """Admission must reuse proved starts, not re-solve on the control thread."""
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
+from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
@@ -7,7 +12,7 @@ from mc2p.contracts.action_receipt import ClientInputApplicationV1
 from mc2p.motion_nav.motion_candidate import MotionCandidateAdmitter
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from mc2p.motion_nav.online_motion import InputApplicationLedger
-from mc2p.motion_nav.motion_solver import GapSolveRequest, SolveStatus
+from mc2p.motion_nav.motion_solver import AirTransitionSolveRequest, SolveStatus
 from mc2p.motion_nav.motion_worker import GapMotionSolveJob, MotionJobOperation, _execute_job
 from mc2p.motion_nav.online_motion import CandidateExecutionWindow
 from tests.motion_nav.test_b10_motion_candidate import solved_candidate
@@ -50,11 +55,18 @@ class ActionContinuityAdmissionTests(unittest.TestCase):
             physics_state=replace(anchor.physics_state, movement_tick_id=anchor.movement_tick_id + 3),
         )
         self.assertEqual(admit(candidate, later).status.value, "needs_revalidation")
-        request = GapSolveRequest(candidate.proof.direction, candidate.proof.landing,
-                                  CandidateExecutionWindow(14, 15))
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            candidate.proof.direction,
+            candidate.proof.landing,
+            CandidateExecutionWindow(14, 15),
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
+        )
         job = GapMotionSolveJob("edge", 2, later, world, request,
                                 operation=MotionJobOperation.REVALIDATE, proof=candidate.proof)
-        with patch("mc2p.motion_nav.motion_worker.solve_one_cell_gap", side_effect=AssertionError("new search")):
+        with patch("mc2p.motion_nav.motion_worker.solve_air_transition", side_effect=AssertionError("new search")):
             result = _execute_job(job)
         self.assertIs(result.solve_result.status, SolveStatus.SOLVED)
         refreshed = replace(candidate, proof=result.solve_result.proof)

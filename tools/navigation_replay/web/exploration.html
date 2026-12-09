@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>探索回放 · MC2P</title>
+  <link rel="stylesheet" href="/exploration.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <p class="eyebrow">MC2P · 导航实验回放</p>
+      <h1>探索回放</h1>
+    </div>
+    <nav aria-label="回放工具">
+      <a href="/">导航实验回放</a>
+      <a href="/maps.html">查看地图</a>
+      <a href="/physics.html">运动计算器</a>
+    </nav>
+  </header>
+
+  <div class="bar">
+    <label class="row">场景 <select id="sceneSel"></select></label>
+    <label class="row" id="sourceLabel">来源 <select id="source"></select></label>
+    <label class="row">地图 <select id="mapMode" aria-label="地图视图"><option value="3d">3D</option><option value="2d">2D</option></select></label>
+    <button class="btn" id="viewMode" type="button" aria-pressed="false">并排对照</button>
+    <details id="compareSources" hidden>
+      <summary>选择对照来源</summary>
+      <div class="source-checks" id="sourceChecks"></div>
+    </details>
+    <button class="btn" id="refresh" type="button">刷新来源</button>
+  </div>
+
+  <p class="sub" id="status" role="status">正在查找探索记录…</p>
+  <p class="sub" id="sourceNote" hidden></p>
+  <div class="params" id="params"></div>
+  <div class="stats" id="stats"></div>
+
+  <main>
+    <section class="board" aria-label="探索地图和回放控制">
+      <div class="board-heading"><h2 id="boardTitle">选择场景</h2><span class="tick" id="tickLabel"></span></div>
+      <div class="motion-legend" id="motionLegend" aria-label="速度与交接图例"></div>
+      <p class="empty" id="sceneEmpty" hidden>所选来源没有该场景的回放</p>
+      <div class="canvases" id="canvases"></div>
+      <div class="controls">
+        <figure class="height-track" id="heightTrack" hidden>
+          <figcaption><span>脚高时间轴</span><span id="heightRange"></span></figcaption>
+          <canvas id="height-chart" aria-label="脚高随 tick 的变化"></canvas>
+        </figure>
+        <input type="range" id="slider" min="0" max="0" value="0" aria-label="Tick 时间轴">
+        <div class="row">
+          <button class="btn" id="play" type="button">播放</button>
+          <button class="btn" id="back10" type="button">−10</button>
+          <button class="btn" id="back1" type="button">−1</button>
+          <button class="btn" id="fwd1" type="button">+1</button>
+          <button class="btn" id="fwd10" type="button">+10</button>
+          <button class="btn" id="prevEv" type="button">上一事件</button>
+          <button class="btn" id="nextEv" type="button">下一事件</button>
+          <label class="row">速度 <select id="speed"><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
+        </div>
+        <div class="layers" id="layers" role="group" aria-label="地图图层"></div>
+      </div>
+    </section>
+
+    <aside>
+      <div class="card single">
+        <h2>当前 tick</h2>
+        <div id="state"></div>
+      </div>
+      <div class="card single">
+        <h2>全部事件</h2>
+        <ul class="events timeline" id="timeline"></ul>
+      </div>
+      <div class="card" id="spatialLegend" hidden>
+        <h2>三维地图图例</h2>
+        <div class="spatial-legend">
+          <span><i class="spatial-key unknown" aria-hidden="true"></i>未观察地形</span>
+          <span><i class="spatial-key known" aria-hidden="true"></i>已经看过</span>
+          <span data-observed-only hidden><i class="spatial-key seen" aria-hidden="true"></i>本帧观察</span>
+          <span data-observed-only hidden><i class="spatial-key placed" aria-hidden="true"></i>放置方块</span>
+          <span data-observed-only hidden><i class="spatial-key mined" aria-hidden="true"></i>已挖方块</span>
+          <span data-observed-only hidden><i class="spatial-key air" aria-hidden="true"></i>已观测空气</span>
+          <span><i class="spatial-key route" aria-hidden="true"></i>建议已知</span>
+          <span><i class="spatial-key optimistic" aria-hidden="true"></i>建议乐观</span>
+          <span><i class="spatial-key nav" aria-hidden="true"></i>实际导航</span>
+          <span><i class="spatial-key handover" aria-hidden="true"></i>路线交接</span>
+          <span><i class="spatial-key checkpoints" aria-hidden="true"></i>检查点</span>
+          <span><i class="spatial-key gates" aria-hidden="true"></i>经过判定门</span>
+          <span><i class="spatial-key target" aria-hidden="true"></i>导航目标</span>
+          <span><i class="spatial-key explore" aria-hidden="true"></i>探索点</span>
+          <span><i class="spatial-key look" aria-hidden="true"></i>头部朝向</span>
+          <span data-observed-only hidden><i class="spatial-key vision" aria-hidden="true"></i>机器人视野</span>
+          <span><i class="spatial-key trail" aria-hidden="true"></i>身体与轨迹</span>
+          <span><i class="spatial-key goal" aria-hidden="true"></i>终点</span>
+        </div>
+        <div class="motion-legend" id="spatialSpeedLegend" aria-label="三维轨迹速度图例">
+          <span><i style="--swatch:var(--speed-sprint)"></i>≥5 格/秒</span>
+          <span><i style="--swatch:var(--speed-cruise)"></i>4–&lt;5 格/秒</span>
+          <span><i style="--swatch:var(--speed-slow)"></i>2.5–&lt;4 格/秒</span>
+          <span><i style="--swatch:var(--speed-crawl)"></i>&lt;2.5 格/秒</span>
+          <span><i class="pause-key"></i>连续零速 ≥2 帧</span>
+        </div>
+        <div class="motion-legend" id="spatialShadowLegend" aria-label="三维影子路线图例" hidden></div>
+      </div>
+      <details class="card legacy-legend" id="legacyLegend" open>
+        <summary>地图图例</summary>
+        <div class="legend" id="legend"></div>
+      </details>
+    </aside>
+  </main>
+
+  <section aria-labelledby="overviewTitle">
+    <h2 id="overviewTitle">场景总览</h2>
+    <div class="overview"><table>
+      <thead><tr id="overviewHead"></tr></thead>
+      <tbody id="overview"></tbody>
+    </table></div>
+  </section>
+</div>
+<script type="module" src="/exploration.js"></script>
+</body>
+</html>

@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from mc2p.contracts.action_v1 import MovementV1
+from mc2p.contracts.action_receipt import ClientInputApplicationV1
+from mc2p.contracts.action_v1 import ActionSnapshotV1, MovementV1
 from mc2p.contracts.intent_source import IntentSourceV1
 from mc2p.motion_nav.execution_supervisor import BodyRouteValidation
 from mc2p.motion_nav.navigation_session import (
@@ -23,15 +24,8 @@ from mc2p.motion_nav.route_validation import (
     ActiveRouteValidationIdentity,
     ActiveRouteValidationReason,
 )
-from mc2p.motion_nav.geometry import QueryStatus
-from mc2p.motion_nav.route_admission import (
-    AdmissionReason,
-    AdmissionStatus,
-    LocalDirectAdmissionEvidence,
-    LocalDirectAdmissionPhase,
-)
-from mc2p.motion_nav.support_surfaces import SurfaceNodeId
-from mc2p.motion_nav.world_model import Aabb
+from mc2p.motion_nav.online_motion import InputApplicationLedger
+from mc2p.motion_nav.world_model import Aabb, WorldSessionId
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,24 +101,6 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
             (),
         )
         route_validation = BodyRouteValidation(17, incumbent, None)
-        local_admission = LocalDirectAdmissionEvidence(
-            "local-request",
-            4,
-            SurfaceNodeId(0, 1, 64, 0),
-            SurfaceNodeId(0, 1, 64, 0),
-            Aabb(0.0, 64.0, 0.0, 1.0, 64.2, 1.0),
-            (.5, 64.0, .5),
-            LocalDirectAdmissionPhase.EXACT_CONNECTION,
-            QueryStatus.BLOCKED,
-            AdmissionStatus.REJECTED,
-            AdmissionReason.CURRENT_BODY_CANNOT_CONNECT,
-            SurfaceNodeId(0, 1, 64, 0),
-            (.8, 64.0, .8),
-            QueryStatus.FEASIBLE,
-            QueryStatus.BLOCKED,
-            0,
-            0,
-        )
         diagnostics = NavigationDiagnostics(
             NavigationSessionState.EXECUTING,
             ("route_executor",),
@@ -144,7 +120,6 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
             0,
             "tracking_fixed_route",
             route_validation=route_validation,
-            local_direct_admission=local_admission,
         )
 
         source = (ROOT / "scripts/f1_known_world_following_fabric.py").read_text(
@@ -173,38 +148,10 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
                 "refreshed_dependencies": [],
                 "missing_cells": [],
                 "queries_used": 0,
+                "current_action_affected": True,
             },
             "pending": None,
-        })
-        self.assertEqual(persisted["local_direct_admission"], {
-            "request_id": "local-request",
-            "goal_revision": 4,
-            "start": {
-                "column_x": 0, "column_z": 1,
-                "vertical_band": 64, "surface_index": 0,
-            },
-            "goal": {
-                "column_x": 0, "column_z": 1,
-                "vertical_band": 64, "surface_index": 0,
-            },
-            "goal_region": {
-                "min_x": 0.0, "min_y": 64.0, "min_z": 0.0,
-                "max_x": 1.0, "max_y": 64.2, "max_z": 1.0,
-            },
-            "body_position": [0.5, 64.0, 0.5],
-            "phase": "exact_connection",
-            "phase_query_status": "blocked",
-            "final_status": "rejected",
-            "final_reason": "current_body_cannot_connect",
-            "body_surface_node": {
-                "column_x": 0, "column_z": 1,
-                "vertical_band": 64, "surface_index": 0,
-            },
-            "selected_position": [0.8, 64.0, 0.8],
-            "selector_status": "feasible",
-            "exact_status": "blocked",
-            "missing_count": 0,
-            "exact_dependency_count": 0,
+            "pending_optional": False,
         })
 
     def test_frozen_plan_uses_two_real_players_and_representative_scope(self):
@@ -231,6 +178,7 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
                 "move_stop_800_resume_2_0",
                 "normal_cancel_2_0",
                 "first_input_late_one_tick_2_0",
+                "straight_sprint",
             ],
         )
         stopped = plan["scenarios"][2]
@@ -472,7 +420,48 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
         self.assertEqual(report["planning_submissions_per_accepted_revision"], 1.0)
         self.assertEqual(report["stable_excess_lag"]["p95_blocks"], 0.0)
         self.assertEqual(report["gates"]["target_speed"], True)
+        self.assertIsNone(report["gates"]["revision_response"])
         self.assertIsNone(report["gates"]["late_input"])
+
+    def test_only_straight_response_is_reported_without_a_gate(self):
+        api = self.api()
+        data = self._passing_scenario_data()
+        data["response_frames"][0]["goal_revision_requests"][0]["movement_tick"] = -5
+        straight = api.summarize_scenario(
+            api.SCENARIO_BY_ID["straight_2_0"], data,
+            host_checks=[{"name": "time", "passed": True}], cleanup_failures=[],
+        )
+        lateral = api.summarize_scenario(
+            api.SCENARIO_BY_ID["lateral_2_0"], data,
+            host_checks=[{"name": "time", "passed": True}], cleanup_failures=[],
+        )
+        self.assertGreater(straight["revision_response_p95_ticks"], 5)
+        self.assertIsNone(straight["gates"]["revision_response"])
+        self.assertFalse(lateral["gates"]["revision_response"])
+
+    def test_lag_uses_resume_distance(self):
+        api = self.api()
+        data = self._passing_scenario_data()
+        for row in data["samples"]:
+            row["target_position"] = [0., 64., 3.4]
+        report = api.summarize_scenario(
+            api.SCENARIO_BY_ID["straight_2_0"], data,
+            host_checks=[{"name": "time", "passed": True}], cleanup_failures=[],
+        )
+        self.assertEqual(report["stable_excess_lag"]["mean_blocks"], 0.)
+        self.assertTrue(report["gates"]["stable_lag"])
+
+    def test_sprint_summary_uses_its_declared_target_speed(self):
+        api = self.api()
+        data = self._passing_scenario_data()
+        for row in data["samples"]:
+            row["target_speed_blocks_per_second"] = 5.6
+        report = api.summarize_scenario(
+            api.SCENARIO_BY_ID["straight_sprint"], data,
+            host_checks=[{"name": "time", "passed": True}], cleanup_failures=[],
+        )
+        self.assertTrue(report["gates"]["target_speed"])
+        self.assertTrue(report["passed"], report)
 
     def test_scenario_summary_rejects_quiescent_satisfied_stopping_hold(self):
         api = self.api()
@@ -526,7 +515,7 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
             cleanup_failures=[],
         )
         self.assertTrue(report["passed"], report)
-        for name in ("target_speed", "stable_lag", "final_within_hold",
+        for name in ("target_speed", "stable_lag", "final_within_standoff_band",
                      "planning_ratio", "revision_response", "late_input"):
             self.assertIsNone(report["gates"][name])
 
@@ -544,24 +533,15 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
         data = self._passing_scenario_data()
         data["late_input_evidence"] = {
             "injection_requested": True,
-            "input_application_status": "applied_outside_window",
-            "valid_for_ticks": 1,
+            "input_application_status": "partially_applied",
+            "valid_for_ticks": 2,
             "requested_first_tick": 9,
-            "requested_last_tick": 9,
+            "requested_last_tick": 10,
             "latest_allowed_first_tick": 9,
             "actual_application_ticks": [10],
             "normal_application_offset_ticks": 1,
             "actual_application_offset_ticks": 2,
         }
-        failed = api.summarize_scenario(
-            scenario, data,
-            host_checks=[{"name": "time", "passed": True}],
-            cleanup_failures=[],
-        )
-        self.assertFalse(failed["gates"]["late_input"])
-
-        data["late_input_evidence"]["input_application_status"] = "applied"
-        data["late_input_evidence"]["latest_allowed_first_tick"] = 10
         passed = api.summarize_scenario(
             scenario, data,
             host_checks=[{"name": "time", "passed": True}],
@@ -570,22 +550,31 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
         self.assertTrue(passed["gates"]["late_input"])
         self.assertTrue(passed["passed"], passed)
 
-        data["late_input_evidence"]["latest_allowed_first_tick"] = 11
-        widened = api.summarize_scenario(
-            scenario, data,
-            host_checks=[{"name": "time", "passed": True}],
-            cleanup_failures=[],
-        )
-        self.assertFalse(widened["gates"]["late_input"])
-
-        data["late_input_evidence"]["latest_allowed_first_tick"] = 10
-        data["late_input_evidence"]["actual_application_ticks"] = [9, 10]
-        repeated = api.summarize_scenario(
-            scenario, data,
-            host_checks=[{"name": "time", "passed": True}],
-            cleanup_failures=[],
-        )
-        self.assertFalse(repeated["gates"]["late_input"])
+        valid_evidence = dict(data["late_input_evidence"])
+        invalid_cases = {
+            "not_applied": {"actual_application_ticks": []},
+            "applied_twice": {"actual_application_ticks": [9, 10]},
+            "applied_twice_after_delay": {"actual_application_ticks": [10, 11]},
+            "not_delayed": {
+                "actual_application_ticks": [9],
+                "actual_application_offset_ticks": 1,
+            },
+            "not_injected": {"injection_requested": False},
+            "fully_applied": {"input_application_status": "applied"},
+            "outside_window": {"input_application_status": "applied_outside_window"},
+            "old_one_tick_lease": {"valid_for_ticks": 1},
+            "shortened_request": {"requested_last_tick": 9},
+            "widened_start": {"latest_allowed_first_tick": 10},
+        }
+        for name, changes in invalid_cases.items():
+            with self.subTest(name=name):
+                data["late_input_evidence"] = valid_evidence | changes
+                failed = api.summarize_scenario(
+                    scenario, data,
+                    host_checks=[{"name": "time", "passed": True}],
+                    cleanup_failures=[],
+                )
+                self.assertFalse(failed["gates"]["late_input"])
 
     def test_scenario_cli_requires_one_frozen_id_and_has_no_all_mode(self):
         api = self.api()
@@ -604,20 +593,26 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
     def test_late_injection_uses_public_prepare_control_adopt_and_real_ledger(self):
         api = self.api()
         calls = []
+        ledger = InputApplicationLedger()
+        ledger.submit(
+            WorldSessionId("fabric:f1:test"),
+            ActionSnapshotV1(
+                "episode", 7, 7, 1_000_000,
+                movement=MovementV1(forward=1), valid_for_ticks=2,
+            ),
+            requested_first_tick=11,
+        )
+        ledger.observe_sample(ClientInputApplicationV1(
+            "mc2p.input-application.v1", 12, "episode", 7, 112,
+            "leased", 1.0, 0.0, False, False, False,
+        ))
         runtime = SimpleNamespace(
             observation=SimpleNamespace(
                 self_state=SimpleNamespace(
                     value=SimpleNamespace(movement_tick_id=10),
                 ),
             ),
-            input_ledger=SimpleNamespace(record=lambda sequence: SimpleNamespace(
-                status=SimpleNamespace(value="applied"),
-                action=SimpleNamespace(valid_for_ticks=1),
-                requested_first_tick=11,
-                requested_last_tick=11,
-                latest_allowed_first_tick=12,
-                applied_ticks=(12,),
-            )),
+            input_ledger=ledger,
         )
         runtime.control_frame = Mock(side_effect=lambda *args, **kwargs: (
             calls.append("control") or SimpleNamespace()
@@ -633,18 +628,60 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
             last_frame_diagnostics=SimpleNamespace(action_request_sequence=7),
         )
         state = {"enabled": True, "attempted": False, "evidence": None}
+
+        def follow_tick(profile, deadline):
+            proposals = driver.prepare_proposals(deadline)
+            result = runtime.control_frame(None, profile, deadline, proposals=proposals)
+            driver.adopt_result(result)
+            return result
+
+        follow = SimpleNamespace(navigation=driver, tick=follow_tick)
         with patch.object(api.time, "sleep") as sleep:
             _, evidence = api._driver_step(
-                driver, api.time.perf_counter_ns() + 1_000_000_000, state,
+                follow, api.time.perf_counter_ns() + 1_000_000_000, state,
             )
 
         self.assertEqual(calls, ["prepare", "control", "adopt"])
         sleep.assert_called_once_with(.055)
         self.assertEqual(evidence["normal_application_offset_ticks"], 1)
         self.assertEqual(evidence["actual_application_offset_ticks"], 2)
-        self.assertEqual(evidence["input_application_status"], "applied")
-        self.assertEqual(evidence["latest_allowed_first_tick"], 12)
+        self.assertEqual(evidence["input_application_status"], "partially_applied")
+        self.assertEqual(evidence["valid_for_ticks"], 2)
+        self.assertEqual(evidence["requested_first_tick"], 11)
+        self.assertEqual(evidence["requested_last_tick"], 12)
+        self.assertEqual(evidence["latest_allowed_first_tick"], 11)
+        self.assertEqual(evidence["actual_application_ticks"], [12])
         self.assertIs(state["evidence"], evidence)
+
+    def test_exploration_end_without_runtime_frame_retains_termination_facts(self):
+        api = self.api()
+        runtime = SimpleNamespace(control_frame=Mock(
+            side_effect=AssertionError("terminated follow must not advance Runtime")))
+        navigation = SimpleNamespace(runtime=runtime, session=SimpleNamespace(
+            report=SimpleNamespace(state=NavigationSessionState.FAILED,
+                                   reason="known_range_exhausted")))
+        follow = SimpleNamespace(
+            navigation=navigation, tick=Mock(return_value=None),
+            update=Mock(return_value=SimpleNamespace(
+                status=api.KnownWorldFollowStatus.NOT_ACTIVE)),
+            state=api.KnownWorldFollowState.ENDED,
+            reach=SimpleNamespace(wait_reason="known_range_exhausted"),
+        )
+        result, evidence = api._driver_step(
+            follow, api.time.perf_counter_ns() + 1_000_000_000,
+            {"enabled": True, "attempted": False, "evidence": None})
+
+        self.assertIsNone(result)
+        self.assertIsNone(evidence)
+        self.assertEqual(api._actual_applications(result), [])
+        self.assertEqual(api._follow_termination(follow), {
+            "follow_status": "not_active", "follow_state": "ended",
+            "approach_reason": "known_range_exhausted",
+            "navigation_state": "failed",
+            "navigation_reason": "known_range_exhausted",
+        })
+        runtime.control_frame.assert_not_called()
+        follow.update.assert_called_once()
 
     def test_smoke_and_scenario_use_the_same_formal_case_runner(self):
         source = (ROOT / "scripts/f1_known_world_following_fabric.py").read_text(
@@ -695,6 +732,98 @@ class F1KnownWorldFollowingFabricTests(unittest.TestCase):
             "latest_follow_result.submitted_target_position",
             ast.unparse(values["submitted_target_position"]),
         )
+
+    def test_metric_sample_records_observed_speed_region_and_input_only_ticks(self):
+        api = self.api()
+        ledger = InputApplicationLedger()
+        for tick, forward in ((11, 1.0), (12, 0.0)):
+            ledger.submit(
+                WorldSessionId("fabric:f1:test"),
+                ActionSnapshotV1(
+                    "episode", tick - 4, tick - 4, 1_000_000,
+                    movement=MovementV1(forward=int(forward)),
+                ), requested_first_tick=tick,
+            )
+            ledger.observe_sample(ClientInputApplicationV1(
+                "mc2p.input-application.v1", tick, "episode", tick - 4, 100 + tick,
+                "leased" if forward else "neutral", forward, 0.0,
+                False, False, False,
+            ))
+        runtime = SimpleNamespace(
+            observation=SimpleNamespace(self_state=SimpleNamespace(
+                value=SimpleNamespace(
+                    movement_tick_id=12,
+                    velocity=SimpleNamespace(x=.03, y=2.0, z=.04),
+                    position=SimpleNamespace(x=1., y=64., z=2.),
+                ),
+            )),
+            input_ledger=ledger,
+        )
+        goal = SimpleNamespace(region=Aabb(0., 64., 1., 1., 65., 2.))
+        sample = api._follow_metric_diagnostics(runtime, goal, 10)
+        with TemporaryDirectory() as directory:
+            sample_directory = Path(directory) / "scenario-samples"
+            writer = api.SegmentedJsonlWriter(sample_directory)
+            writer.write(sample)
+            writer.close()
+            persisted = json.loads(next(sample_directory.glob(
+                "segment-*.jsonl"
+            )).read_text("utf-8").strip())
+
+        self.assertEqual(persisted["robot_speed_blocks_per_second"], 1.0)
+        self.assertEqual(persisted["robot_speed_source"], "observed")
+        self.assertFalse(persisted["has_movement_input"])
+        self.assertTrue(persisted["in_goal_region"])
+        self.assertEqual(persisted["submitted_goal_region"], {
+            "min_x": 0., "min_y": 64., "min_z": 1.,
+            "max_x": 1., "max_y": 65., "max_z": 2.,
+        })
+        ticks = persisted["robot_movement_input_ticks"]
+        self.assertEqual([row["movement_tick"] for row in ticks], [11, 12])
+        self.assertEqual([row["has_movement_input"] for row in ticks],
+                         [True, False])
+        self.assertEqual(ticks[0]["request_sequence_id"], 7)
+        self.assertNotIn("robot_position", ticks[0])
+
+        runtime.observation.self_state.value.position.x = 1.000001
+        self.assertFalse(api._follow_metric_diagnostics(
+            runtime, goal, 10,
+        )["in_goal_region"])
+        ledger.observe_sample(ClientInputApplicationV1(
+            "mc2p.input-application.v1", 13, None, None, 113,
+            "expired", 0., 0., False, False, False,
+        ))
+        runtime.observation.self_state.value.movement_tick_id = 13
+        unowned = api._follow_metric_diagnostics(runtime, goal, 12)
+        self.assertFalse(unowned["has_movement_input"])
+        self.assertEqual(unowned["robot_movement_input_ticks"], [{
+            "movement_tick": 13, "has_movement_input": False,
+            "forward": 0., "strafe": 0.,
+            "request_sequence_id": None, "state": "expired",
+        }])
+        runtime.observation.self_state.value.movement_tick_id = 14
+        missing = api._follow_metric_diagnostics(runtime, goal, 13)
+        self.assertIsNone(missing["has_movement_input"])
+        self.assertEqual(missing["robot_movement_input_ticks"], [])
+
+    def test_formal_sample_includes_metric_diagnostics_before_writing(self):
+        source = (ROOT / "scripts/f1_known_world_following_fabric.py").read_text(
+            "utf-8"
+        )
+        tree = ast.parse(source)
+        formal = next(node for node in tree.body
+                      if isinstance(node, ast.FunctionDef)
+                      and node.name == "_run_formal_case")
+        sample = next(node.value for node in ast.walk(formal)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name)
+                              and target.id == "row" for target in node.targets))
+        self.assertTrue(any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_follow_metric_diagnostics"
+            for node in ast.walk(sample)
+        ))
 
     def test_planning_identity_safety_matches_formal_i15_i16_i17_states(self):
         api = self.api()

@@ -1,0 +1,88 @@
+{
+  "baseline_commit": "81083fe8",
+  "environment_and_tool_repairs": [
+    {
+      "classification": "environment/snapshot-runtime",
+      "effect": "test_d123_fabric_transport 4 ERROR and test_d128_repository_jdk_launch 1 ERROR",
+      "id": "D135-GATE-ENV-01",
+      "repair": "copied repository JDK21, Gson and Gradle 8.8 into the temporary snapshot only",
+      "rerun": "affected modules only; 17/17 and 10/10 PASS",
+      "symptom": "fresh snapshot lacked repository .venv/Library JDK and Gradle 8.8 runtime"
+    },
+    {
+      "classification": "tool/export-manifest",
+      "effect": "snapshot Java gate imported 13 tests and raised one ImportError",
+      "id": "D135-GATE-TOOL-01",
+      "repair": "added the test and compact D135 release records to the standalone export manifest",
+      "rerun": "fresh export/verify and snapshot Java adjacent only; 14/14 PASS",
+      "symptom": "tests/test_java_observation_request_v3_protocol.py was absent from fresh standalone"
+    }
+  ],
+  "fabric_run": false,
+  "java": {
+    "source_adjacent": {
+      "passed": 14,
+      "total": 14
+    },
+    "source_overlay": "PASS",
+    "standalone_adjacent": {
+      "passed": 14,
+      "total": 14
+    },
+    "standalone_overlay": "PASS"
+  },
+  "matrix_run": false,
+  "next_gate": "independent_read_only_review",
+  "platform": "Windows-10-10.0.26200-SP0",
+  "production_changed_during_gate": false,
+  "production_logic_failures": 0,
+  "schema": "mc2p.d135-release-gates.v1",
+  "smoke_authorized": false,
+  "source": {
+    "forward": {
+      "cleanup_failures": 0,
+      "errors": 0,
+      "failures": 0,
+      "modules": 228,
+      "seconds": 2016.461,
+      "skipped": 0,
+      "tests": 2937,
+      "timeouts": 0
+    },
+    "reverse": {
+      "cleanup_failures": 0,
+      "errors": 0,
+      "failures": 0,
+      "modules": 228,
+      "seconds": 2013.255,
+      "skipped": 0,
+      "tests": 2937,
+      "timeouts": 0
+    }
+  },
+  "standalone": {
+    "export_files": 3959,
+    "forward": {
+      "cleanup_failures": 0,
+      "errors": 0,
+      "failures": 0,
+      "mode": "composite_after_environment_repairs",
+      "modules": 227,
+      "skipped": 0,
+      "tests": 2913,
+      "timeouts": 0
+    },
+    "reverse": {
+      "cleanup_failures": 0,
+      "errors": 0,
+      "failures": 0,
+      "modules": 227,
+      "seconds": 1952.077,
+      "skipped": 0,
+      "tests": 2913,
+      "timeouts": 0
+    },
+    "verify": "PASS"
+  },
+  "status": "PASS_AWAITING_INDEPENDENT_REVIEW"
+}

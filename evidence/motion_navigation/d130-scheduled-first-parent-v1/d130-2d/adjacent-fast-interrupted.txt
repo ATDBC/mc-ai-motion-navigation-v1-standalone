@@ -1,0 +1,2 @@
+TOOL_RUN_INTERRUPTED
+The selected historical D122/D123 adjacent command entered the expensive legacy component preflight and was stopped after 30 seconds. The D130-2D targeted suite and import/compile checks are the bounded evidence for this harness-only extraction.

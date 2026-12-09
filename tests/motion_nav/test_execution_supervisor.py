@@ -1,6 +1,8 @@
 """Terminal body release uses current evidence without stale input poisoning."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import ast
 from pathlib import Path
@@ -33,7 +35,7 @@ class ExecutionSupervisorTests(unittest.TestCase):
         executor.route = route.action_route
         return executor
 
-    def test_supervisor_does_not_import_concrete_body_controllers(self):
+    def test_concrete_executor_import_is_confined_to_the_refinement_factory(self):
         source = Path("mc2p/motion_nav/execution_supervisor.py").read_text(
             encoding="utf-8",
         )
@@ -48,7 +50,16 @@ class ExecutionSupervisorTests(unittest.TestCase):
             if isinstance(node, ast.ImportFrom)
             for alias in node.names
         }
-        self.assertEqual(imported.intersection(concrete), set())
+        self.assertEqual(imported.intersection(concrete), {"ActionRouteExecutor"})
+        factory = next(node for node in ast.walk(tree)
+                       if isinstance(node, ast.FunctionDef)
+                       and node.name == "_offer_rolling_refinement")
+        executor_imports = [node for node in ast.walk(tree)
+                            if isinstance(node, ast.ImportFrom)
+                            and any(alias.name == "ActionRouteExecutor"
+                                    for alias in node.names)]
+        self.assertEqual(len(executor_imports), 1)
+        self.assertIn(executor_imports[0], tuple(ast.walk(factory)))
 
     def _control(self):
         world = _known_world({
@@ -57,16 +68,19 @@ class ExecutionSupervisorTests(unittest.TestCase):
         })
         start, goal = _nodes(world, (0, 3))
         session = NavigationSession(
-            "supervisor-evidence", NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            "supervisor-evidence", NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
         initial = frame(world, 0, start.position)
-        session.start_goal("task", 1, _goal(goal.position), initial)
-        session.propose(initial, None, 2_000_000_000)
-        route = session.active_route
-        self.assertIsNotNone(route)
+        try:
+            session.start_goal("task", 1, _goal(goal.position), initial)
+            session.propose(initial, None, 2_000_000_000)
+            route = session.active_route
+            self.assertIsNotNone(route)
+        finally:
+            # The returned control owns a synthetic executor and needs only
+            # the admitted route data, not this session's compute resources.
+            session.close_resources_only()
         control = RouteControl(
             route,
             self._executor(route, ActionRouteState.CANCELLED, "cancelled"),

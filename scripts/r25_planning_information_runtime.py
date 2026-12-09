@@ -16,6 +16,8 @@ from mc2p.contracts.task import (
 )
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.air_motion import AirMotionProfile
 from mc2p.motion_nav.world_model import Aabb, CellKnowledge
 from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
 from scripts.control_probe_core import append_jsonl, write_json_atomic
@@ -134,7 +136,11 @@ def run_r25_planning_information_runtime(
     if math.dist(frame.body.position, (0.5, float(FEET_Y), 0.5)) > 0.06:
         raise RuntimeError("R25 fixture did not settle at the start")
 
-    profiles = replace(NavigationSessionProfiles.load(CONFIG), air=())
+    profiles = NavigationSessionProfiles.load(CONFIG)
+    profiles = replace(profiles, action_profiles=ActionProfiles({
+        name: profile for name, profile in profiles.action_profiles.items()
+        if not isinstance(profile, AirMotionProfile)
+    }))
     session = NavigationSession(
         f"{episode}/r25-session",
         profiles,

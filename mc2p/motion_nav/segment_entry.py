@@ -10,7 +10,93 @@ from mc2p.motion_nav.physics_types import PhysicsState
 from mc2p.motion_nav.runtime_adapter import BodyState
 
 
+# Existing moving-landing window, shared with pre-admission Sprint costing.
+MOVING_GROUND_CONTINUATION_MAXIMUM_BLOCKS = 4.0
+MOVING_GROUND_CONTINUATION_ENDPOINT_MARGIN_BLOCKS = .4
+
+
 _DIRECTION_DEFINED_SPEED_BLOCKS_PER_SECOND = 0.1
+
+
+# The formal Step approach window in RouteAdmitter uses this rear bound.
+STEP_ENTRY_BACKWARD_OFFSET_BLOCKS = .25
+MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK = 36.0
+
+
+def moving_ground_continuation_progress(points, direction) -> float | None:
+    """D053's maximum legal progress along the initial same-level Walk line."""
+    if direction is None or len(points) < 2:
+        return None
+    x, y, z = points[0]
+    dx, dz = direction
+    distance = 0.
+    for px, py, pz in points[1:]:
+        offset_x, offset_z = px - x, pz - z
+        progress = offset_x * dx + offset_z * dz
+        lateral = -offset_x * dz + offset_z * dx
+        if (abs(py - y) > 1.e-7 or abs(lateral) > 1.e-7
+                or progress <= distance + 1.e-7):
+            break
+        if distance == 0. and progress <= .6:
+            return None
+        distance = progress
+    if distance == 0.:
+        return None
+    return min(MOVING_GROUND_CONTINUATION_MAXIMUM_BLOCKS,
+               distance - MOVING_GROUND_CONTINUATION_ENDPOINT_MARGIN_BLOCKS)
+
+
+def ground_landing_prefix_end(points, direction) -> int:
+    """Return the first vertex outside the D053 recovery margin.
+
+    Non-straight and stopped arrivals retain the first actual Walk edge for
+    their own entry contract.
+    """
+    if len(points) < 2:
+        return 0
+    progress = moving_ground_continuation_progress(points, direction)
+    if progress is None:
+        return 1
+    distance = progress + MOVING_GROUND_CONTINUATION_ENDPOINT_MARGIN_BLOCKS
+    for index, point in enumerate(points[1:], 1):
+        if math.dist(points[0], point) + 1.e-9 >= distance:
+            return index
+    return len(points) - 1
+
+
+def ground_approach_distance(previous, target, profile, *,
+                             backward_offset, maximum_entry_speed,
+                             required_yaw=None, maximum_yaw_error=0.) -> float:
+    """Room for neutral braking and view alignment before the entry window."""
+    speed = profile.maximum_speed_blocks_per_second
+    retention = profile.velocity_retention_per_tick
+    dt = profile.tick_seconds
+    entry_speed = max(_DIRECTION_DEFINED_SPEED_BLOCKS_PER_SECOND, maximum_entry_speed)
+    braking = 0.
+    if speed > entry_speed + 1.e-9:
+        if retention == 1.:
+            return math.inf
+        if retention == 0.:
+            braking = speed * dt
+        else:
+            ticks = math.ceil(math.log(entry_speed / speed) / math.log(retention))
+            braking = speed * dt * (1. - retention ** ticks) / (1. - retention)
+    alignment = 0.
+    if required_yaw is not None:
+        yaw = math.atan2(previous[0] - target[0], target[2] - previous[2])
+        delta = max(0., math.degrees(_angle_error(yaw, required_yaw) - maximum_yaw_error) - 1.e-9)
+        alignment = math.ceil(delta / MAX_ENTRY_ALIGNMENT_DEGREES_PER_TICK) * speed * dt
+    return backward_offset + max(braking, alignment)
+
+
+def ground_approach_start(points, distance) -> int:
+    """Retain whole Walk edges covering the distance back from the entry."""
+    index = len(points) - 1
+    covered = 0.
+    while index > 0 and covered + 1.e-9 < distance:
+        covered += math.dist(points[index - 1], points[index])
+        index -= 1
+    return index
 
 
 def _finite(value: float, name: str) -> float:
@@ -209,3 +295,30 @@ class MotionContinuationRequirement:
         dx, dz = window.horizontal_approach_direction
         return ((position[0] - window.reference_point[0]) * dx
                 + (position[2] - window.reference_point[2]) * dz)
+
+
+TURN_SUCCESSOR_ENTRY = "turn-successor-entry-v1"
+
+
+def turn_exit_window(air_direction, points, maximum_speed, *, route_id="surface-successor"):
+    """Bound a moving exit by the first level Walk leg after a turn."""
+    if len(points) < 2 or air_direction is None:
+        return None
+    start, end = points[:2]
+    dx, dz = end[0] - start[0], end[2] - start[2]
+    length = math.hypot(dx, dz)
+    if length <= .6 or abs(start[1] - end[1]) > 1.e-7:
+        return None
+    direction = (dx / length, dz / length)
+    if (abs(direction[0]) > 1.e-7 and abs(direction[1]) > 1.e-7
+            or math.dist(direction, air_direction) <= 1.e-7):
+        return None
+    # Unlike D053, the ordinary tracker takes over with the full original
+    # first leg. The landing proof may still contain transverse velocity.
+    window = SegmentEntryWindow(
+        start, direction, -.2, length - MOVING_GROUND_CONTINUATION_ENDPOINT_MARGIN_BLOCKS,
+        .45, start[1] - 1.e-7, start[1] + 1.e-7,
+        0., maximum_speed, math.pi, frozenset({"standing"}),
+        frozenset({MovementMode.WALK}), None, None, TURN_SUCCESSOR_ENTRY,
+    )
+    return MotionContinuationRequirement(window, MovementMode.WALK, route_id)

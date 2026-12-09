@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 from mc2p.motion_nav.async_work import ComputationInvalidationCause
 import math
 from pathlib import Path
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from mc2p.contracts.action import ActionPriorityV0
 from mc2p.contracts.common import ContractViolation
@@ -31,11 +33,14 @@ from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET
 from mc2p.motion_nav.goal_observation import (
     ObservedGoalStatus, evaluate_observed_goal,
 )
+from mc2p.motion_nav.goal_planning_policy import GoalPlanningPolicy
+from mc2p.motion_nav.exploration_route import StrictAdviceLeg
+from mc2p.motion_nav.body_control import HandoffDisposition, StopCause
 from mc2p.motion_nav.motion_residual import (
     MotionResidualResult, MotionResidualStatus,
 )
 from mc2p.motion_nav.motion_risk import TaskDamageBudget, TaskRiskLedger
-from mc2p.motion_nav.motion_risk import RiskCommitEvidence, RiskCommitKind
+from mc2p.motion_nav.motion_risk import RiskCommitEvidence, RiskCommitKind, RiskReleaseEvidence
 from mc2p.motion_nav.retry_ledger import RetryLedger, WaitPolicy
 from mc2p.motion_nav.runtime_adapter import BodyState, NavigationFrame
 from mc2p.motion_nav.navigation_session import (
@@ -52,12 +57,15 @@ from mc2p.motion_nav.landing_edge_probe import (
 from mc2p.motion_nav.action_route_executor import (
     ActionRouteDecision, ActionRouteExecutor, ActionRouteState,
 )
-from mc2p.motion_nav.action_route import ActionRoute, ControlledDropSegment
+from mc2p.motion_nav.action_route import ActionRoute, ControlledDropSegment, JumpUpSegment
 from mc2p.motion_nav.controlled_drop import ControlledDropEdge
 from mc2p.motion_nav.route_admission import (
-    ActiveRoute, AdmissionReason, ExecutableCorridor,
+    ActiveRoute, AdmissionReason, ExecutableCorridor, RouteAdmitter,
 )
 from mc2p.motion_nav.route_body_controller import RouteControl
+from mc2p.motion_nav.route_validation import (
+    ActiveRouteValidation, ActiveRouteValidationDisposition, ActiveRouteValidationReason,
+)
 from mc2p.motion_nav.support_surfaces import (
     HorizontalRegion, SupportSurface, SurfaceNodeId, query_support_surfaces,
 )
@@ -89,16 +97,13 @@ class _InlinePlanner:
         self,
         snapshot,
         ground_profile,
-        step,
+        action_profiles,
         request,
-        jump,
         *,
-        air_profiles=(),
         ground_mode_profile=None,
     ) -> bool:
         self.jobs.append((
-            snapshot, ground_profile, step, request, jump,
-            air_profiles, ground_mode_profile,
+            snapshot, ground_profile, action_profiles, request, ground_mode_profile,
         ))
         return True
 
@@ -106,13 +111,8 @@ class _InlinePlanner:
         self.polls += 1
         if not self.jobs or (self.hold_first and len(self.jobs) == 1):
             return None
-        (snapshot, ground, step, request, jump,
-         air_profiles, ground_mode) = self.jobs.pop(0)
-        return plan_known_surface_snapshot(
-            snapshot, ground, step, request, jump,
-            air_profiles=air_profiles,
-            ground_mode_profile=ground_mode,
-        )
+        (snapshot, ground, action_profiles, request, ground_mode) = self.jobs.pop(0)
+        return plan_known_surface_snapshot(snapshot, ground, action_profiles, request, ground_mode_profile=ground_mode)
 
     def poll_available(self):
         candidate = self.poll_latest()
@@ -140,7 +140,7 @@ class _DelayedCancelExecutor(ActionRouteExecutor):
 
     def decide(self, frame, **_):
         self.decisions += 1
-        if self.decisions == 1:
+        if self.decisions == 1 or not frame.body.is_on_ground:
             self.state = ActionRouteState.CANCELLING
             return ActionRouteDecision(
                 ActionRouteState.CANCELLING, MovementV1(forward=1), None,
@@ -155,7 +155,7 @@ class _DelayedCancelExecutor(ActionRouteExecutor):
 
 class _RepeatingRecoveryExecutor(ActionRouteExecutor):
     def __init__(self, state: ActionRouteState, reason: str) -> None:
-        super().__init__(ordinary_profile(), jump_profile(), step_profile())
+        super().__init__(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         self.state = state
         self.reason = reason
         self.route = None
@@ -253,7 +253,7 @@ def _nodes(world, columns: tuple[int, ...]):
     return tuple(result)
 
 
-def _gap_session(*, session_id: str = "gap-session"):
+def _gap_session(*, session_id: str = "gap-session", owns_planner_worker: bool = True):
     anchor, _, _, _ = gap_fixture()
     knowledge = WorldKnowledge(anchor.session)
     known = ObservationStamp(anchor.session, 1, 1, "test", 1)
@@ -291,16 +291,13 @@ def _gap_session(*, session_id: str = "gap-session"):
         saturation_points=state.saturation_points,
     )
     current = NavigationFrame(state.session, body, world, "fabric")
-    profiles = NavigationSessionProfiles(
-        replace(
+    profiles = NavigationSessionProfiles(replace(
             ordinary_profile(),
             support_materials=frozenset({"minecraft:grass_block"}),
-        ),
-        jump_profile(), step_profile(),
-        air=(air_profile(MovementMode.JUMP_GAP),),
-    )
+        ), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
     session = NavigationSession(
         session_id, profiles, planner_worker=_InlinePlanner(),
+        owns_planner_worker=owns_planner_worker,
         clock_ns=lambda: 1_000_000_000,
     )
     session.bind_source(_source())
@@ -347,7 +344,7 @@ def _source() -> IntentSourceV1:
     )
 
 
-def _known_world(blocks):
+def _known_world(blocks, *, unknown=()):
     session = WorldSessionId("navigation-session-world")
     world = WorldKnowledge(session)
     stamp = ObservationStamp(session, 1, 1, "test-clock", 1)
@@ -358,6 +355,7 @@ def _known_world(blocks):
         for x in range(min(xs) - 2, max(xs) + 3)
         for y in range(-3, 7)
         for z in range(min(zs) - 2, max(zs) + 3)
+        if (x, y, z) not in unknown
     ))
     world.observe_blocks(stamp, blocks)
     return world
@@ -423,10 +421,129 @@ def _known_endpoints_with_external_unknown_and_unknown_gap():
 
 
 class NavigationSessionTests(unittest.TestCase):
-    def profiles(self) -> NavigationSessionProfiles:
-        return NavigationSessionProfiles(
-            ordinary_profile(), jump_profile(), step_profile(),
+    def test_late_hidden_material_window_releases_and_reanchors_over_v3(self):
+        from mc2p.contracts.behavior import BehaviorProfileV0
+        from mc2p.contracts.reset import ResetRequestV0
+        from mc2p.motion_nav.online_motion import InputApplicationStatus
+        from mc2p.motion_nav.world_model import CellKnowledge
+        from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
+        from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver
+        from tests.sim.backend import CalculatorBackend, Scene, SLAB_ID
+        from tests.sim.runner import CONFIG, InlinePlannerWorker, _goal as runtime_goal, seed_memory
+        from tests.test_player_runtime import _RecordingTrace
+
+        hidden = (0, 63, 0)
+
+        class CoveredMaterialBackend(CalculatorBackend):
+            delay_next_past_window = False
+
+            def _observe_blocks_and_air(self, air_positions):
+                blocks, answers = super()._observe_blocks_and_air(air_positions)
+                return [block for block in blocks if block.position != hidden], answers
+
+            def step(self, action, deadline, *, observation_request=None):
+                if self.delay_next_past_window:
+                    self.delay_next_past_window = False
+                    window = action.first_effect_window
+                    assert window is not None
+                    self.stall_python(window.latest_tick - self.movement_tick)
+                return super().step(action, deadline, observation_request=observation_request)
+
+        clock = [100_000_000]
+        scene = Scene({
+            **{(x, 64, z): f"{SLAB_ID}[type=bottom]"
+               for x in range(-2, 3) for z in range(-2, 9)},
+            hidden: "minecraft:blue_ice",
+        }, ((-2, 2), (61, 69), (-2, 8)))
+        backend = CoveredMaterialBackend(clock, scene, (.5, 64.5, .5), action_timing_v3=True)
+        runtime = PlayerRuntimeV1(backend, _RecordingTrace(), clock_ns=lambda: clock[0])
+        self.addCleanup(runtime.close)
+        self.assertTrue(runtime.reset(ResetRequestV0(
+            "reset", backend.episode, "hidden-material", 1, clock[0] + 5_000_000_000,
+        )).succeeded)
+        seed_memory(runtime, scene, exclude=frozenset({hidden}))
+        session = NavigationSession("v3-hidden-material", NavigationSessionProfiles.load(CONFIG),
+                                    planner_worker=InlinePlannerWorker(), clock_ns=lambda: clock[0])
+        self.addCleanup(session.close)
+        driver = RuntimeNavigationDriver(runtime, session, clock_ns=lambda: clock[0])
+        driver.start("goal", 1, runtime_goal((.5, 64.5, 4.5)), clock[0])
+        profile = BehaviorProfileV0()
+
+        first = driver.tick(profile, clock[0] + 1_000_000_000)
+        self.assertNotEqual(first.decision.action.movement, MovementV1())
+        self.assertIsNotNone(first.decision.action.first_effect_window)
+        self.assertEqual(first.decision.action.valid_for_ticks, 2)
+        self.assertIs(session.ingest(runtime.observation).world.cell(hidden).knowledge,
+                      CellKnowledge.UNKNOWN)
+        previous_tick = runtime.observation.self_state.value.movement_tick_id
+        previous_control = first.decision.action.request_sequence_id
+        backend.delay_next_past_window = True
+
+        late = driver.tick(profile, clock[0] + 1_000_000_000)
+
+        ledger = runtime.input_ledger
+        late_action = late.decision.action
+        self.assertEqual(backend.actions[-1].first_effect_window, late_action.first_effect_window)
+        self.assertEqual(late_action.first_effect_window.latest_tick, previous_tick + 2)
+        self.assertIs(ledger.record(late_action.request_sequence_id).status,
+                      InputApplicationStatus.REJECTED)
+        self.assertFalse(ledger.record(late_action.request_sequence_id).applied_ticks)
+        self.assertTrue(any(event.status.value == "window_missed"
+                            and event.request_sequence_id == late_action.request_sequence_id
+                            for event in late.backend_result.receipt.timing_events))
+        current_tick = runtime.observation.self_state.value.movement_tick_id
+        released = ledger.samples_between(previous_tick + 1, current_tick)
+        self.assertEqual(current_tick, late_action.first_effect_window.latest_tick + 1)
+        self.assertEqual(len(released), current_tick - previous_tick)
+        self.assertEqual(released[0].request_sequence_id, previous_control)
+        self.assertEqual(released[0].state, "leased")
+        self.assertEqual(released[0].forward, first.decision.action.movement.forward)
+        for sample in released[1:]:
+            self.assertIn(sample.state, {"lease_exhausted", "neutral"})
+            self.assertFalse(sample.forward or sample.strafe or sample.jump
+                             or sample.sprint or sample.sneak)
+        residual = session.motion_residual(runtime.observation, ledger)
+        self.assertIs(residual.status, MotionResidualStatus.MATCHED)
+        self.assertTrue(residual.material_uncertain)
+        current = session.execution_anchor(runtime.observation, ledger)
+        self.assertIsNotNone(current)
+        self.assertEqual(current.movement_tick_id, current_tick)
+        self.assertEqual(current.physics_state.position, backend.state.position)
+
+        resumed = driver.tick(profile, clock[0] + 1_000_000_000)
+
+        self.assertNotEqual(resumed.decision.action.movement, MovementV1())
+        resumed_record = ledger.record(resumed.decision.action.request_sequence_id)
+        self.assertEqual(resumed_record.applied_ticks, (current_tick + 1,))
+        self.assertEqual(resumed_record.requested_first_tick, current_tick + 1)
+
+    def test_scope_revision_reaches_planning_without_enabling_route_costs(self):
+        world = _known_world({
+            (x, 0, 0): BlockGeometry.full_cube("minecraft:stone")
+            for x in range(4)
+        })
+        start, goal = _nodes(world, (0, 3))
+        session = NavigationSession(
+            "scope-revision", self.profiles(), planner_worker=_InlinePlanner(),
+            clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
+        self.assertFalse(session.planning_in_progress)
+        session.bind_source(_source())
+        session.start_goal("goal", 1, _goal(goal.position), frame(world, 0, start.position))
+        self.assertTrue(session.planning_in_progress)
+        self.assertTrue(session.update_goal("goal", 2, _goal(goal.position),
+                                           scope_columns=(-5, 8, -7, 9)))
+        self.assertEqual(session._request.scope_columns, (-5, 8, -7, 9))
+        self.assertFalse(session._request.costs_enabled)
+        proposal = session.propose(frame(world, 1, start.position), None, 2_000_000_000)
+        self.assertIs(proposal.report.state, NavigationSessionState.EXECUTING)
+        self.assertFalse(session.planning_in_progress)
+
+    # These tests can end while the body is still owned. Resource teardown
+    # must not wait for simulated landing observations that never arrive.
+    def profiles(self) -> NavigationSessionProfiles:
+        return NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
 
     def test_same_support_planner_has_typed_no_search_result(self):
         world = _known_world({
@@ -445,9 +562,7 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertIs(progress.status, SnapshotBuildStatus.COMPLETE)
         self.assertIs(surface_search_need(request),
                       SurfaceSearchNeed.SAME_SUPPORT_LOCAL_GOAL)
-        result = plan_known_surface_snapshot(
-            progress.snapshot, ordinary_profile(), step_profile(), request,
-        )
+        result = plan_known_surface_snapshot(progress.snapshot, ordinary_profile(), ActionProfiles({'step': step_profile()}), request)
         self.assertIs(result.status,
                       SurfacePlanningStatus.NO_GRAPH_SEARCH_NEEDED)
         self.assertEqual(result.segments, ())
@@ -463,8 +578,10 @@ class NavigationSessionTests(unittest.TestCase):
             "same-support-pending", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
-        session.start_goal("goal", 1, _goal(node.position), initial)
+        target = (.75, 1., .5)
+        session.start_goal("goal", 1, _goal(target), initial)
         ledger = InputApplicationLedger()
         ledger.submit(world.session, ActionSnapshotV1(
             "episode", 1, 0, 2_000_000_000,
@@ -478,7 +595,7 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertIsNone(session.active_route)
         ledger.expire(1, at_tick=2)
         complete = session.propose(
-            frame(world, 1, node.position), None, 2_000_000_000,
+            frame(world, 1, target), None, 2_000_000_000,
             input_ledger=ledger,
         )
         self.assertIs(complete.report.state, NavigationSessionState.COMPLETE)
@@ -493,6 +610,7 @@ class NavigationSessionTests(unittest.TestCase):
             "complete-rejects-revision", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start_goal("goal", 1, _goal(node.position), initial)
         completed = session.propose(initial, None, 2_000_000_000)
@@ -516,6 +634,7 @@ class NavigationSessionTests(unittest.TestCase):
             "replan-on-goal", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "far-request", "goal", 1, world.session.value,
@@ -541,6 +660,7 @@ class NavigationSessionTests(unittest.TestCase):
             "cancel-old-worker", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "old-request", "goal", 1, world.session.value,
@@ -575,6 +695,7 @@ class NavigationSessionTests(unittest.TestCase):
             "unknown-goal-support", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(navigation.close_resources_only)
         navigation.start_goal("goal", 1, goal, initial)
         self.assertIs(navigation.report.state,
                       NavigationSessionState.NEEDS_INFORMATION)
@@ -612,6 +733,7 @@ class NavigationSessionTests(unittest.TestCase):
             "damage-budget-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         budget = TaskDamageBudget("allow_one_point", 1.0)
 
         session.start_goal(
@@ -630,6 +752,7 @@ class NavigationSessionTests(unittest.TestCase):
             "cumulative-damage-session", self.profiles(),
             planner_worker=_InlinePlanner(),
         )
+        self.addCleanup(session.close_resources_only)
         session._task_damage_budget = TaskDamageBudget(
             "task-total-four", 4.0,
         )
@@ -674,6 +797,7 @@ class NavigationSessionTests(unittest.TestCase):
             NavigationSessionProfiles.load(Path("config/motion-navigation")),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         body = (.5, 64.0, .5)
         session.start_goal(
@@ -703,6 +827,7 @@ class NavigationSessionTests(unittest.TestCase):
         from mc2p.motion_nav.runtime_adapter import NavigationObservationAdapter
 
         session, _, _ = _gap_session(session_id="owner-is-frozen")
+        self.addCleanup(session.close_resources_only)
 
         with self.assertRaisesRegex(ContractViolation, "world owner"):
             session.attach_observation_adapter(NavigationObservationAdapter())
@@ -712,6 +837,7 @@ class NavigationSessionTests(unittest.TestCase):
             "residual-query-priority", self.profiles(),
             planner_worker=_InlinePlanner(),
         )
+        self.addCleanup(session.close_resources_only)
         session.ingest(valid_snapshot_v3(sequence=1))
         session._snapshot_missing = tuple(
             (-200 + index, 0, 0) for index in range(200)
@@ -728,7 +854,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "edge-probe-query-priority", self.profiles(),
             planner_worker=_InlinePlanner(),
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.ingest(valid_snapshot_v3(sequence=1))
         landing = (0, -4, 1)
         session._snapshot_missing = (landing,)
@@ -746,7 +874,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "drop-dependency-query-priority", self.profiles(),
             planner_worker=_InlinePlanner(),
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         frame = session.ingest(valid_snapshot_v3(sequence=1))
         start_id = SurfaceNodeId(0, 0, 1, 0)
         end_id = SurfaceNodeId(0, 1, 0, 0)
@@ -788,6 +918,7 @@ class NavigationSessionTests(unittest.TestCase):
             "residual-query-duplicate", self.profiles(),
             planner_worker=_InlinePlanner(),
         )
+        self.addCleanup(session.close_resources_only)
         snapshot = valid_snapshot_v3(sequence=1)
         urgent = (100, 1, 100)
         session._motion_residual = Mock()
@@ -820,6 +951,7 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "world-change-cache", self.profiles(), planner_worker=_InlinePlanner(),
         )
+        self.addCleanup(session.close_resources_only)
         first = session.ingest(replace(
             valid_snapshot_v3(sequence=1), episode_id="episode-one",
         ))
@@ -848,6 +980,7 @@ class NavigationSessionTests(unittest.TestCase):
             "session-1", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
 
         session.start(request, initial)
@@ -888,7 +1021,7 @@ class NavigationSessionTests(unittest.TestCase):
             "an admitted route does not poll a planner with no pending request",
         )
 
-    def test_walk_recomputes_all_four_ground_axes_from_the_observed_yaw(self):
+    def _walk_axis_intents(self, *, conditioned):
         world = _known_world({
             (-1, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
             (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
@@ -916,19 +1049,46 @@ class NavigationSessionTests(unittest.TestCase):
                     planner_worker=_InlinePlanner(),
                     clock_ns=lambda: 1_000_000_000,
                 )
+                self.addCleanup(session.close_resources_only)
                 session.bind_source(_source())
                 try:
                     session.start(request, initial)
-                    proposal = session.propose(initial, None, 2_000_000_000)
+                    proposal = session.propose(initial, None, 2_000_000_000,
+                        **(dict(conditioned_yaw_delta_degrees=0.,
+                                conditioned_look_intent_id=f"external-axis-{index}")
+                           if conditioned else {}))
                     intent = proposal.control_frame.intents[0].intent
-
-                    self.assertEqual(intent.movement, expected)
-                    self.assertEqual(intent.valid_for_ticks, 1)
-                    self.assertEqual(
-                        intent.movement_observed_yaw_limit_degrees, 5.0,
-                    )
+                    yield yaw, expected, intent
                 finally:
                     session.close()
+
+    def test_walk_default_view_faces_route_for_all_four_initial_yaws(self):
+        for yaw, _, intent in self._walk_axis_intents(conditioned=False):
+            with self.subTest(yaw=yaw):
+                self.assertEqual(intent.movement, MovementV1(forward=1))
+                self.assertEqual(intent.valid_for_ticks, 2)
+                final_yaw = yaw + (0. if intent.look is None else
+                                  math.radians(intent.look.yaw_delta_degrees))
+                self.assertAlmostEqual(math.sin(final_yaw), -1.)
+                self.assertAlmostEqual(math.cos(final_yaw), 0.)
+                if intent.look is None:
+                    self.assertFalse(intent.movement_requires_look)
+                    self.assertEqual(intent.movement_observed_yaw_limit_degrees, 5.)
+                else:
+                    self.assertTrue(intent.movement_requires_look)
+                    self.assertIsNone(intent.movement_observed_yaw_limit_degrees)
+
+    def test_walk_external_view_preserves_all_four_ground_axes(self):
+        for index, (yaw, expected, intent) in enumerate(
+                self._walk_axis_intents(conditioned=True)):
+            with self.subTest(yaw=yaw):
+                self.assertEqual(intent.movement, expected)
+                self.assertEqual(intent.valid_for_ticks, 2)
+                self.assertIsNone(intent.look)
+                self.assertFalse(intent.movement_requires_look)
+                self.assertIsNone(intent.movement_observed_yaw_limit_degrees)
+                self.assertEqual(intent.movement_conditioned_look_intent_id,
+                                 f"external-axis-{index}")
 
     def test_walk_recomputes_movement_from_the_conditioned_final_yaw(self):
         world = _known_world({
@@ -948,6 +1108,7 @@ class NavigationSessionTests(unittest.TestCase):
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         try:
             session.start(request, initial)
@@ -966,7 +1127,7 @@ class NavigationSessionTests(unittest.TestCase):
                 "combat-look",
             )
             self.assertIsNone(intent.movement_observed_yaw_limit_degrees)
-            self.assertEqual(intent.valid_for_ticks, 1)
+            self.assertEqual(intent.valid_for_ticks, 2)
         finally:
             session.close()
 
@@ -982,6 +1143,7 @@ class NavigationSessionTests(unittest.TestCase):
             "partial-session", self.profiles(), planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
 
         session.start(request, initial)
@@ -1009,6 +1171,7 @@ class NavigationSessionTests(unittest.TestCase):
             "same-frame-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "same-frame-request", "same-frame-goal", 1,
@@ -1029,6 +1192,7 @@ class NavigationSessionTests(unittest.TestCase):
             "unknown-gap-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "unknown-gap-request", "unknown-gap-goal", 1,
@@ -1057,6 +1221,7 @@ class NavigationSessionTests(unittest.TestCase):
             "targeted-unknown-gap-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "targeted-unknown-gap-request", "targeted-unknown-gap-goal", 1,
@@ -1085,6 +1250,7 @@ class NavigationSessionTests(unittest.TestCase):
             "unknown-gap-look-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "unknown-gap-look-request", "unknown-gap-look-goal", 1,
@@ -1126,6 +1292,7 @@ class NavigationSessionTests(unittest.TestCase):
             "unknown-gap-occluded-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "unknown-gap-occluded-request", "unknown-gap-occluded-goal", 1,
@@ -1223,7 +1390,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "occluded-drop-edge-probe", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session._transition(
             NavigationTransitionAction.WAIT_FOR_INFORMATION,
@@ -1253,7 +1422,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "edge-hold-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session._frame = current
         session._edge_probe = LandingEdgeProbe(
@@ -1267,7 +1438,6 @@ class NavigationSessionTests(unittest.TestCase):
 
         route_control = Mock()
         route_control.executor.route = None
-        route_control.executor.prepared_controller = None
         route_control.route.route_id = "waiting-route"
         proposal = session._proposal(
             MovementV1(sneak=True), None, 1, 2_000_000_000,
@@ -1293,7 +1463,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "edge-probe-premature-replan", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session._frame = initial
         session._transition(
@@ -1302,7 +1474,8 @@ class NavigationSessionTests(unittest.TestCase):
         )
         session._reason = AdmissionReason.LANDING_VISUAL_EVIDENCE_MISSING
         session._snapshot_missing = (landing,)
-        session._request = Mock(reach_policy=session._goal_requests.reach_policy)
+        session._request = Mock(sequence=1, reach_policy=session._goal_requests.reach_policy,
+                                urgency=session._goal_requests.urgency)
         session._edge_probe = LandingEdgeProbe(
             "edge-probe-goal", 1, landing, 0,
         )
@@ -1442,7 +1615,9 @@ class NavigationSessionTests(unittest.TestCase):
             NavigationSessionProfiles.load(Path("config/motion-navigation")),
             planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         body = (.5, 64.0, .5)
         landing_cell = (1, 60, 0)
@@ -1487,6 +1662,7 @@ class NavigationSessionTests(unittest.TestCase):
             "input-lost-terminal", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start_goal(
             "task", 1, _goal(goal.position), frame(world, 0, start.position),
@@ -1518,6 +1694,7 @@ class NavigationSessionTests(unittest.TestCase):
             "cancel-input-lost-terminal", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start_goal(
             "task", 1, _goal(goal.position), frame(world, 0, start.position),
@@ -1538,7 +1715,7 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertIs(proposal.report.state, NavigationSessionState.CANCELLED)
         self.assertEqual(proposal.report.reason, "user_cancelled")
 
-    def test_old_route_input_lost_during_goal_revision_is_not_replaced(self):
+    def test_old_route_input_lost_during_goal_revision_does_not_fail_the_task(self):
         world = _known_world({
             (x, 0, 0): BlockGeometry.full_cube("minecraft:stone")
             for x in range(4)
@@ -1548,6 +1725,7 @@ class NavigationSessionTests(unittest.TestCase):
             "revision-input-lost", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start_goal(
             "task", 1, _goal(goal.position), frame(world, 0, start.position),
@@ -1564,8 +1742,9 @@ class NavigationSessionTests(unittest.TestCase):
             current, _ground_anchor(current), 2_000_000_000,
             input_ledger=InputApplicationLedger(),
         )
-        self.assertIs(proposal.report.state, NavigationSessionState.FAILED)
-        self.assertEqual(proposal.report.reason, "old_air_input_unconfirmed")
+        # A newer goal replaced this route (D151): its ending says nothing about the task.
+        self.assertIsNot(proposal.report.state, NavigationSessionState.FAILED)
+        self.assertEqual(session._request.goal_revision, 2)
 
     def test_finite_task_recovery_is_bounded_to_twelve_cycles(self):
         world = _known_world({
@@ -1577,6 +1756,7 @@ class NavigationSessionTests(unittest.TestCase):
             "bounded-same-replan", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start_goal(
             "task", 1, _goal(goal.position), frame(world, 0, start.position),
@@ -1615,6 +1795,7 @@ class NavigationSessionTests(unittest.TestCase):
             "bounded-occluded-information", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "bounded-occluded-request", "bounded-occluded-goal", 1,
@@ -1647,6 +1828,7 @@ class NavigationSessionTests(unittest.TestCase):
             "bounded-out-of-range-information", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "bounded-range-request", "bounded-range-goal", 1,
@@ -1674,6 +1856,7 @@ class NavigationSessionTests(unittest.TestCase):
             "missing-query-response-wait", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "missing-query-request", "missing-query-goal", 1,
@@ -1700,6 +1883,7 @@ class NavigationSessionTests(unittest.TestCase):
             "partial-query-response-wait", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "partial-query-request", "partial-query-goal", 1,
@@ -1726,7 +1910,7 @@ class NavigationSessionTests(unittest.TestCase):
         self.assertEqual(session.report.reason,
                          "information_unavailable_timeout")
 
-    def test_conditioned_task_look_suppresses_information_look(self):
+    def test_information_look_takes_ownership_from_conditioned_task_look(self):
         world, _ = _known_endpoints_with_unknown_gap()
         start, goal = _nodes(world, (-1, 1))
         initial = frame(world, 0, start.position)
@@ -1738,6 +1922,7 @@ class NavigationSessionTests(unittest.TestCase):
             "unknown-gap-task-look-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "unknown-gap-task-look-request", "unknown-gap-task-look-goal", 1,
@@ -1752,10 +1937,11 @@ class NavigationSessionTests(unittest.TestCase):
         )
 
         self.assertIsNotNone(proposal.control_frame)
-        self.assertFalse(any(
+        self.assertTrue(any(
             ordered.intent.look is not None
             for ordered in proposal.control_frame.intents
         ))
+        self.assertFalse(proposal.caller_look_accepted)
 
     def test_step_route_uses_the_same_session_instead_of_a_script_only_path(self):
         world = _known_world({
@@ -1776,6 +1962,7 @@ class NavigationSessionTests(unittest.TestCase):
             "step-session", self.profiles(), planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
 
         session.start(request, initial)
@@ -1805,6 +1992,7 @@ class NavigationSessionTests(unittest.TestCase):
             "revision-session", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "old-request", "combat-goal", 1, world.session.value,
@@ -1850,6 +2038,7 @@ class NavigationSessionTests(unittest.TestCase):
             "live-revision-session", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         initial = frame(world, 0, start.position)
         session.start(SurfacePlanningRequest(
@@ -1875,7 +2064,7 @@ class NavigationSessionTests(unittest.TestCase):
             MovementV1(),
         )
 
-    def test_quiescent_terminal_predecessor_waits_for_pending_route_command(self):
+    def test_quiescent_terminal_predecessor_discards_waiting_successor_and_reanchors(self):
         world = _known_world({
             (x, 0, 0): BlockGeometry.full_cube("minecraft:stone")
             for x in range(-1, 9)
@@ -1885,6 +2074,7 @@ class NavigationSessionTests(unittest.TestCase):
             "terminal-predecessor-handoff", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         initial = frame(world, 0, start.position)
         session.start(SurfacePlanningRequest(
@@ -1935,31 +2125,550 @@ class NavigationSessionTests(unittest.TestCase):
             current, anchor, 2_000_000_000, input_ledger=ledger,
         )
 
-        self.assertIs(proposal.report.state, NavigationSessionState.STOPPING)
+        self.assertIs(proposal.report.state, NavigationSessionState.PLANNING)
         self.assertEqual(
-            proposal.report.reason, "successor_route_waiting_for_motion",
+            proposal.report.reason, "successor_restarted_from_rest",
         )
         self.assertIsNone(proposal.route_decision)
-        self.assertIsNotNone(session.diagnostics.pending_route_id)
-        self.assertIsNotNone(session.diagnostics.incumbent_route_id)
+        self.assertIsNone(session.diagnostics.pending_route_id)
+        self.assertIsNone(session.diagnostics.incumbent_route_id)
+        self.assertFalse(session.has_owned_body_control)
+        self.assertEqual(session._request.goal_state, _goal(new_goal.position))
+        for tick in range(2, 8):
+            current = frame(world, tick, start.position)
+            resumed = session.propose(current, _ground_anchor(current),
+                2_000_000_000, input_ledger=ledger)
+            if resumed.route_control is not None:
+                break
+        self.assertIsNotNone(resumed.route_control)
+        self.assertEqual(resumed.route_control.route.goal_revision, 2)
+        self.assertNotEqual(resumed.route_decision.movement, MovementV1())
+
+    def test_invalid_pending_route_reanchors_once_after_incumbent_lands(self):
+        for dependency_invalid in (True, False):
+            with self.subTest(dependency_invalid=dependency_invalid):
+                self._assert_pending_route_reanchors_after_landing(dependency_invalid)
+
+    def _assert_pending_route_reanchors_after_landing(self, dependency_invalid):
+        world = _known_world({
+            (x, 0, 0): BlockGeometry.full_cube("minecraft:stone")
+            for x in range(9)
+        })
+        start, goal, new_goal = _nodes(world, (0, 6, 8))
+        session = NavigationSession(
+            "invalid-pending-handoff", self.profiles(),
+            planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+        )
+        self.addCleanup(session.close_resources_only)
+        session.bind_source(_source())
+        initial = frame(world, 0, start.position)
+        session.start(SurfacePlanningRequest(
+            1, "request-1", "goal", 1, world.session.value,
+            start.node_id, goal.node_id, goal_state=_goal(goal.position),
+        ), initial)
+        session.propose(initial, None, 2_000_000_000)
+        incumbent = _DelayedCancelExecutor()
+        _replace_route_executor(session, incumbent)
+        route = session.active_route
+        request = replace(
+            session._request, request_id="request-2", sequence=2,
+            goal=new_goal.node_id, goal_revision=2, goal_state=_goal(new_goal.position),
+        )
+        successor = replace(
+            route, route_id="pending-successor", source_request_id=request.request_id,
+            goal_revision=request.goal_revision, validation_plan=None,
+        )
+        waiting = (_WaitingRouteExecutor() if dependency_invalid else
+                   _RepeatingRecoveryExecutor(ActionRouteState.UNSUPPORTED, "successor_entry_changed"))
+        waiting.route = successor.action_route
+        pending = RouteControl(successor, waiting)
+        ledger = InputApplicationLedger()
+        self.assertTrue(session._supervisor.offer_route(
+            pending, initial, ledger, _ground_anchor(initial),
+        ))
+        session._request = request
+        planning = session._planning_coordinator
+        planning.cancel_work()
+        self.assertIsNone(planning.attempt_id)
+        local_failures = planning.local_attempt_failures
+        stop = ActiveRouteValidation(
+            ActiveRouteValidationDisposition.STOP, ActiveRouteValidationReason.BLOCKED,
+            pending.validation_identity, (),
+        )
+
+        with (patch.object(pending.tracker, "validate", wraps=pending.tracker.validate) as validate,
+              patch.object(planning, "restart_from_current", wraps=planning.restart_from_current) as restart,
+              patch.object(planning, "retry_from_current", wraps=planning.retry_from_current) as retry):
+            if dependency_invalid:
+                validate.return_value = stop
+            for sequence in (1, 2, 3):
+                current = frame(world, sequence, (.5, 1., 1.5), on_ground=False)
+                proposal = session.propose(
+                    current, _ground_anchor(current), 2_000_000_000, input_ledger=ledger,
+                )
+                self.assertFalse(proposal.report.terminal)
+                self.assertIsNone(session.diagnostics.pending_route_id)
+                self.assertIs(session._executor, incumbent)
+                self.assertEqual(proposal.route_decision.movement, MovementV1(forward=1))
+            self.assertTrue(incumbent.cancel_requested)
+            validate.assert_called_once()
+            restart.assert_called_once()
+            self.assertEqual(retry.call_count, 0 if dependency_invalid else 1)
+
+            landed = frame(world, 4, start.position)
+            resumed = session.propose(
+                landed, _ground_anchor(landed), 2_000_000_000, input_ledger=ledger,
+            )
+            self.assertEqual(restart.call_count, 2)
+            self.assertEqual(retry.call_count, 0 if dependency_invalid else 1)
+        self.assertIs(resumed.report.state, NavigationSessionState.PLANNING)
+        self.assertEqual(resumed.report.reason, "route_handoff_reanchored")
+        self.assertEqual(session._request.goal_revision, request.goal_revision)
+        self.assertEqual(planning.local_attempt_failures, local_failures + int(not dependency_invalid))
+
+    def test_reissue_without_incumbent_fails_or_waits_for_start_surface(self):
+        missing_cell = (0, 0, 1)
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                world = _known_world({
+                    (x, 0, 0): BlockGeometry.full_cube("minecraft:stone")
+                    for x in range(7)
+                }, unknown=(missing_cell,) if unknown else ())
+                start, goal = _nodes(world, (0, 6))
+                session = NavigationSession(
+                    "restart-without-incumbent", self.profiles(),
+                    planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+                )
+                self.addCleanup(session.close_resources_only)
+                session.bind_source(_source())
+                session.start(SurfacePlanningRequest(
+                    1, "request-1", "goal", 1, world.session.value,
+                    start.node_id, goal.node_id, goal_state=_goal(goal.position),
+                ), frame(world, 0, start.position))
+                session._planning_coordinator.cancel_work()
+                current = frame(world, 1, (.5, 1., 1.5), on_ground=False)
+                session.observe(current, ())
+
+                session._reissue_request_from_current(
+                    current, "test_restart", computation_invalidation=ComputationInvalidationCause.NEW_STATE_ANCHOR,
+                )
+
+                if not unknown:
+                    self.assertIs(session.report.state, NavigationSessionState.FAILED)
+                    self.assertEqual(session.report.reason, "current_surface_unavailable")
+                    continue
+                self.assertIs(session.report.state, NavigationSessionState.NEEDS_INFORMATION)
+                self.assertEqual(session.report.reason, "start_surface_requires_information")
+                self.assertEqual(session.report.missing_cells, (missing_cell,))
+                world.observe_blocks(
+                    ObservationStamp(world.session, 2, 2, "test-clock", 100_000_000),
+                    {missing_cell: BlockGeometry.full_cube("minecraft:stone")},
+                )
+                landed = frame(world, 2, current.body.position)
+                session.observe(landed, (missing_cell,))
+                self.assertIs(session.report.state, NavigationSessionState.PLANNING)
+                self.assertEqual(session._request.start.column_z, 1)
 
     def test_pending_goal_accepts_a_new_revision_before_support_is_known(self):
         world = _known_world({
             (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
         })
         start = _nodes(world, (0,))[0]
-        initial = frame(world, 0, start.position)
+        initial = frame(world, 1, start.position)
         session = NavigationSession(
             "pending-session", self.profiles(), planner_worker=_InlinePlanner(),
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
+        session.bind_source(_source())
 
         session.start_goal("moving-goal", 1, _goal((5.5, 1.0, .5)), initial)
-        session.update_goal("moving-goal", 2, _goal((6.5, 1.0, .5)))
+        first = session.propose(initial, None, 2_000_000_000)
+        self.assertIs(first.report.state, NavigationSessionState.NEEDS_INFORMATION)
+        self.assertTrue(session.update_goal("moving-goal", 2, _goal((6.5, 1.0, .5))))
+        revised = session.propose(frame(world, 42, start.position), None, 2_000_000_000)
 
+        self.assertIs(revised.report.state, NavigationSessionState.NEEDS_INFORMATION,
+                      revised.report.reason)
+        self.assertEqual(revised.report.goal_id, "moving-goal")
+        self.assertEqual(revised.report.goal_revision, 2)
+
+    def test_route_advice_detour_gives_the_next_unknown_segment_a_fresh_wait(self):
+        stone = BlockGeometry.full_cube("minecraft:stone")
+        world = _known_world({(x, 0, 0): stone for x in range(13)})
+        first_missing, next_missing = (12, 0, 0), (9, 0, 0)
+        world.invalidate(
+            ObservationStamp(world.session, 2, 2, "test-clock", 100_000_000),
+            (first_missing, next_missing),
+        )
+        initial = frame(world, 1, (.5, 1., .5))
+        clock = [1_000_000_000]
+        session = NavigationSession(
+            "advice-detour-wait", self.profiles(),
+            route_admitter=RouteAdmitter(rolling_ground=True),
+            planner_worker=_InlinePlanner(), clock_ns=lambda: clock[0],
+        )
+        self.addCleanup(session.close_resources_only)
+        session.bind_source(_source())
+        ledger = InputApplicationLedger()
+
+        def propose(current):
+            return session.propose(current, _ground_anchor(current), clock[0] + 1_000_000_000,
+                                   input_ledger=ledger)
+
+        session.start_goal(
+            "moving-goal", 1, _goal((12.5, 1., .5)), initial,
+            planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+        )
+        first = propose(initial)
+        self.assertIs(first.report.state, NavigationSessionState.NEEDS_INFORMATION)
+        self.assertIn(first_missing, first.report.missing_cells)
+        first_wait, = session._retry_ledger.active_waits()
+        self.assertEqual((first_wait.wait_id, first_wait.started_movement_tick), ("information", 1))
+
+        self.assertTrue(session.update_route_advice(
+            "moving-goal", 1, route_version=1,
+            points=(initial.body.position, (7.5, 1., .5)), reaches_destination=False,
+        ))
+        for tick in range(2, 46):
+            clock[0] += 50_000_000
+            current = frame(world, tick, (.5 + (tick - 2) * .15, 1., .5),
+                            velocity=(3., 0., 0.))
+            walking = propose(current)
+            self.assertIs(walking.report.state, NavigationSessionState.EXECUTING)
+        self.assertIs(walking.report.planning_policy, GoalPlanningPolicy.FOLLOW_ROUTE_ADVICE)
+        clock[0] += 50_000_000
+        stopped = frame(world, 46, (7.5, 1., .5))
+        propose(stopped)
+        self.assertIsNone(session.active_route)
+
+        self.assertTrue(session.update_goal(
+            "moving-goal", 2, _goal((10.5, 1., .5)),
+            planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+        ))
+        clock[0] += 50_000_000
+        revised = propose(frame(world, 47, stopped.body.position))
+        self.assertIs(revised.report.state, NavigationSessionState.NEEDS_INFORMATION,
+                      revised.report.reason)
+        self.assertIn(next_missing, revised.report.missing_cells)
+        next_wait, = session._retry_ledger.active_waits()
+        self.assertEqual((next_wait.wait_id, next_wait.started_movement_tick), ("information", 47))
+
+    def _unstarted_advice_jump(self):
+        grass = BlockGeometry.full_cube("minecraft:grass_block")
+        world = _known_world({
+            **{(x, 0, z): grass for x in range(-1, 2) for z in range(-3, 5)},
+            **{(x, 1, z): grass for x in range(-1, 2) for z in range(1, 5)},
+        })
+        initial = frame(world, 1, (.5, 1., .5), yaw=0.)
+        session = NavigationSession(
+            "advice-stairs", NavigationSessionProfiles.load(Path("config/motion-navigation")),
+            planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+        )
+        self.addCleanup(session.close_resources_only)
+        session.bind_source(_source())
+        session.start_goal(
+            "stairs", 1, _goal((.5, 2., 12.5)), initial,
+            planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+        )
         self.assertIs(session.report.state, NavigationSessionState.NEEDS_INFORMATION)
-        self.assertEqual(session.report.goal_id, "moving-goal")
-        self.assertEqual(session.report.goal_revision, 2)
+        self.assertIsNone(session._request)
+        self.assertTrue(session.update_route_advice(
+            "stairs", 1, route_version=1,
+            points=(initial.body.position, (.5, 2., 1.5), (.5, 2., 2.5)),
+            reaches_destination=False,
+            strict_legs=(StrictAdviceLeg(
+                0, "jump_up", session.profiles.action_profiles.profiles_for("jump_up")[0].profile_id,
+                SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 1, 2, 0),
+            ),),
+        ))
+        # Admit the real jump route without dispatching its first action.
+        ledger = InputApplicationLedger()
+        session._advance_route_advice(initial, _ground_anchor(initial), ledger)
+        control = session._supervisor.incumbent_route
+        self.assertIsNotNone(control, session.route_advice_progress)
+        self.assertIsInstance(control.route.action_route.actions[0], JumpUpSegment)
+        self.assertIsNone(control.executor._controller)
+        return session, world, control, ledger
+
+    def _revise_unknown_advice_goal(self, session):
+        self.assertTrue(session.update_goal(
+            "stairs", 2, _goal((.5, 1., -12.5)),
+            planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+        ))
+        self.assertIs(session.report.state, NavigationSessionState.NEEDS_INFORMATION)
+        self.assertEqual(session._pending_goal.goal_revision, 2)
+        self.assertIsNone(session._request)
+        self.assertTrue(session.update_route_advice(
+            "stairs", 2, route_version=1, points=(), reaches_destination=False,
+        ))
+        self.assertIsNone(session._request)
+        self.assertIs(session.report.planning_policy, GoalPlanningPolicy.FOLLOW_ROUTE_ADVICE)
+
+    def _assert_revised_advice_can_execute(self, session, world, ledger):
+        destination = session._goal_requests.route_destination
+        self.assertTrue(session.update_route_advice(
+            "stairs", 2, route_version=2,
+            points=((.5, 1., .5), (.5, 1., -2.5)), reaches_destination=False,
+        ))
+        self.assertIs(session._goal_requests.route_destination, destination)
+        current = frame(world, 3, (.5, 1., .5))
+        proposal = session.propose(
+            current, _ground_anchor(current), 2_000_000_000, input_ledger=ledger,
+        )
+        self.assertIs(proposal.report.state, NavigationSessionState.EXECUTING)
+        self.assertEqual(session.active_route.goal_revision, 2)
+        self.assertEqual(session.active_route.source_request_id, destination.request_id)
+
+    def test_revised_pending_advice_does_not_launch_superseded_jump_or_cancel_task(self):
+        for collide in (False, True):
+            with self.subTest(collide=collide):
+                session, world, old, ledger = self._unstarted_advice_jump()
+                previous = session._goal_requests.route_destination
+                self._revise_unknown_advice_goal(session)
+                revised = session._goal_requests.route_destination
+                if collide:
+                    # Exercise retirement even if the old route and new goal share an ID.
+                    session._goal_requests.route_destination = replace(
+                        revised, request_id=previous.request_id,
+                    )
+                current = frame(world, 2, (.5, 1., .5))
+                with patch.object(session, "_apply_decision_state",
+                                  wraps=session._apply_decision_state) as apply_state:
+                    proposal = session.propose(
+                        current, _ground_anchor(current), 2_000_000_000, input_ledger=ledger,
+                    )
+                self.assertIs(old.executor.state, ActionRouteState.CANCELLED)
+                self.assertIsNone(old.executor._controller)
+                self.assertFalse(proposal.report.terminal, proposal.report)
+                self.assertIsNone(session.active_route)
+                apply_state.assert_not_called()
+                self.assertGreater(revised.sequence, previous.sequence)
+                self.assertNotEqual(revised.request_id, previous.request_id)
+                self._assert_revised_advice_can_execute(session, world, ledger)
+
+    def test_superseded_advice_input_lost_releases_old_route_and_executes_revision(self):
+        session, world, old, ledger = self._unstarted_advice_jump()
+        self._revise_unknown_advice_goal(session)
+        _replace_route_executor(session, _RepeatingRecoveryExecutor(
+            ActionRouteState.INPUT_LOST, "old_air_input_unconfirmed",
+        ))
+        current = frame(world, 2, (.5, 1., .5))
+        proposal = session.propose(
+            current, _ground_anchor(current), 2_000_000_000, input_ledger=ledger,
+        )
+        self.assertFalse(proposal.report.terminal, proposal.report)
+        self.assertIsNone(session.active_route, old.route.route_id)
+        self._assert_revised_advice_can_execute(session, world, ledger)
+
+    def test_surface_requests_and_advice_destinations_share_one_sequence(self):
+        world = _known_world({
+            (x, 0, 0): BlockGeometry.full_cube("minecraft:stone") for x in range(6)
+        })
+        start, goal = _nodes(world, (0, 3))
+        initial = frame(world, 1, start.position)
+        session = NavigationSession(
+            "advice-sequence", self.profiles(), planner_worker=_InlinePlanner(),
+            clock_ns=lambda: 1_000_000_000,
+        )
+        self.addCleanup(session.close_resources_only)
+        submitted = SurfacePlanningRequest(
+            40, "external-request", "goal", 1, world.session.value,
+            start.node_id, goal.node_id, goal_state=_goal(goal.position),
+        )
+        session.start(submitted, initial)
+        self.assertTrue(session.update_route_advice(
+            "goal", 1, route_version=1, points=(start.position, goal.position),
+            reaches_destination=True,
+        ))
+        destination = session._goal_requests.route_destination
+        self.assertEqual((destination.sequence, destination.request_id),
+                         (submitted.sequence, submitted.request_id))
+
+        self.assertTrue(session.update_goal("goal", 2, _goal((4.5, 1., .5))))
+        revised = session._goal_requests.route_destination
+        self.assertEqual((revised.sequence, revised.request_id),
+                         (41, "advice-sequence-destination-41"))
+
+        self.assertTrue(session.update_goal(
+            "goal", 3, _goal((5.5, 1., .5)),
+            planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+        ))
+        self.assertEqual((session._request.sequence, session._request.request_id),
+                         (42, "advice-sequence-request-42"))
+        self.assertTrue(session.update_goal("goal", 4, _goal(goal.position)))
+        self.assertEqual((session._request.sequence, session._request.request_id),
+                         (43, "advice-sequence-request-43"))
+
+    def test_cancelled_route_retires_on_quiescent_unbind(self):
+        session, world, control, ledger = self._unstarted_advice_jump()
+        control.request_stop(StopCause.CANCELLED)
+        current = frame(world, 2, (.5, 1., .5))
+        proposal = session.propose(
+            current, _ground_anchor(current), 2_000_000_000, input_ledger=ledger,
+        )
+        self.assertIs(proposal.report.state, NavigationSessionState.CANCELLED)
+        self.assertIs(session._supervisor.route, control)
+        self.assertEqual(session.report.reason, "cancelled")
+        self.assertIsNone(session.same_task_continuation_evidence())
+
+        session.unbind_source(_source())
+
+        self.assertIsNone(session.active_route)
+        self.assertIsNotNone(session.same_task_continuation_evidence())
+        self.assertIs(session.report.state, NavigationSessionState.CANCELLED)
+
+    def test_cancelled_route_waits_for_quiescence_and_risk_settlement(self):
+        session, world, control, ledger = self._unstarted_advice_jump()
+        control.request_stop(StopCause.CANCELLED)
+        airborne = frame(world, 2, (.5, 1.2, .5), on_ground=False)
+        session.propose(airborne, _ground_anchor(airborne), 2_000_000_000, input_ledger=ledger)
+        self.assertIs(session.report.state, NavigationSessionState.CANCELLED)
+        risk = session._risk_ledger
+        reservation = risk.reserve("unsettled", 0., policy_revision=risk.policy_revision)
+        self.assertIsNotNone(reservation.record)
+
+        session.unbind_source(_source())
+        self.assertIs(session._supervisor.route, control)
+        self.assertIsNone(session.same_task_continuation_evidence())
+
+        for current, disposition in (
+            (airborne, HandoffDisposition.RETAIN),
+            (frame(world, 3, (.5, 1., .5)), HandoffDisposition.QUIESCENT),
+        ):
+            with patch.object(session._adapter, "ingest", return_value=current), patch.object(
+                session, "execution_anchor", return_value=_ground_anchor(current),
+            ):
+                handoff = session.body_handoff(valid_snapshot_v3(sequence=current.body.sequence_id), ledger)
+            self.assertIs(handoff.disposition, disposition)
+            expected_route_id = control.route.route_id if disposition is HandoffDisposition.RETAIN else None
+            self.assertEqual(session.report.route_id, expected_route_id)
+            self.assertIsNone(session.same_task_continuation_evidence())
+        self.assertTrue(risk.release_unstarted("unsettled", RiskReleaseEvidence.ARBITRATION_LOST))
+        self.assertIsNotNone(session.same_task_continuation_evidence())
+
+    def test_explicit_follow_cancel_stays_ended_after_target_moves(self):
+        from mc2p.contracts.behavior import BehaviorProfileV0
+        from mc2p.skills.known_world_follow_driver import KnownWorldFollowState, KnownWorldFollowStatus
+        from tests.sim.runtime_faults import runtime_case
+        from tests.test_player_runtime import _task
+
+        with runtime_case(follow=True) as case:
+            case.step()
+            case.manager.cancel()
+            for _ in range(20):
+                if case.driver.source is None:
+                    break
+                case.step()
+            ended = case.manager.update(case.clock[0])
+            self.assertIs(ended.state, KnownWorldFollowState.ENDED)
+            self.assertIsNone(case.driver.source)
+            revision = case.manager.revision
+            before = case.runtime.observation.tracked_entity.value.relative_position
+            case.backend.target = (.5, 64., 2.5)
+            deadline = case.clock[0] + 500_000_000
+            case.runtime.control_frame(_task(deadline), BehaviorProfileV0(), deadline)
+            self.assertNotEqual(case.runtime.observation.tracked_entity.value.relative_position, before)
+
+            later = case.manager.update(case.clock[0])
+            self.assertIs(later.state, KnownWorldFollowState.ENDED)
+            self.assertIs(later.status, KnownWorldFollowStatus.NOT_ACTIVE)
+            self.assertEqual(case.manager.revision, revision)
+            self.assertIsNone(case.driver.source)
+
+    def test_walking_on_route_advice_accepts_revised_goal_when_support_is_seen(self):
+        for support_y, ready_state, ready_reason in (
+            (0, NavigationSessionState.EXECUTING, "ground_direct_pending"),
+            (1, NavigationSessionState.PLANNING, "revised_ground_direct_ready"),
+        ):
+            with self.subTest(support_y=support_y):
+                stone = BlockGeometry.full_cube("minecraft:stone")
+                world = _known_world({(x, 0, 0): stone for x in range(9)})
+                hidden_support = (8, support_y, 0)
+                world.invalidate(
+                    ObservationStamp(world.session, 2, 2, "test-clock", 100_000_000),
+                    (hidden_support,),
+                )
+                initial = frame(world, 64, (.5, 1.0, .5))
+                session = NavigationSession(
+                    "advice-to-direct", self.profiles(),
+                    route_admitter=RouteAdmitter(rolling_ground=True),
+                    planner_worker=_InlinePlanner(hold_first=True),
+                    clock_ns=lambda: 1_000_000_000,
+                )
+                self.addCleanup(session.close_resources_only)
+                session.bind_source(_source())
+                session.start_goal(
+                    "moving-goal", 1, _goal((30.5, 1.0, .5)), initial,
+                    planning_policy=GoalPlanningPolicy.FOLLOW_ROUTE_ADVICE,
+                )
+                self.assertTrue(session.update_route_advice(
+                    "moving-goal", 1, route_version=1,
+                    points=(initial.body.position, (6.5, 1.0, .5)),
+                    reaches_destination=False,
+                ))
+                ledger = InputApplicationLedger()
+                session.propose(initial, _ground_anchor(initial), 2_000_000_000,
+                                input_ledger=ledger)
+                incumbent = session.active_route
+                scope = session.current_computation_scope
+                retry_ledger = session._retry_ledger
+                self.assertIsNotNone(incumbent)
+                self.assertTrue(session.has_owned_body_control)
+                self.assertIsNone(session._request)
+                destination = session._goal_requests.route_destination
+                self.assertIsNotNone(destination)
+
+                walking = frame(world, 65, (.65, 1.0, .5), velocity=(3.0, 0., 0.))
+                session.observe(walking, ())
+                goal_state = _goal((8.5, float(support_y + 1), .5))
+                self.assertTrue(session.update_goal(
+                    "moving-goal", 2, goal_state,
+                    planning_policy=GoalPlanningPolicy.PROVED_LOCAL_DIRECT_THEN_BACKGROUND,
+                ))
+                self.assertIs(session.report.state, NavigationSessionState.NEEDS_INFORMATION)
+                self.assertIn(hidden_support, session.report.missing_cells)
+                self.assertEqual(session.report.goal_revision, 2)
+                self.assertIsNone(session._request)
+                self.assertIsNone(session._goal_requests.route_destination)
+                self.assertIs(session.active_route, incumbent)
+
+                world.observe_blocks(
+                    ObservationStamp(world.session, 66, 66, "test-clock", 3_300_000_000),
+                    {hidden_support: stone},
+                )
+                observed = frame(world, 66, (.8, 1.0, .5), velocity=(3.0, 0., 0.))
+                session.observe(observed, (hidden_support,))
+
+                request = session._request
+                self.assertIs(type(request), SurfacePlanningRequest)
+                self.assertEqual((request.goal_id, request.goal_revision),
+                                 ("moving-goal", 2))
+                self.assertEqual((request.sequence, request.request_id),
+                                 (destination.sequence + 1, "advice-to-direct-request-2"))
+                self.assertEqual(request.goal_state, goal_state)
+                self.assertEqual(request.world_session, world.session.value)
+                self.assertEqual(request.start, _nodes(world, (0,))[0].node_id)
+                goal_surface = query_support_surfaces(
+                    world.view(), 8, 0, support_y + 1, support_y + 1,
+                ).surfaces[0]
+                self.assertEqual(request.goal, goal_surface.node_id)
+                self.assertIsNone(session._pending_goal)
+                self.assertIsNone(session._goal_requests.route_destination)
+                self.assertEqual(session.current_computation_scope, scope)
+                self.assertIs(session._retry_ledger, retry_ledger)
+                self.assertIs(session.report.state, ready_state)
+                self.assertEqual(session.report.reason, ready_reason)
+                self.assertIs(session.active_route, incumbent)
+                self.assertTrue(session.has_owned_body_control)
+
+                proposal = session.propose(
+                    observed, _ground_anchor(observed), 2_000_000_000,
+                    input_ledger=ledger,
+                )
+                self.assertIsNotNone(proposal.route_decision)
+                self.assertIs(proposal.route_decision.state, ActionRouteState.RUNNING)
+                self.assertGreater(proposal.route_decision.movement.forward, 0)
 
     def test_missing_current_support_requests_information_instead_of_raising(self):
         world_session = WorldSessionId("navigation-session-missing-body-support")
@@ -1981,6 +2690,7 @@ class NavigationSessionTests(unittest.TestCase):
             "missing-support-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
 
         session.start_goal("known-goal", 1, _goal((1.5, 1.0, .5)), initial)
 
@@ -2004,6 +2714,7 @@ class NavigationSessionTests(unittest.TestCase):
             "cancel-session", self.profiles(), planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "cancel-request", "cancel-goal", 1, world.session.value,
@@ -2026,19 +2737,6 @@ class NavigationSessionTests(unittest.TestCase):
         )
         self.assertTrue(planner.closed)
 
-    def test_activation_registry_is_read_only_and_preserves_the_bound_service(self):
-        from mc2p.motion_nav.motion_worker import MotionResultInbox
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
-        self.assertIsNone(executor.activation_registry)
-        inbox = MotionResultInbox()
-        self.addCleanup(inbox.close)
-        executor.bind_prepared_result_inbox(inbox, owner_id="test-route-owner")
-        self.assertIs(executor.activation_registry, inbox)
-        with self.assertRaises(AttributeError):
-            executor.activation_registry = None
-
     def test_cancel_keeps_executor_until_its_landing_responsibility_finishes(self):
         world = _known_world({
             (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
@@ -2048,7 +2746,9 @@ class NavigationSessionTests(unittest.TestCase):
         session = NavigationSession(
             "cancel-owner-session", self.profiles(),
             planner_worker=_InlinePlanner(), clock_ns=lambda: 1_000_000_000,
+            require_landing_sight=True,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         initial = frame(world, 0, start.position)
         session.start(SurfacePlanningRequest(
@@ -2059,8 +2759,6 @@ class NavigationSessionTests(unittest.TestCase):
         session.propose(initial, None, 2_000_000_000)
         owner = _DelayedCancelExecutor()
         _replace_route_executor(session, owner)
-        self.assertIsNone(owner.activation_registry)
-        self.assertIsNone(session._supervisor.incumbent_route.activation_registry)
 
         session.cancel("task_cancelled")
         landing = session.propose(
@@ -2090,6 +2788,7 @@ class NavigationSessionTests(unittest.TestCase):
             owns_planner_worker=False,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
 
         session.close()
 
@@ -2103,6 +2802,7 @@ class NavigationSessionTests(unittest.TestCase):
             planner_worker=planner,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session._transition(
             NavigationTransitionAction.MARK_FAILED,
             "test_terminal",
@@ -2127,6 +2827,7 @@ class NavigationSessionTests(unittest.TestCase):
             retry_ledger=ledger,
             clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         policy = WaitPolicy(40, 2_000_000_000)
         ledger.begin_wait(
             "information",
@@ -2169,6 +2870,7 @@ class NavigationSessionTests(unittest.TestCase):
             planner_worker=planner,
             clock_ns=lambda: clock[0],
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1,
@@ -2222,6 +2924,7 @@ class NavigationSessionTests(unittest.TestCase):
             "late-planner-result", self.profiles(),
             planner_worker=planner, clock_ns=lambda: clock[0],
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "late-result-request", "goal", 1, world.session.value,
@@ -2253,6 +2956,7 @@ class NavigationSessionTests(unittest.TestCase):
             "dependency-replan", self.profiles(),
             planner_worker=planner, clock_ns=lambda: 1_000_000_000,
         )
+        self.addCleanup(session.close_resources_only)
         session.bind_source(_source())
         session.start(SurfacePlanningRequest(
             1, "dependency-request", "goal", 1, world.session.value,
@@ -2276,6 +2980,7 @@ class NavigationSessionTests(unittest.TestCase):
 
     def test_gap_route_is_solved_by_the_session_coordinator(self):
         session, current, anchor = _gap_session()
+        self.addCleanup(session.close_resources_only)
         proposal, _, saw_motion_wait, current, anchor = _drive_until_verified_command(
             session, current, anchor,
         )
@@ -2298,6 +3003,7 @@ class NavigationSessionTests(unittest.TestCase):
         session, current, anchor = _gap_session(
             session_id="gap-missing-anchor-session",
         )
+        self.addCleanup(session.close_resources_only)
         try:
             _, ledger, _, current, anchor = _drive_until_verified_command(
                 session, current, anchor,
@@ -2328,6 +3034,7 @@ class NavigationSessionTests(unittest.TestCase):
         session, current, anchor = _gap_session(
             session_id="gap-dependency-session",
         )
+        self.addCleanup(session.close_resources_only)
         try:
             _, _, _, current, anchor = _drive_until_verified_command(session, current, anchor)
             executor = session._executor
@@ -2372,6 +3079,7 @@ class NavigationSessionTests(unittest.TestCase):
         session, current, anchor = _gap_session(
             session_id="gap-ground-handoff-session",
         )
+        self.addCleanup(session.close_resources_only)
         try:
             submitted, ledger, _, current, anchor = _drive_until_verified_command(
                 session, current, anchor,
@@ -2416,6 +3124,7 @@ class NavigationSessionTests(unittest.TestCase):
         session, current, _ = _gap_session(
             session_id="body-support-height-session",
         )
+        self.addCleanup(session.close_resources_only)
         try:
             stamp = ObservationStamp(current.session, 1, 1, "test", 1)
             knowledge = WorldKnowledge(current.session)

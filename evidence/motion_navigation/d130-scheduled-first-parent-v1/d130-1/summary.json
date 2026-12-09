@@ -1,0 +1,66 @@
+{
+  "checks": {
+    "d130_direct": {
+      "failed": 0,
+      "passed": 10
+    },
+    "expanded_adjacent": {
+      "failed": 0,
+      "passed": 93
+    },
+    "review_repair_and_adjacent": {
+      "failed": 0,
+      "passed": 153
+    },
+    "standalone_config": {
+      "failed": 0,
+      "passed": 39
+    },
+    "standalone_d130": {
+      "failed": 0,
+      "passed": 8
+    },
+    "standalone_verify_files": 3585,
+    "targeted_and_core_adjacent": {
+      "failed": 0,
+      "passed": 70
+    }
+  },
+  "directions": [
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      0
+    ],
+    [
+      0,
+      -1
+    ],
+    [
+      -1,
+      0
+    ]
+  ],
+  "fabric_run": false,
+  "review_repair": "route_admission_rejects_changed_and_history_incomplete",
+  "scheduled_limit_rejection": 21,
+  "scheduled_prelude_ticks": [
+    0,
+    1,
+    8,
+    20
+  ],
+  "schema_version": "mc2p.d130-scheduled-start-summary.v1",
+  "scope": "solver_and_existing_admission_only",
+  "status": "passed",
+  "unchanged_boundaries": [
+    "ordinary_preparation_maximum_5_ticks",
+    "motion_candidate_admission_code",
+    "session",
+    "java_and_wire",
+    "d122_d123_runner"
+  ]
+}

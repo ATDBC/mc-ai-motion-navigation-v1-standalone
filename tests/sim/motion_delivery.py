@@ -3,7 +3,7 @@ from collections import deque
 from copy import deepcopy
 import math
 
-from mc2p.motion_nav.motion_solver import GapSolveRequest, MotionSolveKind
+from mc2p.motion_nav.motion_solver import AirTransitionSolveRequest
 from mc2p.motion_nav.motion_worker import GapMotionSolveJob, _execute_job
 from tests.sim.async_monitor import ObservedAsyncActivity
 
@@ -26,9 +26,9 @@ def validate_profile(profile):
 
 
 def action_name(job):
-    if type(job.request) is GapSolveRequest:
+    if job.request.kind == 'jump_gap':
         return "jump_gap"
-    if job.request.kind is MotionSolveKind.JUMP_UP:
+    if job.request.kind == 'jump_up':
         return "jump_up"
     height = job.anchor.physics_state.position[1] - job.request.landing.surface_y
     for declared in (2, 5):

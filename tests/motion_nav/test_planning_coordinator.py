@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import unittest
 from dataclasses import replace
 
@@ -23,6 +25,8 @@ from mc2p.motion_nav.planning_coordinator import (
     PlanningAttemptPermitKind,
     PlanningCapabilities,
     PlanningCoordinator,
+    PlanningRetryTrigger,
+    PlanningStartRefusal,
     PlanningUpdateKind,
 )
 from mc2p.motion_nav.retry_ledger import RetryCause, RetryLedger
@@ -48,14 +52,10 @@ class _DeferredPlanner:
         self.expand_information = expand_information
 
     def submit_surface_snapshot(
-        self, snapshot, ground, step, request, jump, *,
-        air_profiles=(), ground_mode_profile=None,
+        self, snapshot, ground, action_profiles, request, *,
+        ground_mode_profile=None,
     ) -> bool:
-        candidate = plan_known_surface_snapshot(
-            snapshot, ground, step, request, jump,
-            air_profiles=air_profiles,
-            ground_mode_profile=ground_mode_profile,
-        )
+        candidate = plan_known_surface_snapshot(snapshot, ground, action_profiles, request, ground_mode_profile=ground_mode_profile)
         if self.expand_information and candidate.information_need is not None:
             blockers = tuple(
                 PlanningBlocker(
@@ -81,9 +81,6 @@ class _DeferredPlanner:
         else:
             self._queued_candidates.append(candidate)
         return True
-
-    def submit_snapshot(self, *_args, **_kwargs) -> bool:
-        raise AssertionError("legacy planning is not used in this test")
 
     def poll_latest(self):
         if self._defer:
@@ -169,6 +166,28 @@ def _permit() -> PlanningAttemptPermit:
 
 
 class PlanningCoordinatorTests(unittest.TestCase):
+    def test_scope_columns_extend_both_normal_and_expanded_route_bounds(self):
+        request = _request(_world())
+        owner = self.coordinator()
+        hint = (-12, 15, -9, 11)
+        for expanded, margin in ((False, owner._planning_margin), (True, 8)):
+            with self.subTest(expanded=expanded):
+                owner._planning_scope_expanded = expanded
+                original = owner._route_bounds(request)
+                self.assertEqual(
+                    (original.min_x, original.max_x, original.min_z, original.max_z),
+                    (-1 - margin, 1 + margin, -margin, margin),
+                )
+                hinted_request = replace(request, scope_columns=hint)
+                bounds = owner._route_bounds(hinted_request)
+                self.assertEqual(
+                    (bounds.min_x, bounds.max_x, bounds.min_z, bounds.max_z),
+                    (-12 - margin, 15 + margin, -9 - margin, 11 + margin),
+                )
+                self.assertEqual(bounds.min_feet_y, original.min_feet_y)
+                self.assertEqual(bounds.max_feet_y, original.max_feet_y)
+                self.assertFalse(hinted_request.costs_enabled)
+
     def test_revision_cannot_reuse_calculation_request_id_or_relabel_old_no_route(self):
         from mc2p.motion_nav.known_map_planner import SurfacePlanningStatus
 
@@ -196,14 +215,25 @@ class PlanningCoordinatorTests(unittest.TestCase):
         self.assertIs(owner.pipeline.builder, builder)
         self.assertEqual(owner.work_identity, identity)
         self.assertEqual(owner.work_window, window)
-        for tick in (0, 1):
-            update = owner.advance(frame(world, tick, (-.5, 1., .5)),
-                state_anchor=None, edge_probe=None, remaining_damage_budget=request.damage_budget,
-                current_scope=identity.scope)
+        from unittest.mock import patch
+
+        with patch.object(owner._planner, "submit_surface_snapshot",
+                          wraps=owner._planner.submit_surface_snapshot) as submit:
+            for tick in range(10):
+                update = owner.advance(frame(world, tick, (-.5, 1., .5)),
+                    state_anchor=None, edge_probe=None, remaining_damage_budget=request.damage_budget,
+                    current_scope=identity.scope)
+                if update.kind is not PlanningUpdateKind.RUNNING:
+                    break
+            else:
+                self.fail("planning did not finish within 10 ticks")
+            self.assertEqual(submit.call_count, 2)
         self.assertIs(update.kind, PlanningUpdateKind.FAILED)
         self.assertEqual(update.goal_revision, original.goal_revision)
         self.assertEqual(update.failure.goal_revision, original.goal_revision)
-        self.assertEqual(update.request_id, original.request_id)
+        self.assertEqual(update.request_id,
+                         f"{owner.task_id}-request-{original.sequence + 1}")
+        self.assertNotEqual(update.request_id, revised.request_id)
 
     def coordinator(
         self, planner=None, *, snapshot_cells_per_step=10_000,
@@ -211,15 +241,66 @@ class PlanningCoordinatorTests(unittest.TestCase):
     ) -> PlanningCoordinator:
         return PlanningCoordinator(
             "coordinator-task",
-            PlanningCapabilities(
-                ordinary_profile(), step_profile(), jump_profile(), (), None,
-            ),
+            PlanningCapabilities(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}), None),
             planner_worker=planner or _InlinePlanner(),
             route_admitter=RouteAdmitter(),
             retry_ledger=RetryLedger("coordinator-task"),
             clock_ns=clock_ns,
             snapshot_cells_per_step=snapshot_cells_per_step,
         )
+
+    def test_restart_refuses_missing_start_and_retires_active_work(self):
+        for retire_first, unknown in ((True, False), (True, True), (False, False)):
+            with self.subTest(retire_first=retire_first, unknown=unknown):
+                missing = ((2, 0, 0),) if unknown else ()
+                world = _world(unknown=frozenset(missing))
+                request = _request(world)
+                coordinator = self.coordinator()
+                coordinator.begin(
+                    request, frame(world, 0, (-.5, 1., .5)),
+                    permit=_permit(), state_anchor=None,
+                    remaining_damage_budget=request.damage_budget,
+                )
+                if retire_first:
+                    coordinator.cancel_work()
+                    self.assertIsNone(coordinator.attempt_id)
+                current = frame(world, 1, (2.5, 1., .5), on_ground=False)
+
+                refusal = coordinator.restart_from_current(
+                    current, permit=_permit(),
+                    remaining_damage_budget=request.damage_budget,
+                )
+
+                self.assertIsInstance(refusal, PlanningStartRefusal)
+                self.assertIs(refusal.request, coordinator.request)
+                self.assertEqual(refusal.reason, "start_surface_requires_information"
+                                 if unknown else "current_surface_unavailable")
+                self.assertEqual(refusal.missing_cells, missing)
+                self.assertIsNone(coordinator.attempt_id)
+                self.assertFalse(coordinator.has_owned_work)
+
+    def test_retry_exhaustion_refuses_after_work_retires(self):
+        world = _world()
+        request = _request(world)
+        coordinator = self.coordinator()
+        current = frame(world, 0, (-.5, 1., .5))
+        coordinator.begin(
+            request, current, permit=_permit(), state_anchor=None,
+            remaining_damage_budget=request.damage_budget,
+        )
+        coordinator.cancel_work()
+        self.assertIsNone(coordinator.attempt_id)
+        for index in range(coordinator._local_attempts.maximum_failures - 1):
+            coordinator._local_attempts.record(f"prior-failure-{index}")
+
+        refusal = coordinator.retry_from_current(
+            current, trigger=PlanningRetryTrigger.LOCAL_RESULT_INVALID,
+            cause=RetryCause.EXECUTION, failure_id="candidate-rejected",
+            remaining_damage_budget=request.damage_budget,
+        )
+
+        self.assertEqual(refusal, PlanningStartRefusal(coordinator.request, "planning_retry_exhausted"))
+        self.assertIsNone(coordinator.attempt_id)
 
     def test_builds_snapshot_submits_and_admits_route(self):
         world = _world()

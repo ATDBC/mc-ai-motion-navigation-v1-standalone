@@ -1,5 +1,6 @@
 """Frozen C1-C real-damage plan and result accounting."""
 from types import SimpleNamespace
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -7,16 +8,19 @@ import unittest
 from unittest.mock import patch
 
 from mc2p.contracts.behavior import BehaviorProfileV0
+from mc2p.motion_nav.async_work import AsyncAdmissionDisposition
 from scripts.c1_external_motion_runtime import (
     C1C_NEGATIVE_INJECTIONS,
     _append_motion_observation,
     _await_controlled_attack,
     _fixture_commands,
     _cleanup_trial,
+    _run_negative,
     controlled_attack_due,
     c1c_trial_plan,
     evaluate_c1c_positive,
     recovery_application_latency_ms,
+    run_c1_external_motion_runtime,
     selected_retired_route,
     summarize_c1c_trials,
     validate_c1c_seed_receipt,
@@ -25,6 +29,20 @@ from scripts.c1_external_motion_runtime import (
 
 
 class C1ExternalMotionRuntimeTests(unittest.TestCase):
+    def test_gc_freeze_is_enabled_by_default_and_can_be_disabled(self):
+        for value, enabled in ((None, True), ("0", False)):
+            with self.subTest(value=value), patch.dict(os.environ):
+                if value is None:
+                    os.environ.pop("MC2P_C1C_GC_FREEZE", None)
+                else:
+                    os.environ["MC2P_C1C_GC_FREEZE"] = value
+                with patch("scripts.c1_external_motion_runtime._run_c1_external_motion_runtime") as run:
+                    run_c1_external_motion_runtime(
+                        None, None, "episode", Path("."), 1, world_seed=21001,
+                        code_hashes={}, fixture_writer=None, fixture_events=Path("fixtures.jsonl"),
+                    )
+                self.assertEqual(run.call_args.kwargs["gc_policy"].enabled, enabled)
+
     def test_controlled_attack_waits_for_the_requested_server_application(self):
         with TemporaryDirectory() as directory:
             events = Path(directory) / "events.jsonl"
@@ -108,14 +126,30 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
         self.assertFalse(any("data modify entity MC2PProbe Health" in command
                              for command in commands))
 
+    def test_only_eight_external_handoff_fixtures_have_a_one_block_ledge(self):
+        ledges = {
+            trial["injection"] for trial in c1c_trial_plan(21001)
+            if "fill -10 99 -10 10 99 -1 minecraft:air replace" in _fixture_commands(trial)
+        }
+        self.assertEqual(ledges, set(C1C_NEGATIVE_INJECTIONS) - {
+            "route_deviation_without_damage", "missing_or_regressed_hurt_evidence",
+        })
+
     def test_trial_cleanup_releases_nonterminal_driver_and_always_removes_fixture(self):
         events = []
 
         class Driver:
             report = SimpleNamespace(terminal=False)
+            runtime = SimpleNamespace(ordered_source_stats={"active_sources": 1})
 
             def cancel(self, profile, reason):
                 events.append(("cancel", profile, reason))
+
+            def tick(self, profile, deadline):
+                events.append(("release",))
+                self.report = SimpleNamespace(terminal=True)
+                self.runtime.ordered_source_stats["active_sources"] = 0
+                return object()
 
         profile = BehaviorProfileV0()
         trial = {"trial_id": "negative-target-death-during-recovery"}
@@ -125,11 +159,69 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
         )
 
         self.assertEqual(events[0], ("cancel", profile, "c1c_trial_end"))
-        self.assertEqual(events[1], (
+        self.assertEqual(events[1], ("release",))
+        self.assertEqual(events[2], (
             "fixture",
             ("mc2p_c1_remove negative-target-death-during-recovery",),
             trial,
         ))
+
+    def test_old_plan_negative_rejects_async_result_and_old_controls_after_handoff(self):
+        from tests.sim.c1_melee_jump import build_jump_case
+
+        trial = dict(trial_id="negative-late-old-plan", injection="late_old_plan",
+                     start_position=dict(x=.5, y=64., z=.5),
+                     target_position=dict(x=.5, y=64., z=6.5))
+        case = build_jump_case(trial, (
+            "fill -12 62 -12 12 62 24 minecraft:stone",
+            "fill -12 63 0 12 63 24 minecraft:stone",
+            "fill -12 63 -12 12 63 -1 minecraft:air",
+            "fill -12 64 -12 12 72 24 minecraft:air",
+        ))
+        self.addCleanup(case.close)
+        driver, session = case.driver, case.session
+        commands, recovery_frames = [], []
+        tick = driver.tick
+
+        def record_recovery_frame(*args):
+            recovering = driver.recovery_driver is not None
+            source = None if not recovering else driver.recovery_driver.source
+            result = tick(*args)
+            if recovering and result is not None:
+                recovery_frames.append((source, result))
+            return result
+
+        def fixture_writer(issued, row):
+            self.assertIs(row, trial)
+            self.assertIsNotNone(driver.approach_driver.source)
+            commands.extend(issued)
+            case.backend.perturbations.knockbacks[case.backend.movement_tick + 1] = (0., -1., .4)
+            case.backend.apply_damage(2.)
+
+        clock = SimpleNamespace(perf_counter_ns=lambda: case.clock[0], sleep=lambda _: None)
+        with patch("scripts.c1_external_motion_runtime.time", clock), \
+                patch.object(driver, "tick", side_effect=record_recovery_frame), \
+                patch.object(session, "update_goal", wraps=session.update_goal) as update, \
+                patch.object(session, "propose", wraps=session.propose) as propose:
+            passed, reason = _run_negative(
+                case.runtime, driver, trial, BehaviorProfileV0(),
+                case.clock[0] + 10_000_000_000, fixture_writer,
+            )
+
+        self.assertEqual((passed, reason), (True, "late_old_plan_rejected"))
+        self.assertEqual(commands, ["mc2p_c1_strike negative-late-old-plan negative_setup"])
+        self.assertEqual(update.call_args.args[:2], ("jump-goal", 2))
+        self.assertIsNone(propose.call_args.args[1])
+        record = session._ensure_planning_coordinator().last_admission
+        self.assertIs(record.disposition, AsyncAdmissionDisposition.DISCARDED_LATE)
+        self.assertEqual(record.identity.task_id, "jump-task")
+        self.assertTrue(recovery_frames)
+        source, frame = recovery_frames[0]
+        movement = dict(frame.decision.selected_intents)["movement"]
+        self.assertTrue(movement.startswith(source.source_id + "/"), movement)
+        self.assertIsNone(session._supervisor.route)
+        self.assertEqual(driver.report.state, "cancelled")
+        self.assertEqual(case.runtime.ordered_source_stats["active_sources"], 0)
 
     def test_plan_freezes_twenty_staged_positives_and_ten_negatives(self):
         rows = c1c_trial_plan(21001)
@@ -157,7 +249,7 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
                          {"controlled_vanilla_attack"})
 
     def test_controlled_attack_is_due_only_in_the_declared_phase(self):
-        own = SimpleNamespace(hurt_animation_ticks=0)
+        own = SimpleNamespace(hurt_animation_ticks=0, is_on_ground=True)
         pursuing = SimpleNamespace(
             state="pursuing", attack_submissions=0,
             external_recoveries_completed=0,
@@ -172,7 +264,7 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
         )
         recovered = SimpleNamespace(
             state="pursuing", attack_submissions=1,
-            external_recoveries_completed=1,
+            external_recoveries_completed=0, continuous_recoveries_completed=1,
         )
 
         self.assertTrue(controlled_attack_due("pursuing", pursuing, own, 0))
@@ -181,6 +273,10 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
         self.assertTrue(controlled_attack_due("attack_submitted", submitted, own, 0))
         self.assertTrue(controlled_attack_due("post_recovery_rehit", pursuing, own, 0))
         self.assertTrue(controlled_attack_due("post_recovery_rehit", recovered, own, 1))
+        self.assertFalse(controlled_attack_due(
+            "post_recovery_rehit", recovered,
+            SimpleNamespace(hurt_animation_ticks=0, is_on_ground=False), 1,
+        ))
         self.assertFalse(controlled_attack_due(
             "post_recovery_rehit", recovered,
             SimpleNamespace(hurt_animation_ticks=3), 1,
@@ -212,7 +308,11 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
             "real_damage_events": 2,
             "damage_transitions": 2,
             "external_motion_events": 2,
-            "external_recoveries_completed": 1,
+            "external_recoveries_completed": 0,
+            "continuous_recoveries_completed": 2,
+            "flat_knockback_admission_rate": 1.0,
+            "external_recovery_fallbacks": 0,
+            "landing_to_effective_move_ticks": [0, 0],
             "maximum_recovery_elapsed_ticks": 20,
             "parallel_recovery_owners": 0,
             "stale_route_takeovers": 0,
@@ -229,7 +329,10 @@ class C1ExternalMotionRuntimeTests(unittest.TestCase):
             ("real_damage_events", 1),
             ("damage_transitions", 1),
             ("external_motion_events", 1),
-            ("external_recoveries_completed", 0),
+            ("continuous_recoveries_completed", 0),
+            ("flat_knockback_admission_rate", .5),
+            ("external_recovery_fallbacks", 1),
+            ("landing_to_effective_move_ticks", [0, 1]),
             ("maximum_recovery_elapsed_ticks", 41),
             ("parallel_recovery_owners", 1),
             ("stale_route_takeovers", 1),

@@ -67,7 +67,37 @@ def _observation_body(observation: Mapping) -> dict:
     }
 
 
-def _verify_manifest(run_directory: Path) -> dict:
+_CLASSIFICATION_FILES = {
+    "source-run/client-0/d123-transport/d123-south-0-timely.json",
+    "source-run/client-0/ftick-events/segment-00000000.jsonl",
+    "source-run/client-0/physics-tick-events/segment-00000000.jsonl",
+    "source-run/client-0/trace.jsonl",
+}
+
+
+def _verify_entry(run_directory: Path, root: Path, item: Mapping, seen: set[str],
+                  *, label: str) -> None:
+    if (type(item) is not dict
+            or set(item) != {"path", "bytes", "sha256"}
+            or type(item["path"]) is not str
+            or type(item["bytes"]) is not int
+            or type(item["sha256"]) is not str):
+        raise ValueError(f"D129 {label} manifest entry differs")
+    relative = PurePosixPath(item["path"])
+    if relative.is_absolute() or ".." in relative.parts or item["path"] in seen:
+        raise ValueError(f"D129 {label} manifest path is unsafe or duplicated")
+    seen.add(item["path"])
+    path = (run_directory / Path(*relative.parts)).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError as error:
+        raise ValueError(f"D129 {label} manifest path escaped") from error
+    if (not path.is_file() or path.stat().st_size != item["bytes"]
+            or _sha256(path) != item["sha256"]):
+        raise ValueError(f"D129 {label} manifest hash differs: {item['path']}")
+
+
+def _verify_full_manifest(run_directory: Path) -> dict:
     manifest_path = run_directory / "manifest.json"
     manifest = _json(manifest_path)
     files = manifest.get("files") if type(manifest) is dict else None
@@ -77,31 +107,8 @@ def _verify_manifest(run_directory: Path) -> dict:
     seen = set()
     root = run_directory.resolve()
     for item in files:
-        if (type(item) is not dict
-                or set(item) != {"path", "bytes", "sha256"}
-                or type(item["path"]) is not str
-                or type(item["bytes"]) is not int
-                or type(item["sha256"]) is not str):
-            raise ValueError("D129 run-10 manifest entry differs")
-        relative = PurePosixPath(item["path"])
-        if relative.is_absolute() or ".." in relative.parts or item["path"] in seen:
-            raise ValueError("D129 run-10 manifest path is unsafe or duplicated")
-        seen.add(item["path"])
-        path = (run_directory / Path(*relative.parts)).resolve()
-        try:
-            path.relative_to(root)
-        except ValueError as error:
-            raise ValueError("D129 run-10 manifest path escaped") from error
-        if (not path.is_file() or path.stat().st_size != item["bytes"]
-                or _sha256(path) != item["sha256"]):
-            raise ValueError(f"D129 run-10 manifest hash differs: {item['path']}")
-    required = {
-        "source-run/client-0/d123-transport/d123-south-0-timely.json",
-        "source-run/client-0/ftick-events/segment-00000000.jsonl",
-        "source-run/client-0/physics-tick-events/segment-00000000.jsonl",
-        "source-run/client-0/trace.jsonl",
-        "source-run/result.json",
-    }
+        _verify_entry(run_directory, root, item, seen, label="run-10")
+    required = _CLASSIFICATION_FILES | {"source-run/result.json"}
     if not required <= seen:
         raise ValueError("D129 run-10 manifest omits classification evidence")
     return {
@@ -111,10 +118,60 @@ def _verify_manifest(run_directory: Path) -> dict:
     }
 
 
-def load_invalid_harness_evidence(run_directory: Path) -> dict:
-    """Verify all 50 hashes, then extract classification facts from raw files."""
+def _verify_classification_manifest(run_directory: Path) -> dict:
+    manifest_path = run_directory / "classification-manifest.json"
+    manifest = _json(manifest_path)
+    if (type(manifest) is not dict
+            or set(manifest) != {"schema", "full_manifest", "files"}
+            or manifest.get("schema") != "mc2p.d130-public-invalid-harness-manifest.v1"):
+        raise ValueError("D129 public classification manifest shape differs")
+    full = manifest.get("full_manifest")
+    files = manifest.get("files")
+    if (type(full) is not dict or set(full) != {"path", "sha256"}
+            or full.get("path") != "manifest.json"
+            or type(full.get("sha256")) is not str
+            or type(files) is not list):
+        raise ValueError("D129 public classification manifest shape differs")
+    full_path = run_directory / "manifest.json"
+    if not full_path.is_file() or _sha256(full_path) != full["sha256"]:
+        raise ValueError("D129 public classification full manifest hash differs")
+    full_document = _json(full_path)
+    full_files = full_document.get("files") if type(full_document) is dict else None
+    if type(full_files) is not list:
+        raise ValueError("D129 public classification full manifest shape differs")
+    full_by_path = {
+        item.get("path"): item for item in full_files if type(item) is dict
+    }
+    seen: set[str] = set()
+    root = run_directory.resolve()
+    for item in files:
+        _verify_entry(run_directory, root, item, seen, label="classification")
+        if full_by_path.get(item["path"]) != item:
+            raise ValueError(
+                f"D129 public classification entry does not match full manifest: "
+                f"{item['path']}"
+            )
+    if seen != _CLASSIFICATION_FILES:
+        raise ValueError("D129 public classification manifest file set differs")
+    return {
+        "path": "classification-manifest.json",
+        "sha256": _sha256(manifest_path),
+        "full_manifest_sha256": full["sha256"],
+        "verified_file_count": len(files),
+    }
+
+
+def load_invalid_harness_evidence(
+    run_directory: Path,
+    *,
+    verify_full_manifest: bool = False,
+) -> dict:
+    """Verify the public classification subset, then extract its raw facts."""
     run_directory = Path(run_directory)
-    manifest = _verify_manifest(run_directory)
+    manifest = _verify_classification_manifest(run_directory)
+    if verify_full_manifest:
+        full = _verify_full_manifest(run_directory)
+        manifest["full_verified_file_count"] = full["verified_file_count"]
     client = run_directory / "source-run/client-0"
     trial = _json(client / "d123-transport/d123-south-0-timely.json")
     ftick = _jsonl(client / "ftick-events/segment-00000000.jsonl")

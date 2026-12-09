@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 from queue import Queue
 import unittest
@@ -19,10 +21,9 @@ class HeldPlanner:
         self.results = []
         self.deliveries = []
 
-    def submit_surface_snapshot(self, snapshot, ground, step, request, jump, **kwargs):
+    def submit_surface_snapshot(self, snapshot, ground, action_profiles, request, **kwargs):
         self.requests.append(request)
-        self.results.append(plan_known_surface_snapshot(
-            snapshot, ground, step, request, jump, **kwargs))
+        self.results.append(plan_known_surface_snapshot(snapshot, ground, action_profiles, request, **kwargs))
         return True
 
     def poll_available(self):
@@ -45,7 +46,9 @@ class DualPlanningTests(unittest.TestCase):
         world, planner = _world(), HeldPlanner()
         owner = planning_fixtures.PlanningCoordinatorTests().coordinator(
             planner, snapshot_cells_per_step=budget)
-        request = _request(world)
+        # These expiry scenarios use ten movement ticks, independently of the
+        # production default (D139 T44 raised it from 0.5 to 1.0 seconds).
+        request = replace(_request(world), maximum_planning_seconds=.5)
         owner.begin(request, frame(world, 0, (-.5, 1., .5)),
             permit=_permit(), state_anchor=None,
             remaining_damage_budget=request.damage_budget)
@@ -288,30 +291,30 @@ class DualPlanningTests(unittest.TestCase):
 
 class DualWorkerTests(unittest.TestCase):
     def test_transport_full_is_busy_without_removing_the_unread_job(self):
-        from tests.motion_nav.test_known_map_planning import grid_graph
-        from mc2p.motion_nav.known_map_planner import PlanningRequest
+        from tests.motion_nav.test_known_map_planning import planner_snapshot, profile, step_profile
+        from mc2p.motion_nav.known_map_planner import SurfacePlanningRequest
         worker = PlannerWorker.__new__(PlannerWorker)
         worker._closed = False
         worker._submitted, worker._diagnostic_deliveries = [], []
         worker._requests = Queue(1)
         sentinel = object()
         worker._requests.put_nowait(sentinel)
-        graph, start, goal = grid_graph(2)
-        request = PlanningRequest(1, 'full-transport', 'goal', 1, 'random', start, goal)
-        self.assertIs(worker.submit(graph, request), PlanningSubmissionStatus.BUSY)
+        snapshot, start, goal = planner_snapshot()
+        request = SurfacePlanningRequest(1, 'full-transport', 'goal', 1, snapshot.world.session.value, start, goal)
+        self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request), PlanningSubmissionStatus.BUSY)
         self.assertIs(worker._requests.get_nowait(), sentinel)
         self.assertFalse(worker._submitted)
-        self.assertIs(worker.submit(graph, request), PlanningSubmissionStatus.ACCEPTED)
+        self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request), PlanningSubmissionStatus.ACCEPTED)
 
     def test_real_dead_worker_reports_each_accepted_work_once(self):
-        from tests.motion_nav.test_known_map_planning import grid_graph
-        from mc2p.motion_nav.known_map_planner import PlanningRequest
-        graph, start, goal = grid_graph(2)
+        from tests.motion_nav.test_known_map_planning import planner_snapshot, profile, step_profile
+        from mc2p.motion_nav.known_map_planner import SurfacePlanningRequest
+        snapshot, start, goal = planner_snapshot()
         worker = PlannerWorker(debug_delay_seconds=1.)
         try:
             for number in (1, 2):
-                self.assertIs(worker.submit(graph, PlanningRequest(number,
-                    f'dead-{number}', 'goal', 1, 'random', start, goal)), PlanningSubmissionStatus.ACCEPTED)
+                self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(number,
+                    f'dead-{number}', 'goal', 1, snapshot.world.session.value, start, goal)), PlanningSubmissionStatus.ACCEPTED)
             worker.terminate()
             worker.join(2)
             failures = worker.poll_available()

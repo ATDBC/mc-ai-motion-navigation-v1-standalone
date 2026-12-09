@@ -1,15 +1,15 @@
 """World-session, time and three-state voxel knowledge for the new motion core."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections import deque
+from contextvars import ContextVar
 from enum import StrEnum
 from functools import wraps
 import math
 import threading
 from typing import TYPE_CHECKING, Iterable, Mapping
 import uuid
-from weakref import WeakValueDictionary
 
 from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
 
@@ -17,10 +17,9 @@ if TYPE_CHECKING:
     from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds
     from mc2p.motion_nav.physics_types import PhysicsRuleset
     from mc2p.motion_nav.prepared_motion import (
-        DependencyVersions, SnapshotBorrowResult, SnapshotLease, SnapshotLeaseResult,
-        SnapshotPublishStatus, WorldSnapshotVersion,
+        DependencyVersions, SnapshotBorrowResult, WorldSnapshotVersion,
     )
-    from mc2p.motion_nav.world_snapshot import DependencyCheck, SealedSnapshot
+    from mc2p.motion_nav.world_snapshot import DependencyCheck
 
 
 BlockPos = tuple[int, int, int]
@@ -28,17 +27,18 @@ SectionPos = tuple[int, int, int]
 WORLD_SECTION_SIZE = 16
 DEFAULT_MAX_KNOWN_CELLS = 262_144
 DEFAULT_PROTECTION_RADIUS_BLOCKS = 32.0
-DEFAULT_MAX_SNAPSHOT_LEASES = 8
 DEFAULT_MAX_SNAPSHOT_CELLS = 16_384
-DEFAULT_MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 _EPSILON = 1.0e-9
 MIN_BLOCK_COLLISION_Y = 0.0
-MAX_BLOCK_COLLISION_Y = 2.0
+# Vanilla Minecraft 1.21 collision shapes reach at most 1.5 blocks (fences,
+# walls and fence gates).
+MAX_BLOCK_COLLISION_Y = 1.5
 COLLISION_OWNER_BELOW_REACH_CELLS = 1
 
 
 def _position(value: BlockPos) -> None:
-    if type(value) is not tuple or len(value) != 3 or any(type(part) is not int for part in value):
+    if (type(value) is not tuple or len(value) != 3
+            or type(value[0]) is not int or type(value[1]) is not int or type(value[2]) is not int):
         raise ContractViolation("block position must be an integer triple")
 
 
@@ -50,7 +50,8 @@ def block_section(position: BlockPos) -> SectionPos:
 
 def _block_section_from_valid_position(position: BlockPos) -> SectionPos:
     """Return a section after the caller has validated the block position."""
-    return tuple(part // WORLD_SECTION_SIZE for part in position)  # type: ignore[return-value]
+    x, y, z = position
+    return x // WORLD_SECTION_SIZE, y // WORLD_SECTION_SIZE, z // WORLD_SECTION_SIZE
 
 
 def _section(value: SectionPos) -> None:
@@ -170,8 +171,25 @@ class Aabb:
     def moved(self, dx: float, dy: float, dz: float) -> Aabb:
         for value in (dx, dy, dz):
             _finite(value, "AABB displacement")
-        return Aabb(self.min_x + dx, self.min_y + dy, self.min_z + dz,
-                    self.max_x + dx, self.max_y + dy, self.max_z + dz)
+        min_x, min_y, min_z = self.min_x + dx, self.min_y + dy, self.min_z + dz
+        max_x, max_y, max_z = self.max_x + dx, self.max_y + dy, self.max_z + dz
+        # Translation can still overflow or round distinct endpoints together.
+        # The existing constructor supplies the exception for those cases.
+        if not (min_x < max_x and min_y < max_y and min_z < max_z
+                and math.isfinite(min_x) and math.isfinite(min_y) and math.isfinite(min_z)
+                and math.isfinite(max_x) and math.isfinite(max_y) and math.isfinite(max_z)):
+            return Aabb(min_x, min_y, min_z, max_x, max_y, max_z)
+        box = object.__new__(Aabb)
+        object.__setattr__(box, "min_x", min_x)
+        object.__setattr__(box, "min_y", min_y)
+        object.__setattr__(box, "min_z", min_z)
+        object.__setattr__(box, "max_x", max_x)
+        object.__setattr__(box, "max_y", max_y)
+        object.__setattr__(box, "max_z", max_z)
+        return box
+
+
+_UNIT_BLOCK_BOX = Aabb(0, 0, 0, 1, 1, 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +243,9 @@ class BlockGeometry:
             return ()
         if self.collision_kind == "unsupported":
             raise ContractViolation("unsupported_block_collision")
-        local = (Aabb(0, 0, 0, 1, 1, 1),) if self.collision_kind == "full_cube" else self.boxes
-        return tuple(box.moved(x, y, z) for box in local)
+        if self.collision_kind == "full_cube":
+            return (_UNIT_BLOCK_BOX.moved(x, y, z),)
+        return tuple(box.moved(x, y, z) for box in self.boxes)
 
 
 class CellKnowledge(StrEnum):
@@ -318,11 +337,7 @@ class ImmutableWorldSection:
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class SnapshotSourceProvenance:
-    """Owner-issued witness to the original metadata and section references.
-
-    The owner's weak issuance index authenticates object identity, not a token
-    supplied by the caller. It does not extend the lifetime of these facts.
-    """
+    """Original metadata and section references retained by a borrowed version."""
 
     token: str
     metadata: tuple[object, ...]
@@ -348,7 +363,7 @@ def _snapshot_observation(method):
                     for position in self._snapshot_changed_positions
                 }
                 self._retire_changed_snapshot_sections(changed_sections)
-                self._invalidate_changed_snapshots()
+                self._snapshot_changed_positions.clear()
     return apply
 
 
@@ -394,21 +409,20 @@ class WorldView:
     _snapshot_facts: dict[BlockPos, CellFact] | None = None
     _section_geometry_revisions: dict[SectionPos, int] | None = None
     _section_evidence_revisions: dict[SectionPos, int] | None = None
-    _sealed_snapshot: object | None = None
+    _view_version: int = field(init=False, compare=False, repr=False)
+    # Derived results belong to this view; omit them from its value identity.
+    _point_queries: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if sum(source is not None for source in (
-                self._owner, self._snapshot_facts, self._sealed_snapshot)) != 1:
+                self._owner, self._snapshot_facts)) != 1:
             raise ContractViolation("world view requires exactly one fact source")
+        # A manually constructed live view can supply older revision maps.
+        # WorldKnowledge.view supplies the current version with its maps.
+        object.__setattr__(self, "_view_version", -1)
 
-    @classmethod
-    def from_sealed_snapshot(cls, snapshot) -> WorldView:
-        from mc2p.motion_nav.world_snapshot import SealedSnapshot
-        if type(snapshot) is not SealedSnapshot:
-            raise ContractViolation("world view requires a sealed snapshot")
-        identity = snapshot.identity
-        return cls(WorldSessionId(identity.world_session_id), identity.geometry_revision,
-                   identity.evidence_revision, None, _sealed_snapshot=snapshot)
+    def _is_current(self) -> bool:
+        return self._owner is None or self._owner._version == self._view_version
 
     @classmethod
     def detached(cls, session: WorldSessionId, geometry_revision: int,
@@ -429,6 +443,64 @@ class WorldView:
         _position(position)
         return self._cell_at_valid_position(position)
 
+    def known_cells(
+        self, bounds: tuple[int, int, int, int, int, int],
+    ) -> tuple[tuple[BlockPos, CellFact], ...]:
+        """Known facts in inclusive (min_x, max_x, min_y, max_y, min_z, max_z).
+
+        Live views validate every intersecting section, including empty ones,
+        exactly as a cell read does. Returned facts are immutable values.
+        """
+        if (type(bounds) is not tuple or len(bounds) != 6
+                or any(type(value) is not int for value in bounds)
+                or any(bounds[axis] > bounds[axis + 1] for axis in (0, 2, 4))):
+            raise ContractViolation("known cell bounds must be an inclusive integer prism")
+        min_x, max_x, min_y, max_y, min_z, max_z = bounds
+        if self._owner is None:
+            assert self._snapshot_facts is not None
+            return tuple((position, fact) for position, fact in self._snapshot_facts.items()
+                if min_x <= position[0] <= max_x and min_y <= position[1] <= max_y
+                and min_z <= position[2] <= max_z and fact.knowledge is not CellKnowledge.UNKNOWN)
+        result = []
+        for section_x in range(min_x // WORLD_SECTION_SIZE, max_x // WORLD_SECTION_SIZE + 1):
+            for section_y in range(min_y // WORLD_SECTION_SIZE, max_y // WORLD_SECTION_SIZE + 1):
+                for section_z in range(min_z // WORLD_SECTION_SIZE, max_z // WORLD_SECTION_SIZE + 1):
+                    section = section_x, section_y, section_z
+                    if self._owner._version != self._view_version:
+                        self._validate_section(section)
+                    facts = self._owner._sections.get(section)
+                    if facts is not None:
+                        result.extend((position, fact) for position, fact in facts.items()
+                            if min_x <= position[0] <= max_x and min_y <= position[1] <= max_y
+                            and min_z <= position[2] <= max_z and fact.knowledge is not CellKnowledge.UNKNOWN)
+        return tuple(result)
+
+    def standing_tile_cells(self, x: int, z: int):
+        """Known cells in a horizontal section column, over its observed heights."""
+        if self._owner is None:
+            return self.known_cells((x * WORLD_SECTION_SIZE, (x + 1) * WORLD_SECTION_SIZE - 1,
+                -2**31, 2**31 - 1, z * WORLD_SECTION_SIZE, (z + 1) * WORLD_SECTION_SIZE - 1))
+        sections = tuple(section for section in self._owner._sections
+                         if section[0] == x and section[2] == z)
+        self._validate_known_sections(sections)
+        return tuple((position, fact) for section in sections
+                     for position, fact in self._owner._sections.get(section, {}).items()
+                     if fact.knowledge is not CellKnowledge.UNKNOWN)
+
+    def _freeze_columns(self, min_x: int, max_x: int, min_z: int, max_z: int) -> WorldView:
+        """Retain immutable facts for a deferred, bounded horizontal query."""
+        if self._owner is None:
+            return self
+        min_x, max_x = min_x // WORLD_SECTION_SIZE, max_x // WORLD_SECTION_SIZE
+        min_z, max_z = min_z // WORLD_SECTION_SIZE, max_z // WORLD_SECTION_SIZE
+        facts = {}
+        for section, cells in self._owner._sections.items():
+            x, _, z = section
+            if min_x <= x <= max_x and min_z <= z <= max_z:
+                self._validate_known_sections((section,))
+                facts.update(cells)
+        return WorldView(self.session, self.geometry_revision, self.evidence_revision, None, facts)
+
     def changes_since(self, revision: int) -> tuple[BlockPos, ...] | None:
         """None means the bounded semantic change history is incomplete."""
         if revision == self.geometry_revision:
@@ -437,34 +509,50 @@ class WorldView:
             return None
         return self._owner.changes_since(revision, through=self.geometry_revision)
 
+    def standing_query(self):
+        """Bind a real-fact region query to this view."""
+        from mc2p.motion_nav.standing_regions import StandingRegions
+
+        regions = (StandingRegions() if self._owner is None
+                   else self._owner._standing_regions)
+        return regions.bind_real(self)
+
+
     def _cell_at_valid_position(self, position: BlockPos) -> CellFact:
         """Read one already validated position for a per-decision query cache."""
-        if self._sealed_snapshot is not None:
-            return self._sealed_snapshot.cell(position)
         if self._owner is not None:
             section = _block_section_from_valid_position(position)
-            geometry = 0 if self._section_geometry_revisions is None \
-                else self._section_geometry_revisions.get(section, 0)
-            evidence = 0 if self._section_evidence_revisions is None \
-                else self._section_evidence_revisions.get(section, 0)
-            if (self._owner.section_geometry_revision(section) != geometry
-                    or self._owner.section_evidence_revision(section) != evidence):
-                raise ContractViolation("world view expired after section changed")
+            if self._owner._version != self._view_version:
+                self._validate_section(section)
             facts = self._owner._sections.get(section)
             return UNKNOWN_CELL if facts is None else facts.get(position, UNKNOWN_CELL)
         assert self._snapshot_facts is not None
         return self._snapshot_facts.get(position, UNKNOWN_CELL)
 
+    def known_horizontal_bounds(self) -> tuple[float, float, float, float] | None:
+        """(min_x, max_x, min_z, max_z) enclosing every cell that may carry a fact."""
+        if self._owner is None:
+            positions, size = self._snapshot_facts or {}, 1
+        else:
+            positions, size = self._section_geometry_revisions or {}, WORLD_SECTION_SIZE
+        if not positions:
+            return None
+        return (min(p[0] for p in positions) * size, (max(p[0] for p in positions) + 1) * size,
+                min(p[2] for p in positions) * size, (max(p[2] for p in positions) + 1) * size)
+
     def geometry_revisions(
         self, sections: Iterable[SectionPos],
     ) -> tuple[tuple[SectionPos, int], ...]:
-        values = []
-        for section in sorted(set(sections)):
+        ordered = sorted(set(sections))
+        for section in ordered:
             _section(section)
-            revision = 0 if self._section_geometry_revisions is None \
-                else self._section_geometry_revisions.get(section, 0)
-            values.append((section, revision))
-        return tuple(values)
+        return self._known_geometry_revisions(ordered)
+
+    def _known_geometry_revisions(self, sections: Iterable[SectionPos]):
+        revisions = self._section_geometry_revisions
+        if revisions is None:
+            return tuple((section, 0) for section in sections)
+        return tuple((section, revisions.get(section, 0)) for section in sections)
 
     def validate_sections(self, sections: Iterable[SectionPos]) -> None:
         """Reject a live snapshot after any requested section changes.
@@ -474,15 +562,27 @@ class WorldView:
         """
         if self._owner is None:
             return
-        for section in set(sections):
+        sections = set(sections)
+        for section in sections:
             _section(section)
-            geometry = 0 if self._section_geometry_revisions is None \
-                else self._section_geometry_revisions.get(section, 0)
-            evidence = 0 if self._section_evidence_revisions is None \
-                else self._section_evidence_revisions.get(section, 0)
-            if (self._owner.section_geometry_revision(section) != geometry
-                    or self._owner.section_evidence_revision(section) != evidence):
-                raise ContractViolation("world view expired after section changed")
+            if self._owner._version != self._view_version:
+                self._validate_section(section)
+
+    def _validate_known_sections(self, sections: Iterable[SectionPos]) -> None:
+        """Fast path for sections already produced from validated cells."""
+        if self._is_current():
+            return
+        for section in sections:
+            self._validate_section(section)
+
+    def _validate_section(self, section: SectionPos) -> None:
+        geometry = 0 if self._section_geometry_revisions is None \
+            else self._section_geometry_revisions.get(section, 0)
+        evidence = 0 if self._section_evidence_revisions is None \
+            else self._section_evidence_revisions.get(section, 0)
+        if (self._owner._section_geometry_revisions.get(section, 0) != geometry
+                or self._owner._section_evidence_revisions.get(section, 0) != evidence):
+            raise ContractViolation("world view expired after section changed")
 
     def set_protection(
         self,
@@ -495,7 +595,20 @@ class WorldView:
 
 
 class WorldQueryCache:
-    """Reuse immutable facts and collision boxes during one control decision."""
+    """Reuse facts per decision and exact region points in the world lifetime."""
+
+    _MAX_POINT_QUERY_ENTRIES = 2048
+    _proposal_cache: ContextVar[tuple[WorldQueryCache, int] | None] = ContextVar(
+        "navigation_proposal_query_cache", default=None,
+    )
+
+    @classmethod
+    def for_proposal(cls, world: WorldView, observation_sequence: int) -> WorldQueryCache | None:
+        active = cls._proposal_cache.get()
+        if (active is not None and active[0].world is world
+                and active[1] == observation_sequence and world._is_current()):
+            return active[0]
+        return None
 
     def __init__(self, world: WorldView) -> None:
         if type(world) is not WorldView:
@@ -503,6 +616,24 @@ class WorldQueryCache:
         self.world = world
         self._facts: dict[BlockPos, CellFact] = {}
         self._boxes: dict[BlockPos, tuple[Aabb, ...]] = {}
+        self._standing_query = None
+        self._track_region_reads = None
+        self._region_sections: set[SectionPos] = set()
+
+    def standing_query(self):
+        if self._standing_query is None:
+            self._standing_query = self.world.standing_query()
+        return self._standing_query
+
+    def record_dependencies(self, positions: Iterable[BlockPos]) -> None:
+        """Record facts already read by region masks on a tracked cache."""
+        if self.world._owner is not None:
+            sections = {tuple(part // WORLD_SECTION_SIZE for part in position)
+                        for position in positions}
+            self.world.validate_sections(sections)
+            self._region_sections.update(sections)
+        if self._track_region_reads is not None:
+            self._track_region_reads(positions)
 
     def cell(self, position: BlockPos) -> CellFact:
         cached = self._facts.get(position)
@@ -522,6 +653,59 @@ class WorldQueryCache:
         self._boxes[position] = boxes
         return boxes
 
+    def point_result(self, key):
+        """Reuse a point result only while its dependency sections still match."""
+        entry = self.world._point_queries.get(key)
+        if entry is not None:
+            sections, _, result = entry
+            self.world._validate_known_sections(sections)
+            return result
+        owner = self.world._owner
+        if owner is None:
+            return None
+        entry = owner._point_queries.get(key)
+        if entry is None:
+            return None
+        sections, revisions, result = entry
+        # Validate the current view on every reuse, including evidence refreshes.
+        self.world._validate_known_sections(sections)
+        if self.world._known_geometry_revisions(sections) != revisions:
+            return None
+        self._remember_point(self.world._point_queries, key, entry)
+        return result
+
+    def store_point_result(self, key, result, *, read_positions: Iterable[BlockPos] = ()) -> None:
+        """Remember a complete point result and its dependency section revisions."""
+        sections = {
+            tuple(part // WORLD_SECTION_SIZE for part in position)
+            for positions in (result.dependencies, read_positions)
+            for position in positions
+        }
+        ordered = tuple(sorted(sections))
+        self.world.validate_sections(ordered)
+        for section in ordered:  # Detached views still validate geometry revision keys.
+            _section(section)
+        self._store_point_sections(key, result, ordered)
+
+    def _store_point_result(self, key, result, *, read_positions: Iterable[BlockPos] = ()) -> None:
+        sections = {_block_section_from_valid_position(p) for p in result.dependencies}
+        sections.update(_block_section_from_valid_position(p) for p in read_positions)
+        ordered = tuple(sorted(sections))
+        self.world._validate_known_sections(ordered)
+        self._store_point_sections(key, result, ordered)
+
+    def _store_point_sections(self, key, result, ordered: tuple[SectionPos, ...]) -> None:
+        entry = (ordered, self.world._known_geometry_revisions(ordered), result)
+        self._remember_point(self.world._point_queries, key, entry)
+        if self.world._owner is not None:
+            self._remember_point(self.world._owner._point_queries, key, entry)
+
+    @classmethod
+    def _remember_point(cls, cache, key, entry) -> None:
+        if len(cache) >= cls._MAX_POINT_QUERY_ENTRIES:
+            cache.clear()
+        cache[key] = entry
+
     @property
     def touched_cells(self) -> tuple[BlockPos, ...]:
         return tuple(sorted(self._facts))
@@ -529,7 +713,11 @@ class WorldQueryCache:
     def validate_for(self, world: WorldView) -> None:
         if world is not self.world:
             raise ContractViolation("query cache belongs to another world view")
-        world.validate_sections({_block_section_from_valid_position(p) for p in self._facts})
+        if world._is_current():
+            return
+        world._validate_known_sections(
+            {_block_section_from_valid_position(p) for p in self._facts} | self._region_sections
+        )
 
 
 class WorldKnowledge:
@@ -541,9 +729,6 @@ class WorldKnowledge:
         *,
         max_known_cells: int = DEFAULT_MAX_KNOWN_CELLS,
         protection_radius_blocks: float = DEFAULT_PROTECTION_RADIUS_BLOCKS,
-        max_snapshot_versions: int = 8,
-        max_snapshot_leases: int = DEFAULT_MAX_SNAPSHOT_LEASES,
-        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
         max_snapshot_cells: int = DEFAULT_MAX_SNAPSHOT_CELLS,
     ) -> None:
         if type(session) is not WorldSessionId:
@@ -553,32 +738,32 @@ class WorldKnowledge:
         _finite(protection_radius_blocks, "world protection radius")
         if protection_radius_blocks < 0:
             raise ContractViolation("world protection radius must be nonnegative")
-        for capacity in (max_snapshot_versions, max_snapshot_leases,
-                         max_snapshot_bytes, max_snapshot_cells):
-            if type(capacity) is not int or capacity < 1:
-                raise ContractViolation("snapshot capacities must be positive integers")
-        if (max_snapshot_leases > DEFAULT_MAX_SNAPSHOT_LEASES
-                or max_snapshot_cells > DEFAULT_MAX_SNAPSHOT_CELLS
-                or max_snapshot_bytes > DEFAULT_MAX_SNAPSHOT_BYTES):
-            raise ContractViolation("snapshot capacities exceed the frozen D102 limits")
+        if type(max_snapshot_cells) is not int or max_snapshot_cells < 1:
+            raise ContractViolation("snapshot capacity must be a positive integer")
+        if max_snapshot_cells > DEFAULT_MAX_SNAPSHOT_CELLS:
+            raise ContractViolation("snapshot capacity exceeds the cell limit")
         self.session = session
         self._max_known_cells = max_known_cells
         self._max_tombstones = max_known_cells
         self._protection_radius_blocks = float(protection_radius_blocks)
         self._sections: dict[SectionPos, dict[BlockPos, CellFact]] = {}
         self._known_cell_count = 0
+        # Bounded derived geometry; this existing world owner sets its lifetime.
+        self._point_queries: dict = {}
+        from mc2p.motion_nav.standing_regions import StandingRegions
+        self._standing_regions = StandingRegions()
         self._invalidated_at: dict[BlockPos, ObservationStamp] = {}
         self._geometry_revision = 0
         self._geometry_changes: deque[tuple[int, BlockPos]] = deque()
         self._changes_complete_after = 0
         self._evidence_revision = 0
+        self._version = 0
         self._section_geometry_revisions: dict[SectionPos, int] = {}
         self._section_evidence_revisions: dict[SectionPos, int] = {}
         self._section_last_order: dict[SectionPos, tuple[int, int]] = {}
         self._protection_center: tuple[float, float, float] | None = None
         self._protected_dependency_sections: frozenset[SectionPos] = frozenset()
         self._snapshot_version_lock = threading.RLock()
-        self._snapshot_publication_lock = threading.Lock()
         self._snapshot_sections: dict[SectionPos, ImmutableWorldSection] = {}
         self._snapshot_dirty_sections: set[SectionPos] = set()
         self._snapshot_dirty_positions: dict[SectionPos, set[BlockPos]] = {}
@@ -586,17 +771,7 @@ class WorldKnowledge:
         self._cell_semantic_versions: dict[BlockPos, int] = {}
         self._snapshot_epoch = uuid.uuid4().int << 64
         self._snapshot_local_revision = 0
-        self._snapshot_lease_sequence = 0
-        self._max_snapshot_versions = max_snapshot_versions
-        self._max_snapshot_leases = max_snapshot_leases
-        self._max_snapshot_bytes = max_snapshot_bytes
         self._max_snapshot_cells = max_snapshot_cells
-        self._published_snapshots: dict[int, SealedSnapshot] = {}
-        self._snapshot_leases: dict[str, SnapshotLease] = {}
-        self._snapshot_reference_counts: dict[int, int] = {}
-        self._ready_snapshot_revisions: set[int] = set()
-        self._published_snapshot_bytes = 0
-        self._snapshot_sources: WeakValueDictionary[str, SnapshotSourceProvenance] = WeakValueDictionary()
         self._snapshot_materialization_diagnostics = \
             SnapshotMaterializationDiagnostics(0, 0, 0, 0, 0, 0)
 
@@ -745,15 +920,16 @@ class WorldKnowledge:
             visual_evidence = {}
         if not isinstance(visual_evidence, Mapping):
             raise ContractViolation("visual-air evidence must be a mapping")
+        position_set = set(positions)
         for position, evidence in visual_evidence.items():
             _position(position)
-            if (position not in positions
+            if (position not in position_set
                     or type(evidence) is not VisualAirEvidence
                     or evidence.stamp.session != self.session):
                 raise ContractViolation("visual-air evidence does not match confirmed air")
         results = []
         evicted: set[BlockPos] = set()
-        for position in sorted(set(positions)):
+        for position in sorted(position_set):
             _position(position)
             evidence = visual_evidence.get(position)
             if evidence is None:
@@ -842,6 +1018,7 @@ class WorldKnowledge:
         if previous_order is None or incoming.stamp.causal_order > previous_order:
             self._section_last_order[section_position] = incoming.stamp.causal_order
         self._evidence_revision += 1
+        self._version += 1
         self._section_evidence_revisions[section_position] = self._evidence_revision
         self._snapshot_dirty_sections.add(section_position)
         self._snapshot_dirty_positions.setdefault(section_position, set()).add(position)
@@ -849,6 +1026,7 @@ class WorldKnowledge:
             self._geometry_revision += 1
             self._record_geometry_changes((position,))
             self._section_geometry_revisions[section_position] = self._geometry_revision
+            self._standing_regions.update_cell(position, incoming)
         return "applied", evicted
 
     def _section_is_protected(self, section: SectionPos) -> bool:
@@ -878,6 +1056,7 @@ class WorldKnowledge:
             key=lambda section: (self._section_last_order.get(section, (-1, -1)), section),
         )
         removed = tuple(sorted(self._sections.pop(selected)))
+        self._standing_regions.tiles.pop((selected[0], selected[2]), None)
         self._known_cell_count -= len(removed)
         for position in tuple(self._invalidated_at):
             if block_section(position) == selected:
@@ -886,6 +1065,7 @@ class WorldKnowledge:
         self._geometry_revision += 1
         self._record_geometry_changes(removed)
         self._evidence_revision += 1
+        self._version += 1
         # A removed section returns to revision zero.  A future observation
         # receives the newer global revision, so old live views cannot become
         # accidentally valid again while per-section metadata remains bounded.
@@ -926,7 +1106,9 @@ class WorldKnowledge:
                 self._record_geometry_changes((position,))
                 self._section_geometry_revisions[section_position] = \
                     self._geometry_revision
+                self._standing_regions.update_cell(position, UNKNOWN_CELL)
             self._evidence_revision += 1
+            self._version += 1
             self._section_evidence_revisions[section_position] = \
                 self._evidence_revision
         self._prune_tombstones()
@@ -999,16 +1181,6 @@ class WorldKnowledge:
                 # independently of the live-world capacity.
                 self._snapshot_dirty_sections.discard(section)
 
-    def _invalidate_changed_snapshots(self) -> None:
-        if self._snapshot_changed_positions:
-            with self._snapshot_publication_lock:
-                for revision in tuple(self._ready_snapshot_revisions):
-                    bounds = self._published_snapshots[revision].identity.bounds
-                    if any(bounds.min_x <= x < bounds.max_x and bounds.min_y <= y < bounds.max_y
-                           and bounds.min_z <= z < bounds.max_z
-                           for x, y, z in self._snapshot_changed_positions):
-                        self._ready_snapshot_revisions.discard(revision)
-            self._snapshot_changed_positions.clear()
 
     def dependency_versions(self, positions: tuple[BlockPos, ...]) -> DependencyVersions:
         if type(positions) is not tuple:
@@ -1093,151 +1265,11 @@ class WorldKnowledge:
                         Aabb(bounds.min_x, bounds.min_y, bounds.min_z,
                              bounds.max_x + 1, bounds.max_y + 1, bounds.max_z + 1), ruleset)
             source = SnapshotSourceProvenance(uuid.uuid4().hex, metadata, references)
-            self._snapshot_sources[source.token] = source
             return SnapshotBorrowResult(SnapshotBorrowStatus.READY,
                                        WorldSnapshotVersion(*metadata, references, source))
         finally:
             self._snapshot_version_lock.release()
 
-    def publish_sealed_snapshot(self, version: WorldSnapshotVersion, sealed: SealedSnapshot) -> bool:
-        from mc2p.motion_nav.prepared_motion import SnapshotPublishStatus
-        return self.try_publish_sealed_snapshot(version, sealed) is SnapshotPublishStatus.READY
-
-    def try_publish_sealed_snapshot(self, version: WorldSnapshotVersion,
-                                    sealed: SealedSnapshot) -> SnapshotPublishStatus:
-        from mc2p.motion_nav.prepared_motion import SnapshotPublishStatus, WorldSnapshotVersion
-        from mc2p.contracts.motion_activation import validate_frozen_value
-        from mc2p.motion_nav.world_snapshot import (
-            SealedSnapshot, snapshot_version_content, validate_sealed_snapshot,
-        )
-        if type(version) is not WorldSnapshotVersion or type(sealed) is not SealedSnapshot:
-            raise ContractViolation("publication requires a borrowed version and sealed snapshot")
-        try:
-            if type(sealed.canonical_bytes) is not bytes:
-                return SnapshotPublishStatus.INVALID
-            size = len(sealed.canonical_bytes)
-            if size > self._max_snapshot_bytes:
-                return SnapshotPublishStatus.CAPACITY
-            validate_frozen_value(version)
-            source = version.source_provenance
-            metadata = (version.world_session_id, version.geometry_revision, version.evidence_revision,
-                        version.local_revision, version.bounds, version.ruleset)
-            with self._snapshot_version_lock:
-                if (source is None or self._snapshot_sources.get(source.token) is not source
-                        or metadata != source.metadata
-                        or len(version.section_references) != len(source.section_references)
-                        or any(candidate is not original for candidate, original in zip(
-                            version.section_references, source.section_references))
-                        or version.world_session_id != self.session.value):
-                    return SnapshotPublishStatus.INVALID
-            # Pickle bypasses dataclass construction. Repeat the full immutable
-            # graph, canonical-byte and digest checks at this admission boundary.
-            validate_sealed_snapshot(sealed)
-            identity = sealed.identity
-            sealed_metadata = (identity.world_session_id, identity.geometry_revision,
-                               identity.evidence_revision, identity.local_revision,
-                               identity.bounds, identity.ruleset)
-            if (sealed_metadata != source.metadata
-                    or (sealed.facts, sealed.dependency_versions) != snapshot_version_content(version)):
-                return SnapshotPublishStatus.INVALID
-        except (ContractViolation, AttributeError, TypeError, ValueError):
-            return SnapshotPublishStatus.INVALID
-        # The expensive content comparison above uses only immutable references.
-        # Locks below protect bounded metadata and reference publication only.
-        with self._snapshot_version_lock:
-            changes = self.changes_since(version.geometry_revision)
-            region = identity.bounds
-            current = changes is not None and not any(
-                region.min_x <= x < region.max_x and region.min_y <= y < region.max_y
-                and region.min_z <= z < region.max_z for x, y, z in changes)
-            with self._snapshot_publication_lock:
-                if identity.local_revision in self._published_snapshots:
-                    return (SnapshotPublishStatus.READY
-                            if self._published_snapshots[identity.local_revision].identity == identity
-                            else SnapshotPublishStatus.INVALID)
-                # Only unleased storage may be reclaimed. Never revoke another lease.
-                reclaimable = [revision for revision in self._published_snapshots
-                               if self._snapshot_reference_counts.get(revision, 0) == 0]
-                while (len(self._published_snapshots) >= self._max_snapshot_versions
-                       or self._published_snapshot_bytes + size > self._max_snapshot_bytes):
-                    if not reclaimable:
-                        return SnapshotPublishStatus.CAPACITY
-                    old = reclaimable.pop(0)
-                    removed = self._published_snapshots.pop(old)
-                    self._ready_snapshot_revisions.discard(old)
-                    self._published_snapshot_bytes -= len(removed.canonical_bytes)
-                self._published_snapshots[identity.local_revision] = sealed
-                if current:
-                    self._ready_snapshot_revisions.add(identity.local_revision)
-                self._published_snapshot_bytes += size
-                return SnapshotPublishStatus.READY
-
-    def acquire_published_snapshot(self, bounds: PhysicsWorldBounds, *,
-                                   ruleset: PhysicsRuleset) -> SnapshotLeaseResult:
-        from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds
-        from mc2p.motion_nav.physics_types import PhysicsRuleset
-        from mc2p.motion_nav.prepared_motion import SnapshotLease, SnapshotLeaseResult, SnapshotLeaseStatus
-        if type(bounds) is not PhysicsWorldBounds or type(ruleset) is not PhysicsRuleset:
-            raise ContractViolation("snapshot acquisition requires bounds and ruleset")
-        not_ready = SnapshotLeaseResult(SnapshotLeaseStatus.NOT_READY)
-        if not self._snapshot_version_lock.acquire(False):
-            return not_ready
-        if not self._snapshot_publication_lock.acquire(False):
-            self._snapshot_version_lock.release()
-            return not_ready
-        try:
-            for revision, snapshot in reversed(self._published_snapshots.items()):
-                if revision not in self._ready_snapshot_revisions:
-                    continue
-                identity = snapshot.identity
-                region = identity.bounds
-                if (identity.ruleset != ruleset
-                        or not (region.min_x <= bounds.min_x and bounds.max_x < region.max_x
-                                and region.min_y <= bounds.min_y and bounds.max_y < region.max_y
-                                and region.min_z <= bounds.min_z and bounds.max_z < region.max_z)):
-                    continue
-                if len(self._snapshot_leases) >= self._max_snapshot_leases:
-                    return SnapshotLeaseResult(SnapshotLeaseStatus.CAPACITY)
-                self._snapshot_lease_sequence += 1
-                token = f"snapshot-{self._snapshot_epoch:x}-{self._snapshot_lease_sequence}"
-                lease = SnapshotLease(token, snapshot)
-                self._snapshot_leases[token] = lease
-                self._snapshot_reference_counts[identity.local_revision] = \
-                    self._snapshot_reference_counts.get(identity.local_revision, 0) + 1
-                return SnapshotLeaseResult(SnapshotLeaseStatus.READY, lease)
-            return not_ready
-        finally:
-            self._snapshot_publication_lock.release()
-            self._snapshot_version_lock.release()
-
-    def snapshot_lease_is_live(self, lease) -> bool:
-        """Read only exact issued-lease membership; never renew the lease."""
-        from mc2p.motion_nav.prepared_motion import SnapshotLease
-        if type(lease) is not SnapshotLease or not self._snapshot_publication_lock.acquire(False):
-            return False
-        try:
-            return (self._snapshot_leases.get(lease.lease_token) is lease
-                    and self._published_snapshots.get(lease.identity.local_revision) is lease.snapshot)
-        finally:
-            self._snapshot_publication_lock.release()
-
-    def release_snapshot(self, lease_token: str, *, expected_snapshot=None, expected_lease=None) -> bool:
-        require_identifier(lease_token, "snapshot lease token")
-        with self._snapshot_publication_lock:
-            lease = self._snapshot_leases.get(lease_token)
-            if lease is None or (expected_lease is not None and lease is not expected_lease):
-                return False
-            revision = lease.identity.local_revision
-            if (expected_snapshot is not None
-                    and self._published_snapshots.get(revision) is not expected_snapshot):
-                return False
-            del self._snapshot_leases[lease_token]
-            remaining = self._snapshot_reference_counts[revision] - 1
-            if remaining:
-                self._snapshot_reference_counts[revision] = remaining
-            else:
-                del self._snapshot_reference_counts[revision]
-            return True
 
     def _prune_tombstones(self) -> None:
         while len(self._invalidated_at) > self._max_tombstones:
@@ -1261,10 +1293,14 @@ class WorldKnowledge:
                 self._section_last_order.pop(section, None)
                 self._section_geometry_revisions.pop(section, None)
                 self._section_evidence_revisions.pop(section, None)
+                self._version += 1
 
     def view(self) -> WorldView:
-        return WorldView(
+        version = self._version
+        view = WorldView(
             self.session, self._geometry_revision, self._evidence_revision, self,
             _section_geometry_revisions=dict(self._section_geometry_revisions),
             _section_evidence_revisions=dict(self._section_evidence_revisions),
         )
+        object.__setattr__(view, "_view_version", version)
+        return view

@@ -1,0 +1,39 @@
+{
+  "broader_adjacent": {
+    "status": "PASS",
+    "tests": 130
+  },
+  "combined_adjacent": {
+    "status": "PASS",
+    "tests": 117
+  },
+  "d132_3_limited_migration": {
+    "combined_tests": 117,
+    "d122_module_tests": 18,
+    "d132_targeted_tests": 13,
+    "semantic_chain_tests": 2,
+    "source_forward_restarted": false,
+    "status": "PASS"
+  },
+  "fabric_run": false,
+  "implemented_stages": [
+    "D132-0",
+    "D132-1",
+    "D132-2"
+  ],
+  "matrix_run": false,
+  "next_stage": "D132-3 release gates",
+  "release_gates_run": false,
+  "review_repairs": [
+    "revalidate_committed_reservation_before_reuse",
+    "discard_unstarted_reservation_when_ordinary_candidate_installs",
+    "exercise_committed_rejection_through_formal_coordinator_and_driver_handoff"
+  ],
+  "schema": "mc2p.d132-component-summary.v1",
+  "scope": "formal committed route admission and bounded rejection cleanup",
+  "status": "COMPONENT_PASS",
+  "targeted": {
+    "status": "PASS",
+    "tests": 13
+  }
+}

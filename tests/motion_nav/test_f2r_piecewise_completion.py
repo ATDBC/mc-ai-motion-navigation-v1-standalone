@@ -2,7 +2,9 @@
 import math
 import unittest
 
-from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
+from mc2p.motion_nav.geometry import (
+    QueryStatus, query_support, shape_owner_is_fully_covered, sweep,
+)
 from mc2p.motion_nav.support_surfaces import query_support_surfaces, standable_region_in_goal
 from mc2p.motion_nav.world_model import Aabb, BlockGeometry, ObservationStamp
 from tests.sim.backend import CalculatorBackend
@@ -11,7 +13,6 @@ from tests.sim.f2r_cases import TARGETS, DIRECTIONS, layout, goal_for
 
 class PiecewiseCompletionTests(unittest.TestCase):
     def assert_known_safe_region(self, world, selected):
-        from mc2p.motion_nav.geometry import unknown_shape_owner_is_fully_covered
         from mc2p.motion_nav.world_model import CellKnowledge
         self.assertIs(selected.status, QueryStatus.FEASIBLE)
         region = selected.completion_region
@@ -20,7 +21,7 @@ class PiecewiseCompletionTests(unittest.TestCase):
         envelope = Aabb(bounds.min_x-.3, y, bounds.min_z-.3,
                         bounds.max_x+.3, y+1.8, bounds.max_z+.3)
         unknown = tuple(p for p in selected.dependencies if world.cell(p).knowledge is CellKnowledge.UNKNOWN
-                        and not unknown_shape_owner_is_fully_covered(world, p))
+                        and not shape_owner_is_fully_covered(world, p))
         self.assertTrue(unknown)
         self.assertTrue(all(p not in region.dependencies for p in unknown))
         for p in unknown:

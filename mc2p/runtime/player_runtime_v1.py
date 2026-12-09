@@ -8,22 +8,19 @@ import time
 from typing import Callable, TypeVar
 
 from mc2p.contracts.action_v1 import (
-    ActionIntentV1, ActionSnapshotV1, MovementTickWindowV1, MovementV1,
+    LookV1, ActionIntentV1, ActionSnapshotV1, MovementTickWindowV1, MovementV1,
 )
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.common import ContractViolation, require_nonnegative_int
-from mc2p.contracts.motion_activation import (
-    ActivationRejectReason, ActivationResult, ActivationStatus, FirstStreamApplication,
-    PreparedActivationTransaction, PreparedActivationAcceptance, PreparedActivationDelivery,
-    PreparedStreamDispatch, StreamActivationBinding, IncumbentFallbackDispatch,
-    IncumbentFallbackPort,
-)
 from mc2p.contracts.intent_source import (
     ControlFrameProposalV1, IntentSourceV1, OrderedIntentV1,
 )
 from mc2p.contracts.observation_v2 import ObservationSnapshotV2
 from mc2p.contracts.observation_v3 import ObservationSnapshotV3
-from mc2p.contracts.action_receipt import ClientBehaviorReceiptV3, ClientBehaviorReceiptV4
+from mc2p.contracts.action_receipt import (
+    ClientBehaviorReceiptV3, ClientBehaviorReceiptV4,
+    ClientBehaviorReceiptV5,
+)
 from mc2p.contracts.observation_request_v3 import (
     OBSERVATION_V3, ObservationRequestV3, merge_observation_requests,
     resolve_observation_request, validate_observation_schema,
@@ -39,6 +36,7 @@ from mc2p.runtime.backend_v1 import (
 from mc2p.runtime.transport_lifecycle import (
     TransportLifecycleFactV1, TransportLifecycleKind,
     local_not_dispatched_fact, prove_remote_rejected_before_sampling,
+    prove_unwindowed_remote_rejected_before_sampling,
 )
 from mc2p.runtime.failure_disposition import (
     FailureDisposition, FailureDispositionDecision, FailureDispositionPolicy,
@@ -72,7 +70,6 @@ class RuntimeStepResultV1:
     report: ExecutionReportV0
     backend_result: BackendStepResultV1 | None = None
     dispatched_monotonic_ns: int | None = None
-    stream_activation: ActivationResult | None = None
     transport_fact: TransportLifecycleFactV1 | None = None
 
 
@@ -82,6 +79,13 @@ class RuntimeResourceCloseReportV1:
     trace_closed: bool
     open_handles: int
     cleanup_failures: int
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeFailureRecordV1:
+    failure: FailureV0
+    rejected_operation: str | None = None
+    receipt_reason: str | None = None
 
 
 class PlayerRuntimeV1:
@@ -110,13 +114,13 @@ class PlayerRuntimeV1:
             self._backend_elapsed_ns_total = 0
             self._backend_blocking_io_ns_total = 0
             self._input_ledger = InputApplicationLedger()
-            self._prepared_application_port = None
             # Keep one navigation world owner for the Runtime session.  Individual
             # tasks may create and retire navigation sessions without losing or
             # duplicating the live map.
             self._navigation_observation_adapter = NavigationObservationAdapter()
             self._failure_policy = FailureDispositionPolicy()
             self._last_failure_disposition: FailureDispositionDecision | None = None
+            self._last_failure: RuntimeFailureRecordV1 | None = None
             self._force_neutral_reason: str | None = None
             self._last_navigation_ingest_ns: int | None = None
             self._body_responsibility_unresolved = False
@@ -163,6 +167,10 @@ class PlayerRuntimeV1:
     @property
     def last_failure_disposition(self) -> FailureDispositionDecision | None:
         return self._last_failure_disposition
+
+    @property
+    def last_failure(self) -> RuntimeFailureRecordV1 | None:
+        return self._last_failure
 
     @property
     def last_navigation_ingest_ns(self) -> int | None:
@@ -237,7 +245,11 @@ class PlayerRuntimeV1:
                 self._input_ledger = InputApplicationLedger(
                     action_timing_v2=(
                         getattr(self._backend, "negotiated_action_schema", None)
-                        == "mc2p.client_action.v2"
+                        in {"mc2p.client_action.v2", "mc2p.client_action.v3"}
+                    ),
+                    action_timing_v3=(
+                        getattr(self._backend, "negotiated_action_schema", None)
+                        == "mc2p.client_action.v3"
                     ),
                 )
                 if type(self._observation) is ObservationSnapshotV3:
@@ -251,9 +263,11 @@ class PlayerRuntimeV1:
                 self._request_sequence = self._step_number = 0
                 self._failure_policy.clear()
                 self._last_failure_disposition = None
+                self._last_failure = None
                 self._force_neutral_reason = None
                 self._state = RuntimeStateV1.READY
             else:
+                self._last_failure = RuntimeFailureRecordV1(result.failure)
                 self._seal()
             return result
 
@@ -389,14 +403,10 @@ class PlayerRuntimeV1:
         *,
         proposals: tuple[ControlFrameProposalV1, ...] = (),
         input_execution_window: CandidateExecutionWindow | None = None,
-        prepared_streams: tuple[PreparedStreamDispatch, ...] = (),
     ) -> RuntimeStepResultV1:
         """Submit all skill proposals, then advance the backend exactly once."""
         with self._io_lock:
             self._require_ready()
-            if (type(prepared_streams) is not tuple or len(prepared_streams) > 8
-                    or any(type(dispatch) is not PreparedStreamDispatch for dispatch in prepared_streams)):
-                raise ContractViolation("prepared streams require a bounded local dispatch tuple")
             if (type(proposals) is not tuple
                     or any(type(proposal) is not ControlFrameProposalV1
                            for proposal in proposals)):
@@ -423,13 +433,18 @@ class PlayerRuntimeV1:
                 task, profile, deadline_monotonic_ns,
                 observation_request=observation_request,
                 input_execution_window=input_execution_window,
-                prepared_streams=prepared_streams,
+                legacy_navigation_window_intent_ids=tuple(identity for proposal in proposals
+                    for identity in proposal.legacy_navigation_window_intent_ids),
+                preloaded_motion_intents=tuple(envelope.intent for proposal in proposals
+                    for envelope in proposal.intents
+                    if envelope.intent.intent_id in proposal.preloaded_motion_intent_ids),
             )
 
     def step(self, task: TaskIntentV0, profile: BehaviorProfileV0,
              deadline_monotonic_ns: int, *, observation_request: ObservationRequestV3 | None = None,
              input_execution_window: CandidateExecutionWindow | None = None,
-             prepared_streams: tuple[PreparedStreamDispatch, ...] = ()) -> RuntimeStepResultV1:
+             legacy_navigation_window_intent_ids: tuple[str, ...] = (),
+             preloaded_motion_intents: tuple = ()) -> RuntimeStepResultV1:
         with self._io_lock:
             self._require_ready()
             if (input_execution_window is not None
@@ -447,8 +462,6 @@ class PlayerRuntimeV1:
             deadline = min(deadline_monotonic_ns, task.deadline_monotonic_ns)
             self._step_number += 1
             decision = backend_result = None
-            activation = None
-            selected_stream = None
             phase_code = FailureCodeV0.CONTRACT
             try:
                 self._check_deadline(deadline)
@@ -479,25 +492,27 @@ class PlayerRuntimeV1:
                             selected_execution_window.earliest_start_tick,
                             selected_execution_window.latest_start_tick)))
                 action = decision.action
-                fallback, fallback_port = self._incumbent_fallback(decision, prepared_streams)
-                activation, selected_stream = self._activate_prepared_stream(
-                    decision, prepared_streams, incumbent_fallback=fallback)
-                if (activation is not None and activation.status in {
-                        ActivationStatus.ACTIVATION_MISMATCH, ActivationStatus.STALE_GENERATION}):
-                    if fallback is None:
-                        report = self._report(task, decision, ExecutionStatusV0.RUNNING,
-                                              "prepared_activation_rejected", None, obs)
-                        return RuntimeStepResultV1(obs, decision, report, stream_activation=activation)
-                    if not fallback_port.register_incumbent_fallback(fallback, self._input_ledger):
-                        raise ContractViolation("incumbent fallback authority changed before submission")
-                    action = fallback.action
-                    selected_execution_window = CandidateExecutionWindow(
-                        fallback.window.earliest_tick, fallback.window.latest_tick)
-                    selected_stream = None
-                    decision = replace(decision, action=action, movement_tick_window=fallback.window,
-                        suppressed_intents=decision.suppressed_intents + ((
-                            dict(decision.selected_intents)["movement"],
-                            "prepared_activation_rejected_incumbent_fallback"),))
+                for intent in preloaded_motion_intents:
+                    selected = dict(decision.selected_intents).get("movement") == intent.intent_id
+                    conflicts = []
+                    for name, actual, expected in (
+                        ("movement", action.movement, intent.movement),
+                        ("lease", action.valid_for_ticks, intent.valid_for_ticks),
+                        ("deadline", action.deadline_monotonic_ns, intent.expires_at_monotonic_ns),
+                        ("window", action.first_effect_window, intent.movement_tick_window),
+                        ("look", action.look, intent.look or LookV1()),
+                        ("operation", action.operation, None),
+                        ("default", action.safe_default, intent.safe_default),
+                    ):
+                        if actual != expected:
+                            conflicts.append(name)
+                    if not selected:
+                        conflicts.append("movement_owner")
+                    if conflicts:
+                        self._trace.write("preloaded_motion_conflict", {
+                            "intent_id": intent.intent_id, "fields": tuple(conflicts),
+                            "expected_intent": intent, "decision": decision,
+                        })
                 phase_code = FailureCodeV0.TRACE_IO
                 self._trace.write("dispatch", {"decision": decision, "task": task, "profile": profile,
                                                 "observation_request": request})
@@ -511,6 +526,7 @@ class PlayerRuntimeV1:
                         FailureCodeV0.DEADLINE_EXCEEDED,
                         fact.reason, True, "runtime_dispatch",
                     )
+                    self._last_failure = RuntimeFailureRecordV1(failure)
                     report = self._report(
                         task, decision, ExecutionStatusV0.TIMED_OUT,
                         "LOCAL_NOT_DISPATCHED", failure, obs,
@@ -529,21 +545,23 @@ class PlayerRuntimeV1:
                 self._request_sequence += 1
                 phase_code = FailureCodeV0.BACKEND_IO
                 self._submit_input_record(action, selected_execution_window)
-                if selected_stream is not None:
-                    self._input_ledger.bind_stream(action.request_sequence_id,
-                        generation_id=selected_stream.proposal.generation_id,
-                        command_index=getattr(selected_stream.port, "next_command_index", 0))
-                    self._prepared_application_port = selected_stream.port
                 dispatched_ns = self._clock()
+                reply_deadline = min(
+                    task.deadline_monotonic_ns,
+                    max(action.deadline_monotonic_ns, dispatched_ns + 1_000_000_000),
+                )
                 # A v1 peer must receive its original exact key set. Keep the
                 # internal selected window on the decision and ledger, then
                 # remove v2-only fields only at the backend wire boundary.
                 backend_action = (
-                    action if self._input_ledger.action_timing_v2 else
+                    action if (self._input_ledger.action_timing_v2
+                        and (not self._input_ledger.action_timing_v3
+                            or dict(decision.selected_intents).get("movement")
+                                not in legacy_navigation_window_intent_ids)) else
                     replace(action, first_effect_window=None, safe_default=None)
                 )
                 backend_result = self._backend_step(
-                    backend_action, backend_action.deadline_monotonic_ns, request,
+                    backend_action, reply_deadline, request,
                 )
                 if type(backend_result) is not BackendStepResultV1:
                     raise ContractViolation(
@@ -553,12 +571,22 @@ class PlayerRuntimeV1:
                 transport_fact = None
                 rejection_proof_error = None
                 if (receipt.status == "rejected"
-                        and type(receipt) is ClientBehaviorReceiptV4
-                        and action.first_effect_window is not None):
+                        and type(receipt) in {
+                            ClientBehaviorReceiptV4,
+                            ClientBehaviorReceiptV5,
+                        }):
                     try:
-                        transport_fact = prove_remote_rejected_before_sampling(
+                        prove_rejection = (
+                            prove_unwindowed_remote_rejected_before_sampling
+                            if action.first_effect_window is None else
+                            prove_remote_rejected_before_sampling
+                        )
+                        transport_fact = prove_rejection(
                             action, receipt,
                             expected_generation_id=obs.sequence_id + 1,
+                            previous_dropped_input_samples=(
+                                self._input_ledger.last_dropped_input_samples
+                            ),
                         )
                     except ContractViolation as error:
                         rejection_proof_error = error
@@ -576,8 +604,7 @@ class PlayerRuntimeV1:
                     return self._transport_unresolved_result(
                         task, decision, BackendDeliveryUnknown(
                             "remote rejection lacks complete not_applied proof"
-                        ), obs, phase_code=FailureCodeV0.CONTRACT,
-                        activation=activation,
+                        ), obs, phase_code=FailureCodeV0.CONTRACT, receipt_reason=receipt.reason,
                     )
                 self._validate_result(backend_action, backend_result, request)
                 self._ensure_input_record(
@@ -590,11 +617,10 @@ class PlayerRuntimeV1:
                         if transport_fact is not None else None
                     ),
                 )
-                self._report_stream_applications(backend_result)
                 self._observation = backend_result.observation
                 # Returned application facts already happened. A deadline may
                 # prevent subsequent work, but cannot discard those facts.
-                self._check_deadline(action.deadline_monotonic_ns)
+                self._check_deadline(reply_deadline)
                 if type(self._observation) is ObservationSnapshotV3:
                     ingest_started = time.perf_counter_ns()
                     self._navigation_observation_adapter.ingest(self._observation)
@@ -637,6 +663,12 @@ class PlayerRuntimeV1:
                     status, phase = ExecutionStatusV0.FAILED, "episode_ended"
                     failure = FailureV0(FailureCodeV0.BACKEND_DISCONNECTED, "episode ended; task completion not established", False, "runtime")
                     self._apply_failure(failure, record=False)
+                if failure is not None:
+                    self._last_failure = (
+                        self._rejection_record(failure, backend_action, receipt.reason)
+                        if receipt.status in {"rejected", "timed_out"}
+                        else RuntimeFailureRecordV1(failure)
+                    )
                 report = self._report(task, decision, status, phase, failure, self._observation)
                 phase_code = FailureCodeV0.TRACE_IO
                 self._trace.write("step", {"task": task, "profile": profile, "decision": decision,
@@ -645,30 +677,56 @@ class PlayerRuntimeV1:
                                           "decision_observation_received_ns": obs.received_at_monotonic_ns})
                 return RuntimeStepResultV1(
                     self._observation, decision, report, backend_result,
-                    dispatched_ns, activation, transport_fact,
+                    dispatched_ns, transport_fact,
                 )
             except Exception as error:
                 if isinstance(error, (BackendDeliveryUnknown, BackendChannelLost)):
                     assert decision is not None
                     return self._transport_unresolved_result(
                         task, decision, error, obs,
-                        phase_code=phase_code, activation=activation,
+                        phase_code=phase_code,
                     )
                 failure = self._exception_failure(error, phase_code)
                 self._apply_failure(failure, record=False)
                 report = self._report(task, decision,
                     ExecutionStatusV0.TIMED_OUT if failure.code is FailureCodeV0.DEADLINE_EXCEEDED else ExecutionStatusV0.FAILED,
-                    ("BODY_RESPONSIBILITY_UNRESOLVED" if activation is not None
-                     and activation.status is ActivationStatus.ACTIVATED else "runtime_failure"), failure, None)
+                    "runtime_failure", failure, None)
                 self._record_failure("step_failure", {
                     "decision": decision,
                     "backend_result": backend_result,
                     "report": report,
                 })
-                return RuntimeStepResultV1(None, decision, report, stream_activation=activation)
+                return RuntimeStepResultV1(None, decision, report)
             except BaseException:
                 self._seal()
                 raise
+
+    def local_not_dispatched_response_hold_ns(self) -> int:
+        """Budget a recovery observation after the client's current bounded hold."""
+        parent = self._local_not_dispatched_parent()
+        if parent is None:
+            return 0
+        default = parent.action.safe_default
+        exchange_tick = (default.activation_tick + default.valid_for_ticks
+            if default is not None else parent.requested_last_tick + 1)
+        own = self._observation.self_state.value
+        if own is None or own.movement_tick_id is None:
+            return 0
+        return max(0, exchange_tick - own.movement_tick_id) * 50_000_000 + 2_000_000_000
+
+    def _local_not_dispatched_parent(self):
+        return next((
+            record for record in reversed(self._input_ledger.snapshot())
+            if (record.action.safe_default is not None
+                or (record.action.valid_for_ticks > 1
+                    and record.action.first_effect_window is not None
+                    and record.action.first_effect_window.earliest_tick
+                        == record.action.first_effect_window.latest_tick
+                    and record.action.movement != MovementV1()
+                    and record.action.look == LookV1()
+                    and record.action.operation is None))
+            and not input_application_has_finished(record)
+        ), None)
 
     def complete_local_not_dispatched(
         self,
@@ -679,7 +737,7 @@ class PlayerRuntimeV1:
         *,
         observation_request: ObservationRequestV3 | None = None,
     ) -> RuntimeStepResultV1:
-        """Run one independent timed-neutral exchange after the incumbent default."""
+        """Run one independent timed-neutral exchange after the incumbent hold."""
         with self._io_lock:
             self._require_ready()
             if (type(fact) is not TransportLifecycleFactV1
@@ -697,18 +755,14 @@ class PlayerRuntimeV1:
             )
             deadline = min(deadline_monotonic_ns, task.deadline_monotonic_ns)
             self._check_deadline(deadline)
-            parent = next((
-                record for record in reversed(self._input_ledger.snapshot())
-                if record.action.safe_default is not None
-                and not input_application_has_finished(record)
-            ), None)
+            parent = self._local_not_dispatched_parent()
             if parent is None:
                 raise ContractViolation(
-                    "local not-dispatched recovery lacks an incumbent safe default"
+                    "local not-dispatched recovery lacks an incumbent default or timed lease"
                 )
             default = parent.action.safe_default
-            assert default is not None
-            exchange_tick = default.activation_tick + default.valid_for_ticks
+            exchange_tick = (default.activation_tick + default.valid_for_ticks
+                if default is not None else parent.requested_last_tick + 1)
             action = ActionSnapshotV1(
                 obs.episode_id,
                 self._request_sequence,
@@ -784,7 +838,7 @@ class PlayerRuntimeV1:
                 else own.movement_tick_id + 1)
 
     def _transport_unresolved_result(
-        self, task, decision, error, observation, *, phase_code, activation=None,
+        self, task, decision, error, observation, *, phase_code, receipt_reason=None,
     ) -> RuntimeStepResultV1:
         action = decision.action
         fact = error.lifecycle_fact(
@@ -792,6 +846,10 @@ class PlayerRuntimeV1:
             self._transport_causal_tick(action, observation),
         )
         failure = self._exception_failure(error, phase_code)
+        self._last_failure = (
+            self._rejection_record(failure, action, receipt_reason)
+            if receipt_reason is not None else RuntimeFailureRecordV1(failure)
+        )
         self._seal_unresolved()
         report = self._report(
             task, decision, ExecutionStatusV0.FAILED,
@@ -802,160 +860,12 @@ class PlayerRuntimeV1:
         })
         return RuntimeStepResultV1(
             None, decision, report,
-            stream_activation=activation, transport_fact=fact,
+            transport_fact=fact,
         )
 
-    def _incumbent_fallback(self, decision, dispatches):
-        selected = dict(decision.selected_intents).get("movement")
-        matching = tuple(item for item in dispatches
-                         if item.proposal.movement_intent_id == selected)
-        if len(matching) != 1 or not isinstance(matching[0].port, IncumbentFallbackPort):
-            return None, None
-        port = matching[0].port
-        fallback = port.incumbent_fallback(decision.action, self._observation, self._input_ledger)
-        if fallback is None:
-            return None, None
-        if type(fallback) is not IncumbentFallbackDispatch:
-            raise ContractViolation("incumbent fallback requires the typed local port")
-        old, new = fallback.action, decision.action
-        if ((old.episode_id, old.request_sequence_id, old.observation_sequence_id, old.deadline_monotonic_ns)
-                != (new.episode_id, new.request_sequence_id, new.observation_sequence_id, new.deadline_monotonic_ns)
-                or old.valid_for_ticks != 1):
-            raise ContractViolation("incumbent fallback must use this call's unsent sequence")
-        return fallback, port
 
-    def _activate_prepared_stream(self, decision, dispatches, *, incumbent_fallback=None):
-        if not dispatches:
-            return None, None
-        selected = dict(decision.selected_intents).get("movement")
-        matching = tuple(item for item in dispatches if item.proposal.movement_intent_id == selected)
-        if not matching:
-            return ActivationResult._from_native_references(ActivationStatus.NOT_SELECTED), None
-        mismatch = lambda reason: (ActivationResult._from_native_references(
-            ActivationStatus.ACTIVATION_MISMATCH, reason), None)
-        if len(matching) != 1:
-            return mismatch(ActivationRejectReason.GENERATION)
-        dispatch, action = matching[0], decision.action
-        proposal = dispatch.proposal
-        if any(item.proposal.owner_id == proposal.owner_id
-               and item.proposal.generation_id != proposal.generation_id for item in dispatches):
-            return mismatch(ActivationRejectReason.GENERATION)
-        obs = self._observation
-        own = None if type(obs) is not ObservationSnapshotV3 else obs.self_state.value
-        if own is None or own.movement_tick_id is None:
-            return mismatch(ActivationRejectReason.WINDOW)
-        if proposal.ledger_id != self._input_ledger.ledger_identity:
-            return mismatch(ActivationRejectReason.LEDGER)
-        session = world_session_from_observation(obs)
-        if proposal.world_session_id != session.value:
-            return mismatch(ActivationRejectReason.WORLD_SESSION)
-        yaw = math.radians(own.yaw_degrees + action.look.yaw_delta_degrees)
-        difference = math.atan2(math.sin(yaw - proposal.expected_yaw_radians),
-                                math.cos(yaw - proposal.expected_yaw_radians))
-        if (action.movement != proposal.expected_movement or abs(difference) > 1.e-9
-                or action.valid_for_ticks != 1):
-            return mismatch(ActivationRejectReason.MOVEMENT)
-        window = proposal.requested_window
-        selected_window = decision.movement_tick_window
-        if (selected_window != window
-                or not window.earliest_tick <= own.movement_tick_id + 1 <= window.latest_tick):
-            return mismatch(ActivationRejectReason.WINDOW)
-        self._input_ledger.check_submission_capacity()
-        active = getattr(dispatch.port, "active_activation", None)
-        if active is not None:
-            if (active.generation_id != proposal.generation_id or active.proof_token != proposal.proof_token
-                    or active.owner_id != proposal.owner_id):
-                return mismatch(ActivationRejectReason.GENERATION)
-            record_command = getattr(dispatch.port, "record_command", None)
-            if record_command is None:
-                return mismatch(ActivationRejectReason.TRANSACTION)
-            result = record_command(action)
-            return result, dispatch if result.status is ActivationStatus.ACTIVATED else None
-        # The action has already won final arbitration. This is the actual
-        # global sequence; preparation never reads or reserves the counter.
-        binding = StreamActivationBinding._from_native_references(proof_token=proposal.proof_token,
-            generation_id=proposal.generation_id, owner_id=proposal.owner_id, ledger_id=self._input_ledger.ledger_identity,
-            world_session_id=session.value, first_control_sequence=action.request_sequence_id,
-            requested_window=window, submitted_movement_tick=own.movement_tick_id, compound_action=action)
-        transaction = dispatch.port.prepare_activation(binding)
-        if type(transaction) is ActivationResult:
-            return transaction, None
-        if type(transaction) is not PreparedActivationTransaction:
-            return mismatch(ActivationRejectReason.TRANSACTION)
-        if incumbent_fallback is not None and transaction.old_action is not incumbent_fallback.action:
-            return mismatch(ActivationRejectReason.TRANSACTION)
-        accepted = dispatch.port.accept_activation(transaction)
-        if type(accepted) is ActivationResult:
-            return accepted, None
-        if type(accepted) is not PreparedActivationAcceptance:
-            return mismatch(ActivationRejectReason.TRANSACTION)
-        committed = False
-        try:
-            delivered = dispatch.port.deliver_activation(transaction, accepted)
-            if type(delivered) is ActivationResult:
-                return delivered, None
-            if type(delivered) is not PreparedActivationDelivery:
-                return mismatch(ActivationRejectReason.TRANSACTION)
-            # Linearize Runtime cancellation with the bounded owner/registry
-            # commit. No backend or worker I/O runs inside this boundary.
-            with self._cancel_lock:
-                if self._cancel_reason is not None:
-                    return mismatch(ActivationRejectReason.HANDOFF)
-                result = dispatch.port.commit_activation(transaction, accepted, delivered)
-                committed = result.status is ActivationStatus.ACTIVATED
-            return result, dispatch if committed else None
-        finally:
-            if not committed:
-                abort = getattr(dispatch.port, "abort_activation", None)
-                if abort is not None:
-                    abort(accepted)
 
-    def _report_stream_applications(self, result):
-        """Notify the borrowed owner at ledger update, before returning to a driver."""
-        port = self._prepared_application_port
-        if port is None or type(result.receipt) not in (ClientBehaviorReceiptV3, ClientBehaviorReceiptV4):
-            return
-        for sample in result.receipt.input_applications:
-            if sample.request_sequence_id is None or sample.state == "default_active":
-                # A prearmed suffix belongs to the parent, but is not a second
-                # application of that parent's main stream command index.
-                continue
-            fact = self._input_ledger.stream_command(sample.request_sequence_id)
-            if fact is None:
-                continue
-            binding = getattr(port, "active_activation", None)
-            if binding is None or binding.generation_id != fact.generation_id:
-                continue
-            record = self._input_ledger.record(fact.sequence)
-            if (sample.state not in {"leased", "neutral"}
-                    or record.status not in {InputApplicationStatus.APPLIED, InputApplicationStatus.APPLIED_OUTSIDE_WINDOW}
-                    or sample not in record.samples):
-                missing = getattr(port, "record_missing_application", None)
-                if missing is not None:
-                    missing(command_index=fact.command_index)
-                continue
-            if sample.forward not in (-1., 0., 1.) or sample.strafe not in (-1., 0., 1.):
-                missing = getattr(port, "record_missing_application", None)
-                if missing is not None:
-                    missing(command_index=fact.command_index)
-                continue
-            # These are the actual sampled controls; do not reuse requested
-            # movement to conceal a changed application.
-            movement = MovementV1(int(sample.forward), int(sample.strafe), sample.jump, sample.sneak, sample.sprint)
-            own = result.observation.self_state.value
-            application = FirstStreamApplication._from_native_references(generation_id=fact.generation_id,
-                control_sequence=fact.sequence, effect_tick=sample.movement_tick_id,
-                movement=movement, movement_yaw_radians=math.radians(own.yaw_degrees))
-            port.record_application(application)
-        current = self._input_ledger.stream_command(result.receipt.request_sequence_id)
-        if current is not None and not any(sample.request_sequence_id == current.sequence
-                                          for sample in result.receipt.input_applications):
-            record = self._input_ledger.record(current.sequence)
-            own = result.observation.self_state.value
-            if (own is not None and own.movement_tick_id >= record.latest_allowed_first_tick):
-                missing = getattr(port, "record_missing_application", None)
-                if missing is not None:
-                    missing(command_index=current.command_index)
+
 
     def _backend_step(self, action, deadline, request):
         if self._backend.observation_schema_version != self._observation_schema:
@@ -1011,7 +921,6 @@ class PlayerRuntimeV1:
                     self._validate_result(action, result, request)
                     self._ensure_input_record(action, result)
                     self._input_ledger.observe_receipt(result.receipt)
-                    self._report_stream_applications(result)
                     self._observation = result.observation
                     self._check_deadline(deadline)
                     if result.receipt.status not in {"executed", "confirmed_local"}:
@@ -1151,7 +1060,10 @@ class PlayerRuntimeV1:
         if self._input_ledger.record(action.request_sequence_id) is not None:
             return
         if (type(result.observation) is not ObservationSnapshotV3
-                or type(result.receipt) not in (ClientBehaviorReceiptV3, ClientBehaviorReceiptV4)):
+                or type(result.receipt) not in (
+                    ClientBehaviorReceiptV3, ClientBehaviorReceiptV4,
+                    ClientBehaviorReceiptV5,
+                )):
             return
         matching_ticks = tuple(
             sample.movement_tick_id
@@ -1248,6 +1160,7 @@ class PlayerRuntimeV1:
     def _apply_failure(
         self, failure: FailureV0, *, record: bool,
     ) -> FailureDispositionDecision:
+        self._last_failure = RuntimeFailureRecordV1(failure)
         decision = self._failure_policy.decide(failure)
         if record:
             try:
@@ -1259,6 +1172,7 @@ class PlayerRuntimeV1:
                 trace_failure = self._exception_failure(
                     error, FailureCodeV0.TRACE_IO,
                 )
+                self._last_failure = RuntimeFailureRecordV1(trace_failure)
                 decision = self._failure_policy.decide(trace_failure)
                 self._last_failure_disposition = decision
                 self._seal()
@@ -1281,6 +1195,14 @@ class PlayerRuntimeV1:
             return decision
         self._seal()
         return decision
+
+    @staticmethod
+    def _rejection_record(failure: FailureV0, action: ActionSnapshotV1,
+                          receipt_reason: str) -> RuntimeFailureRecordV1:
+        operation = action.operation
+        return RuntimeFailureRecordV1(
+            failure, None if operation is None else operation.kind, receipt_reason,
+        )
 
     def _check_deadline(self, deadline: int) -> None:
         if self._clock() >= deadline:

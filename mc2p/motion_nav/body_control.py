@@ -17,6 +17,7 @@ class StopCause(StrEnum):
     INFORMATION_TIMED_OUT = "information_timed_out"
     DEPENDENCY_CHANGED = "dependency_changed"
     INPUT_LOST = "input_lost"
+    GOAL_POSITION_NOT_REACHED = "goal_position_not_reached"
     MOTION_UNSOLVABLE = "motion_unsolvable"
     CLOSED = "closed"
     ROUTE_REPLACED = "route_replaced"

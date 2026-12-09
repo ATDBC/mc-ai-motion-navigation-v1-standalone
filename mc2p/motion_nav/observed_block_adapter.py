@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from mc2p.contracts.common import ContractViolation
-from mc2p.contracts.observation_v3 import AirQueryResultV3, ObservedBlockV3
+from mc2p.contracts.observation_v3 import AirQueryResultV3, ObservedBlockV3, VisibleAirCellsV3
 from mc2p.motion_nav.world_model import (
     Aabb,
     BlockGeometry,
     CellKnowledge,
+    MAX_BLOCK_COLLISION_Y,
+    MIN_BLOCK_COLLISION_Y,
     ObservationStamp,
     VisualAirEvidence,
     WorldKnowledge,
@@ -14,10 +16,13 @@ from mc2p.motion_nav.world_model import (
 
 
 _AIR_IDS = frozenset({"minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
+# The client synthesizes AIR_QUERY-only entries without reading block state.
+_BLOCK_STATE_SOURCES = frozenset({"body_contact", "current_target", "surface_depth"})
 _VISUALLY_HIDDEN_CONTACT_IDS = frozenset({
     "minecraft:barrier", "minecraft:light", "minecraft:structure_void",
 })
 _MAX_SHARED_GEOMETRIES = 4096
+_EXTENT_EPSILON = 1.0e-9
 
 
 def _geometry(block: ObservedBlockV3) -> BlockGeometry:
@@ -36,6 +41,17 @@ def _geometry(block: ObservedBlockV3) -> BlockGeometry:
         )
         for box in collision.boxes
     )
+    # Vanilla shapes stay inside their owner column and below owner_y + 1.5.
+    # A transient shape outside that extent (a block moved by a piston) is a
+    # real obstacle the model cannot represent: avoid it, do not fail the frame.
+    if any(
+        box.min_x < -_EXTENT_EPSILON or box.max_x > 1.0 + _EXTENT_EPSILON
+        or box.min_z < -_EXTENT_EPSILON or box.max_z > 1.0 + _EXTENT_EPSILON
+        or box.min_y < MIN_BLOCK_COLLISION_Y - _EXTENT_EPSILON
+        or box.max_y > MAX_BLOCK_COLLISION_Y + _EXTENT_EPSILON
+        for box in boxes
+    ):
+        return BlockGeometry.unsupported(block.block_id, fluid=fluid)
     return BlockGeometry(block.block_id, "boxes", boxes, fluid)
 
 
@@ -49,6 +65,7 @@ def apply_observed_blocks(
     blocks: tuple[ObservedBlockV3, ...],
     shared_geometries: dict[tuple[object, ...], BlockGeometry] | None = None,
     air_query_results: tuple[AirQueryResultV3, ...] = (),
+    visible_air_cells: VisibleAirCellsV3 | None = None,
 ) -> tuple[tuple[int, int, int], ...]:
     """Apply explicit block or air evidence; absence never means air."""
     if type(world) is not WorldKnowledge or type(stamp) is not ObservationStamp:
@@ -74,10 +91,21 @@ def apply_observed_blocks(
     requested_air = tuple(
         block.position for block in blocks if block.block_id in _AIR_IDS
     )
+    if visible_air_cells is not None:
+        if type(visible_air_cells) is not VisibleAirCellsV3:
+            raise ContractViolation("observed block adapter requires typed compact air")
+        strong_positions = {block.position for block in blocks}
+        origin = visible_air_cells.origin
+        compact_air = tuple(tuple(origin[axis] + offset[axis] for axis in range(3))
+                            for offset in visible_air_cells.offsets)
+        requested_air += tuple(position for position in compact_air if position not in strong_positions)
     changed = set()
     solids = {}
+    state_air = set()
     for block in blocks:
         if block.block_id in _AIR_IDS:
+            if not _BLOCK_STATE_SOURCES.isdisjoint(block.sources):
+                state_air.add(block.position)
             continue
         key = _geometry_key(block)
         geometry = None if shared_geometries is None else shared_geometries.get(key)
@@ -98,13 +126,15 @@ def apply_observed_blocks(
         air = tuple(
             position for position in requested_air
             if (
-                before.cell(position).knowledge is not CellKnowledge.BLOCK
+                position not in solids
+                and (before.cell(position).knowledge is not CellKnowledge.BLOCK
                 or (
                     before.cell(position).block is not None
-                    and before.cell(position).block.collision_kind == "full_cube"
                     and before.cell(position).block.material_key
                     not in _VISUALLY_HIDDEN_CONTACT_IDS
-                )
+                    and (position in state_air
+                         or before.cell(position).block.collision_kind == "full_cube")
+                ))
             )
         )
         for position in air:

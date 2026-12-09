@@ -1,7 +1,8 @@
 """Control-thread admission boundary for B04 background route candidates."""
 from __future__ import annotations
 
-from mc2p.motion_nav.actions.registry import action_spec
+from mc2p.motion_nav.actions.registry import ACTION_REGISTRY, action_spec
+from mc2p.motion_nav.actions.contracts import DependencyValidation, EdgeToSegmentContext
 from mc2p.motion_nav.landing_evidence import direct_drop_visual_evidence_sufficient
 
 from dataclasses import dataclass, replace
@@ -12,16 +13,25 @@ import math
 
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.action_route import (
-    ActionRoute, ControlledDropSegment, JumpGapSegment, JumpUpSegment,
-    StepSegment, WalkSegment, canonical_surface_node_path,
+    ActionRoute, WalkSegment, canonical_surface_node_path,
 )
 from mc2p.motion_nav.async_work import AsyncWorkIdentity
-from mc2p.motion_nav.fixed_route import FixedRoute, FixedRouteConfig, RoutePoint
+from mc2p.motion_nav.route_docking import (
+    ForwardEntrySelection, RouteEntryDecision, RouteEntryKind, accept_relaxed_entry, dock_route_entry,
+    ordinary_ground_strict_entry_distances, relaxed_entry_profiles, select_forward_ground_entry,
+)
+from mc2p.motion_nav.body_state import BODY_STATE_DECLARATIONS, classify_body_state
+from mc2p.motion_nav.fixed_route import (
+    FixedRoute, FixedRouteConfig, FixedRouteController, RiskTieredTrackingConfig, RoutePoint,
+    DEFAULT_RISK_TIERED_TRACKING,
+)
 from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
-from mc2p.motion_nav.ground_modes import observed_ground_mode
+from mc2p.motion_nav.ground_modes import (
+    GroundModeProfiles, item_use_allows_sprint, observed_ground_mode,
+)
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
+from mc2p.motion_nav.ground_navigation import observed_subblock_start_support
 from mc2p.motion_nav.ground_route_execution import GroundCompletionRegion, GroundRouteExecutionContract
-from mc2p.motion_nav.jump_up import JumpUpEdge
 from mc2p.motion_nav.landing_edge_probe import (
     LandingEdgeProbe,
 )
@@ -30,14 +40,8 @@ from mc2p.motion_nav.movement_transition import (
     GoalState, GoalSupport, MovementMode, ResourceState,
 )
 from mc2p.motion_nav.movement_transition import MovementTransition
-from mc2p.motion_nav.motion_candidate import (
-    MotionCandidateAdmission, MotionCandidateAdmitter, MotionCandidateContext,
-    MotionCandidateStatus,
-    VerifiedMotionCandidate,
-)
-from mc2p.motion_nav.motion_solver import (
-    MotionSolveKind, VerifiedMotionResult,
-)
+from mc2p.motion_nav.motion_candidate import MotionCandidateAdmission, MotionCandidateAdmitter, MotionCandidateContext, MotionCandidateStatus, VerifiedMotionCandidate
+from mc2p.motion_nav.motion_solver import VerifiedMotionResult
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from mc2p.motion_nav.motion_risk import MOVEMENT_DAMAGE_BUDGET_RESOURCE
 from mc2p.motion_nav.online_motion import InputApplicationLedger, StateAnchor
@@ -62,31 +66,75 @@ from mc2p.motion_nav.route_validation import (
     WalkValidationRecipe,
     RouteProgressEvidence,
     RouteValidationBudget,
-    ground_profile_allows_dependency_blocks,
-    replay_walk_validation_recipe,
+    ground_profile_allows_walk_clearance,
+    replay_walk_validation_recipe, query_surface_walk_edge,
 )
 from mc2p.motion_nav.known_map_planner import (
-    PlanningRequest, SurfacePlanningRequest,
-    PlanningStatus, RouteCandidate, WalkEdge, WalkNode, WalkNodeId,
+    SurfacePlanningRequest,
+    WalkNodeId,
     SurfacePlanningStatus, SurfaceRouteCandidate, SurfaceWalkEdge,
     SurfaceControlledDropEdge, SurfaceJumpGapEdge, SurfaceJumpUpEdge,
+    seconds_to_planning_ticks,
 )
 from mc2p.motion_nav.step_transition import StepEdge
-from mc2p.motion_nav.support_surfaces import (
-    SupportSurface,
-    SurfaceNodeId,
-    query_standable_connection,
-    query_support_surfaces,
-    standable_point_in_region,
-    standable_region_in_goal,
-)
+from mc2p.motion_nav.support_surfaces import StandablePointResult, SupportSurface, SurfaceNodeId, query_standable_connection, query_support_surfaces, standable_point_in_region, standable_region_in_goal
+from mc2p.motion_nav.thin_snow import thin_snow_foundations_along, thin_snow_ground_view
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
 from mc2p.motion_nav.segment_entry import (
-    SegmentEntryWindow, body_fits_segment_entry,
+    STEP_ENTRY_BACKWARD_OFFSET_BLOCKS, SegmentEntryWindow, body_fits_segment_entry,
 )
-from mc2p.motion_nav.world_model import (
-    Aabb, BlockPos, CellKnowledge, WorldQueryCache, WorldView,
-)
+from mc2p.motion_nav.world_model import Aabb, BlockPos, CellKnowledge, WorldQueryCache, WorldView
+from mc2p.motion_nav.world_snapshot import DependencyStatus
+
+
+def _admission_proof_owner_id(route_id: str) -> str:
+    return f"{route_id}/validation/admission-proof"
+
+
+class _GoalRegionQueries:
+    """Facts and exact terminal connections owned by one admission only."""
+
+    def __init__(self, world: WorldView, profile: GroundMotionProfile | None = None,
+                 *, ground_connections=None, query_cache: WorldQueryCache | None = None) -> None:
+        self.cache = WorldQueryCache(world) if query_cache is None else query_cache
+        self.profile = profile
+        self._connections = {
+            (end, end.position, start.position): StandablePointResult(
+                QueryStatus.FEASIBLE, end.position, deps)
+            for (start, end, _), deps in (ground_connections or {}).items()
+        }
+
+    def connection(self, surface: SupportSurface, position, incoming):
+        # The world is fixed by this object; dimensions remain the connection
+        # query defaults (.6, 1.8), with no observed-start support override.
+        # Keep the complete surface, including its dependency ordering.
+        self.cache.validate_for(self.cache.world)
+        key = (surface, position, incoming)
+        result = self._connections.get(key)
+        if result is None:
+            result = query_standable_connection(
+                self.cache.world, surface, position, incoming,
+                query_cache=self.cache, ground_profile=self.profile, allow_thin_snow=True,
+            )
+            self._connections[key] = result
+        return result
+
+
+def _body_meets_action_entry(route: ActiveRoute, frame: NavigationFrame) -> bool:
+    mode = observed_ground_mode(frame.body)
+    if mode is None:
+        return False
+    first = route.action_route.actions[0]
+    window, entry = action_spec(first).route_entry_window(first)
+    if window is not None:
+        return body_fits_segment_entry(window, frame.body, mode)
+    if entry is None:
+        return False
+    speed = math.hypot(frame.body.velocity_blocks_per_second[0],
+                       frame.body.velocity_blocks_per_second[2])
+    return (mode is entry.mode and frame.body.pose == entry.pose
+        and entry.minimum_speed_blocks_per_second <= speed + 1.e-12
+        and speed <= entry.maximum_speed_blocks_per_second + 1.e-12)
 
 
 class AdmissionStatus(StrEnum):
@@ -99,13 +147,7 @@ class AdmissionStatus(StrEnum):
 def _action_route_length(route: ActionRoute) -> float:
     total = 0.
     for action in route.actions:
-        if type(action) is WalkSegment:
-            points = action.fixed_route.points
-            total += sum(math.dist((a.x,a.y,a.z), (b.x,b.y,b.z)) for a,b in zip(points, points[1:]))
-        elif type(action) is JumpUpSegment:
-            total += math.dist(action.edge.start, action.edge.end)
-        else:
-            total += math.dist(action.start_surface.position, action.end_surface.position)
+        total += ACTION_REGISTRY.for_type(type(action)).segment_path_length(action)
     return total
 
 
@@ -133,78 +175,6 @@ class AdmissionReason(StrEnum):
     CANDIDATE_ADMITTED = "candidate_admitted"
 
 
-class LocalDirectAdmissionPhase(StrEnum):
-    REQUEST = "request"
-    BODY_SURFACE = "body_surface"
-    SURFACE_IDENTITY = "surface_identity"
-    GOAL_SELECTION = "goal_selection"
-    EXACT_CONNECTION = "exact_connection"
-    MATERIAL_CAPABILITY = "material_capability"
-    ROUTE_BUILD = "route_build"
-
-
-@dataclass(frozen=True, slots=True)
-class LocalDirectAdmissionEvidence:
-    """Bounded facts from one local-direct admission attempt."""
-
-    request_id: str
-    goal_revision: int
-    start: SurfaceNodeId
-    goal: SurfaceNodeId
-    goal_region: Aabb | None
-    body_position: tuple[float, float, float]
-    phase: LocalDirectAdmissionPhase
-    phase_query_status: QueryStatus | None
-    final_status: AdmissionStatus
-    final_reason: AdmissionReason
-    body_surface_node: SurfaceNodeId | None = None
-    selected_position: tuple[float, float, float] | None = None
-    selector_status: QueryStatus | None = None
-    exact_status: QueryStatus | None = None
-    missing_count: int = 0
-    exact_dependency_count: int = 0
-
-    def __post_init__(self) -> None:
-        if type(self.request_id) is not str or not self.request_id:
-            raise ContractViolation("local admission evidence request is invalid")
-        if type(self.goal_revision) is not int or self.goal_revision < 0:
-            raise ContractViolation("local admission evidence revision is invalid")
-        if (type(self.start) is not SurfaceNodeId
-                or type(self.goal) is not SurfaceNodeId
-                or (self.goal_region is not None
-                    and type(self.goal_region) is not Aabb)):
-            raise ContractViolation("local admission evidence goal is invalid")
-        for position, name in (
-            (self.body_position, "body position"),
-            (self.selected_position, "selected position"),
-        ):
-            if position is None:
-                continue
-            if (type(position) is not tuple or len(position) != 3
-                    or any(type(value) not in (int, float)
-                           or not math.isfinite(float(value))
-                           for value in position)):
-                raise ContractViolation(
-                    f"local admission evidence {name} is invalid"
-                )
-        if (type(self.phase) is not LocalDirectAdmissionPhase
-                or (self.phase_query_status is not None
-                    and type(self.phase_query_status) is not QueryStatus)
-                or type(self.final_status) is not AdmissionStatus
-                or type(self.final_reason) is not AdmissionReason
-                or (self.body_surface_node is not None
-                    and type(self.body_surface_node) is not SurfaceNodeId)
-                or (self.selector_status is not None
-                    and type(self.selector_status) is not QueryStatus)
-                or (self.exact_status is not None
-                    and type(self.exact_status) is not QueryStatus)):
-            raise ContractViolation("local admission evidence types are invalid")
-        if (type(self.missing_count) is not int or self.missing_count < 0
-                or type(self.exact_dependency_count) is not int
-                or self.exact_dependency_count < 0):
-            raise ContractViolation("local admission evidence counts are invalid")
-
-
 @dataclass(frozen=True, slots=True)
 class ExecutableCorridor:
     node_ids: tuple[WalkNodeId | SurfaceNodeId, ...]
@@ -224,6 +194,11 @@ def _surface_identity(surface: SupportSurface) -> tuple[int, int, int, int]:
         node.vertical_band,
         node.surface_index,
     )
+
+
+def _uses_strict_action_dependencies(action: object) -> bool:
+    return (action_spec(action).dependency_validation is DependencyValidation.STRICT_ACTION
+            or getattr(action, "traversal_plan", None) is not None)
 
 
 def _validate_completion_surface(
@@ -289,6 +264,10 @@ class ActiveRoute:
     planning_generation: int = 0
     work_identity: AsyncWorkIdentity | None = None
     validation_plan: ActiveRouteValidationPlan | None = None
+    refinement_source: SurfaceRouteCandidate | None = None
+    refinement_cursor: int = 0
+    refinement_parent_id: str | None = None
+    admission_observation_sequence_id: int | None = None
 
     def __post_init__(self) -> None:
         if (self.validation_plan is not None
@@ -301,18 +280,24 @@ class ActiveRoute:
                for owner in self.validation_plan.owners):
             raise ContractViolation("validation owner action is outside active route")
         for action_index, action in enumerate(self.action_route.actions):
-            owner_refs = tuple(
-                owner.owner_id for owner in self.validation_plan.owners
+            action_owners = tuple(
+                owner for owner in self.validation_plan.owners
                 if owner.action_index == action_index
             )
             covered = {
                 position
-                for owner_ref in owner_refs
+                for owner in action_owners
                 for position in self.validation_plan.dependencies_for_owner(
-                    owner_ref
+                    owner.owner_id
                 )
             }
-            if covered != set(action.dependencies):
+            expected = set(action.dependencies)
+            for owner in action_owners:
+                if owner.kind is DependencyOwnerKind.COMPLETION_REGION:
+                    region = self.validation_plan.recipe(owner.recipe_ref).standable_region
+                    assert region is not None
+                    expected.update(region.expected_region.dependencies)
+            if covered != expected:
                 raise ContractViolation(
                     "validation owners do not exactly cover action dependencies"
                 )
@@ -335,7 +320,7 @@ class ActiveRoute:
             if not 0 <= action_plan.action_index < action_count:
                 raise ContractViolation("validation action plan is outside active route")
             action = self.action_route.actions[action_plan.action_index]
-            if (type(action) is not WalkSegment
+            if (not action_spec(action).owns_segmented_validation_plan
                     or action.fixed_route.route_id != action_plan.fixed_route_id):
                 raise ContractViolation("validation action plan differs from active route")
             points = action.fixed_route.points
@@ -406,7 +391,7 @@ class ActiveRoute:
                     )
             if owner.fixed_route_id is None:
                 continue
-            if (type(action) is not WalkSegment
+            if (not action_spec(action).owns_segmented_validation_plan
                     or action.fixed_route.route_id != owner.fixed_route_id):
                 raise ContractViolation("validation owner fixed route differs")
         if (self.validation_plan.initial_connection is not None
@@ -428,7 +413,7 @@ class ActiveRoute:
                         "initial connection requires a standable recipe"
                     )
                 action = self.action_route.actions[owner.action_index]
-                if type(action) is not WalkSegment or len(
+                if not action_spec(action).owns_segmented_validation_plan or len(
                         action.fixed_route.points) < 2:
                     raise ContractViolation(
                         "initial connection lacks fixed route points"
@@ -442,6 +427,13 @@ class ActiveRoute:
                     raise ContractViolation(
                         "initial connection recipe differs from fixed route"
                     )
+
+    @property
+    def dependencies(self) -> tuple[BlockPos, ...]:
+        """All admitted dependencies, including the terminal completion proof."""
+        if self.validation_plan is not None:
+            return tuple(item.position for item in self.validation_plan.dependency_provenance)
+        return tuple(sorted(set(self.connection_dependencies) | set(self.action_route.dependencies)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +478,8 @@ class _ExactTerminalExecutionDependencies:
 class _ForwardGroundEntry:
     length_blocks: float
     proof: _StandableQueryProof
+    path_index: int = 1
+    connection_transition: MovementTransition | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,7 +523,6 @@ class AdmissionResult:
     reason: AdmissionReason
     route: ActiveRoute | None = None
     missing_cells: tuple[BlockPos, ...] = ()
-    local_direct_evidence: LocalDirectAdmissionEvidence | None = None
 
     def __post_init__(self) -> None:
         if type(self.status) is not AdmissionStatus \
@@ -538,14 +531,7 @@ class AdmissionResult:
         if (type(self.missing_cells) is not tuple
                 or self.missing_cells != tuple(sorted(set(self.missing_cells)))):
             raise ContractViolation("route admission missing cells must be sorted and unique")
-        if (self.local_direct_evidence is not None
-                and (type(self.local_direct_evidence)
-                     is not LocalDirectAdmissionEvidence
-                     or self.local_direct_evidence.final_status is not self.status
-                     or self.local_direct_evidence.final_reason is not self.reason)):
-            raise ContractViolation(
-                "local admission evidence differs from admission result"
-            )
+
 
 
 class CorridorStatus(StrEnum):
@@ -563,12 +549,20 @@ class CorridorUpdate:
 class RouteAdmitter:
     """Validate a bounded prefix before a background candidate becomes active."""
 
-    def __init__(self, *, maximum_corridor_blocks: float = 8.0) -> None:
+    def __init__(self, *, maximum_corridor_blocks: float = 8.0,
+                 risk_tiered_tracking: RiskTieredTrackingConfig = DEFAULT_RISK_TIERED_TRACKING,
+                 rolling_ground: bool = False) -> None:
         if (type(maximum_corridor_blocks) not in (int,float)
                 or not math.isfinite(float(maximum_corridor_blocks))
                 or maximum_corridor_blocks<=0):
             raise ContractViolation("corridor length must be positive and finite")
         self.maximum_corridor_blocks=float(maximum_corridor_blocks)
+        if type(risk_tiered_tracking) is not RiskTieredTrackingConfig:
+            raise ContractViolation("risk-tiered tracking configuration must be typed")
+        self.risk_tiered_tracking = risk_tiered_tracking
+        if type(rolling_ground) is not bool:
+            raise ContractViolation("rolling ground configuration must be bool")
+        self.rolling_ground = rolling_ground
         self._motion_admitter = MotionCandidateAdmitter()
 
     @staticmethod
@@ -591,7 +585,7 @@ class RouteAdmitter:
     @staticmethod
     def _surface_for_local_body(
         request: SurfacePlanningRequest,
-        frame: NavigationFrame,
+        frame: NavigationFrame, *, query_cache: WorldQueryCache | None = None,
     ) -> tuple[
         QueryStatus,
         SupportSurface | None,
@@ -606,6 +600,7 @@ class RouteAdmitter:
             start.column_z,
             y - 1.0,
             y + 1.0,
+            allow_thin_snow=True, query_cache=query_cache,
         )
         if result.status is not QueryStatus.FEASIBLE:
             return (
@@ -618,7 +613,10 @@ class RouteAdmitter:
         surface = next((
             item for item in result.surfaces
             if item.node_id == start
-            and abs(item.position[1] - body.min_y) <= .1 + 1.0e-9
+            and (abs(item.position[1] - body.min_y) <= .1 + 1.0e-9
+                 or any(source.minimum_feet_y - 1.e-9 <= body.min_y
+                        <= source.nominal_feet_y + 1.e-9
+                        for source in item.thin_snow_foundations))
             and min(body.max_x, item.region.max_x)
                 > max(body.min_x, item.region.min_x) + 1.0e-9
             and min(body.max_z, item.region.max_z)
@@ -633,106 +631,48 @@ class RouteAdmitter:
         )
 
     @staticmethod
-    def _local_result(
-        request: SurfacePlanningRequest,
-        frame: NavigationFrame,
-        phase: LocalDirectAdmissionPhase,
-        status: AdmissionStatus,
-        reason: AdmissionReason,
-        *,
-        phase_query_status: QueryStatus | None = None,
-        route: ActiveRoute | None = None,
-        missing_cells: tuple[BlockPos, ...] = (),
-        body_surface_node: SurfaceNodeId | None = None,
-        selected_position: tuple[float, float, float] | None = None,
-        selector_status: QueryStatus | None = None,
-        exact_status: QueryStatus | None = None,
-        exact_dependency_count: int = 0,
-    ) -> AdmissionResult:
-        goal_state = request.goal_state
-        evidence = LocalDirectAdmissionEvidence(
-            request.request_id,
-            request.goal_revision,
-            request.start,
-            request.goal,
-            None if goal_state is None else goal_state.region,
-            frame.body.position,
-            phase,
-            phase_query_status,
-            status,
-            reason,
-            body_surface_node,
-            selected_position,
-            selector_status,
-            exact_status,
-            len(missing_cells),
-            exact_dependency_count,
-        )
-        return AdmissionResult(
-            status,
-            reason,
-            route,
-            missing_cells,
-            evidence,
-        )
-
-    @staticmethod
-    def _local_rejection(
-        request: SurfacePlanningRequest,
-        frame: NavigationFrame,
-        phase: LocalDirectAdmissionPhase,
-        status: QueryStatus,
-        *,
-        missing_cells: tuple[BlockPos, ...] = (),
-        body_surface_node: SurfaceNodeId | None = None,
-        selected_position: tuple[float, float, float] | None = None,
-        selector_status: QueryStatus | None = None,
-        exact_status: QueryStatus | None = None,
-        exact_dependency_count: int = 0,
-    ) -> AdmissionResult:
-        reason = {
-            QueryStatus.NEEDS_INFORMATION:
-                AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION,
-            QueryStatus.BLOCKED:
-                AdmissionReason.CURRENT_BODY_CANNOT_CONNECT,
-            QueryStatus.UNSUPPORTED:
-                AdmissionReason.ROUTE_CAPABILITIES_CHANGED,
-        }.get(status)
-        if reason is None:
-            raise ContractViolation("local direct rejection requires failed query")
-        return RouteAdmitter._local_result(
-            request,
-            frame,
-            phase,
-            AdmissionStatus.REJECTED,
-            reason,
-            phase_query_status=status,
-            missing_cells=missing_cells,
-            body_surface_node=body_surface_node,
-            selected_position=selected_position,
-            selector_status=selector_status,
-            exact_status=exact_status,
-            exact_dependency_count=exact_dependency_count,
-        )
-
-    @staticmethod
     def _goal_completion(world: WorldView, surface: SupportSurface, goal: GoalState,
-                         profile: GroundMotionProfile | None, incoming):
+                         profile: GroundMotionProfile | None, incoming,
+                         queries: _GoalRegionQueries | None = None, *, required_point=None):
+        if queries is None:
+            queries = _GoalRegionQueries(world, profile)
         selected = standable_region_in_goal(
             world, surface, goal.region, connection_from=incoming,
-            allowed_materials=(
-                None if profile is None else profile.support_materials
-            ),
+            query_cache=queries.cache,
+            ground_profile=profile,
         )
+        if (selected.status is QueryStatus.NEEDS_INFORMATION
+                or (required_point is not None and selected.completion_region is not None
+                    and not selected.completion_region.contains(required_point))):
+            region, face = goal.region, surface.region
+            y = surface.position[1]
+            foundations = thin_snow_foundations_along(
+                world, (max(region.min_x, face.min_x), y, max(region.min_z, face.min_z)),
+                (min(region.max_x, face.max_x), y, min(region.max_z, face.max_z)),
+            )
+            if foundations:
+                projected = thin_snow_ground_view(world, foundations)
+                selected = standable_region_in_goal(
+                    projected, surface, goal.region, connection_from=incoming,
+                    ground_profile=profile,
+                )
+                dependencies = set(selected.dependencies)
+                dependencies.update(source.snow_cell for source in foundations
+                                    if source.floor_cell in dependencies)
+                completion = selected.completion_region
+                if completion is not None:
+                    exact = set(completion.dependencies)
+                    exact.update(source.snow_cell for source in foundations
+                                 if source.floor_cell in exact)
+                    completion = replace(completion, dependencies=tuple(sorted(exact)))
+                selected = replace(selected, completion_region=completion,
+                                   dependencies=tuple(sorted(dependencies)))
         completion = selected.completion_region
         if (selected.status is QueryStatus.FEASIBLE
                 and completion is not None
                 and completion.contains(surface.position)
-                and query_standable_connection(
-                    world,
-                    surface,
-                    completion.reference_point,
-                    incoming,
+                and queries.connection(
+                    surface, completion.reference_point, incoming,
                 ).status is not QueryStatus.FEASIBLE):
             # Keep the already-proved surface endpoint only when the newly
             # selected terminal would require an unsafe diagonal tail.
@@ -745,8 +685,8 @@ class RouteAdmitter:
             )
         return selected
 
-    @staticmethod
     def _direct_walk_result(
+        self,
         request: SurfacePlanningRequest,
         frame: NavigationFrame,
         *,
@@ -759,116 +699,88 @@ class RouteAdmitter:
         node_ids: tuple[SurfaceNodeId, ...],
         completion_region: GroundCompletionRegion,
         observed_start_minimum_support: float | None = None,
+        walk_profile=None,
+        sprint_profile=None,
+        sprint_endpoint: SupportSurface | None = None,
+        sprint_position: tuple[float, float, float] | None = None,
+        sprint_dependencies: tuple[BlockPos, ...] = (),
     ) -> AdmissionResult:
         route_id = f"{request.request_id}-{route_suffix}"
-        contract = GroundRouteExecutionContract.for_completion(completion_region, dependencies,
-                                                               ground_profile.profile_id)
-        fixed_route = FixedRoute(route_id, (
-            RoutePoint(*frame.body.position),
-            RoutePoint(*endpoint),
-        ), contract)
         length = math.dist(frame.body.position, endpoint)
         if length <= 1.0e-9:
-            return AdmissionResult(
-                AdmissionStatus.REJECTED,
-                AdmissionReason.CANDIDATE_HAS_NO_ACTIONS,
-            )
-        proof = _StandableQueryProof(
-            StandableConnectionQueryArgs(
-                endpoint_surface,
-                endpoint,
-                frame.body.position,
-                .6,
-                1.8,
-                observed_start_minimum_support,
-            ),
-            dependencies,
-        )
-        context = _DirectWalkProofContext(
-            request.world_session,
-            route_id,
-            0,
-            fixed_route.route_id,
-            frame.body.position,
-            endpoint,
-            ground_profile,
-            capability_identity,
-            proof,
-        )
-        recipe = RouteAdmitter._direct_walk_recipe(
-            context, f"{route_id}/validation/recipe/001",
-        )
-        owner = DependencyOwner(
-            f"{route_id}/validation/owner/001",
-            DependencyOwnerKind.WALK_LEG,
-            0,
-            fixed_route.route_id,
-            recipe.recipe_id,
-        )
-        leg = WalkLegValidationBinding(
-            owner.owner_id,
-            recipe.recipe_id,
-            0,
-            1,
-            0.0,
-            length,
-        )
-        region_recipe = (WalkValidationRecipe(f'{route_id}/validation/recipe/002',
-            WalkValidationQueryKind.STANDABLE_REGION, None, None, ground_profile,
-            capability_identity, completion_region.dependencies,
-            StandableRegionQueryArgs(endpoint_surface, request.goal_state.region,
-                frame.body.position, completion_region)) if completion_region.dependencies else None)
-        region_owner = (DependencyOwner(f'{route_id}/validation/owner/002',
-            DependencyOwnerKind.COMPLETION_REGION, 0, fixed_route.route_id, region_recipe.recipe_id)
-            if region_recipe is not None else None)
-        plan = ActiveRouteValidationPlan(
-            (WalkActionValidationPlan(
-                0, fixed_route.route_id, (leg,),
-            ),),
-            (recipe,) if region_recipe is None else (recipe, region_recipe),
-            (owner,) if region_owner is None else (owner, region_owner),
-            None,
-            tuple(
-                DependencyProvenance(position, tuple(sorted(
-                    ((owner.owner_id,) if position in dependencies else ())
-                    + ((region_owner.owner_id,) if region_owner is not None
-                       and position in completion_region.dependencies else ()))))
-                for position in contract.dependencies
-            ),
-        )
-        action_route = ActionRoute(
-            route_id,
-            (WalkSegment(
-                fixed_route,
-                node_ids,
-                contract.dependencies,
-            ),),
-            request.goal_state,
-            request.initial_resources,
-        )
-        route = ActiveRoute(
-            route_id,
-            1,
-            request.request_id,
-            request.goal_id,
-            request.goal_revision,
-            request.world_session,
-            fixed_route,
-            length,
-            0.0,
-            (),
-            ExecutableCorridor(
-                node_ids,
-                contract.dependencies,
-                length,
-                request.goal,
-            ),
-            action_route,
-            request.goal_state,
-            request.sequence,
-            request.work_identity,
-            plan,
-        )
+            return AdmissionResult(AdmissionStatus.REJECTED,
+                                   AdmissionReason.CANDIDATE_HAS_NO_ACTIONS)
+        # Each leg keeps the same replayable connection query and material
+        # capability as its actual mode. The terminal region belongs to Walk.
+        legs = [(endpoint_surface, endpoint, ground_profile, walk_profile, dependencies)]
+        if sprint_profile is not None:
+            assert sprint_endpoint is not None and sprint_position is not None
+            legs.insert(0, (sprint_endpoint, sprint_position,
+                            sprint_profile.motion, sprint_profile, sprint_dependencies))
+        actions, recipes, owners, action_plans = [], [], [], []
+        start = frame.body.position
+        start_node = node_ids[0]
+        for index, (surface, position, profile, mode_profile, leg_dependencies) in enumerate(legs):
+            terminal = index == len(legs)-1
+            fixed_id = route_id if len(legs) == 1 else f'{route_id}/ground/{index}'
+            contract = (GroundRouteExecutionContract.for_completion(
+                completion_region, leg_dependencies, profile.profile_id) if terminal
+                else GroundRouteExecutionContract(leg_dependencies, profile.profile_id))
+            fixed = FixedRoute(fixed_id, (RoutePoint(*start), RoutePoint(*position)),
+                contract if terminal else None,
+                sprint_entry_inertia=(index == 0
+                    and (mode_profile is None or mode_profile.mode is MovementMode.WALK)
+                    and observed_ground_mode(frame.body) is MovementMode.SPRINT))
+            leg_length = math.dist(start, position)
+            proof = _StandableQueryProof(StandableConnectionQueryArgs(
+                surface, position, start, .6, 1.8,
+                observed_start_minimum_support if index == 0 else None), leg_dependencies)
+            context = _DirectWalkProofContext(request.world_session, route_id, index,
+                fixed_id, start, position, profile,
+                GroundCapabilityIdentity.from_profile(profile), proof)
+            recipe = self._direct_walk_recipe(context,
+                f'{route_id}/validation/recipe/{index+1:03}')
+            owner = DependencyOwner(f'{route_id}/validation/owner/{index+1:03}',
+                DependencyOwnerKind.WALK_LEG, index, fixed_id, recipe.recipe_id)
+            recipes.append(recipe)
+            owners.append(owner)
+            action_plans.append(WalkActionValidationPlan(index, fixed_id,
+                (WalkLegValidationBinding(owner.owner_id, recipe.recipe_id,
+                    0, 1, 0., leg_length),)))
+            transition = None
+            if mode_profile is not None:
+                from mc2p.motion_nav.known_map_planner import _walk_transition
+                transition = _walk_transition(profile,
+                    leg_length/profile.maximum_speed_blocks_per_second,
+                    contract.dependencies, mode_profile=mode_profile)
+            actions.append(WalkSegment(fixed,
+                canonical_surface_node_path((start_node, surface.node_id)),
+                contract.dependencies, transition))
+            start, start_node = position, surface.node_id
+        if completion_region.dependencies:
+            region_recipe = WalkValidationRecipe(
+                f'{route_id}/validation/recipe/{len(legs)+1:03}',
+                WalkValidationQueryKind.STANDABLE_REGION, None, None, ground_profile,
+                capability_identity, completion_region.dependencies,
+                StandableRegionQueryArgs(endpoint_surface, request.goal_state.region,
+                    frame.body.position, completion_region))
+            recipes.append(region_recipe)
+            owners.append(DependencyOwner(f'{route_id}/validation/owner/{len(legs)+1:03}',
+                DependencyOwnerKind.COMPLETION_REGION, len(legs)-1,
+                actions[-1].fixed_route.route_id, region_recipe.recipe_id))
+        all_dependencies = tuple(sorted({position for recipe in recipes for position in recipe.dependencies}))
+        plan = ActiveRouteValidationPlan(tuple(action_plans), tuple(recipes), tuple(owners),
+            None, tuple(DependencyProvenance(position, tuple(sorted(
+                owner.owner_id for owner, recipe in zip(owners, recipes)
+                if position in recipe.dependencies))) for position in all_dependencies))
+        action_route = self._risk_tiered_action_routes(ActionRoute(
+            route_id, tuple(actions), request.goal_state, request.initial_resources))
+        route = ActiveRoute(route_id, 1, request.request_id, request.goal_id,
+            request.goal_revision, request.world_session,
+            action_route.actions[0].fixed_route if len(actions) == 1 else None,
+            length, 0., (), ExecutableCorridor(node_ids, all_dependencies, length, request.goal),
+            action_route, request.goal_state, request.sequence, request.work_identity, plan,
+            admission_observation_sequence_id=frame.body.sequence_id)
         return AdmissionResult(
             AdmissionStatus.ACCEPTED,
             AdmissionReason.CANDIDATE_ADMITTED,
@@ -882,8 +794,20 @@ class RouteAdmitter:
         *,
         ground_profile: GroundMotionProfile,
         capability_identity: GroundCapabilityIdentity,
+        ground_modes: GroundModeProfiles | None = None,
+        maximum_corridor_blocks: float | None = None,
+        observed_start_minimum_support: float | None = None,
+        allow_sprint: bool = True,
+        query_cache: WorldQueryCache | None = None,
     ) -> AdmissionResult:
-        """Try one bounded, ordinary same-height direct Walk."""
+        """Try one bounded same-height route, with a calibrated Walk brake tail."""
+        maximum = self.maximum_corridor_blocks
+        if maximum_corridor_blocks is not None:
+            if (type(maximum_corridor_blocks) not in (int, float)
+                    or not math.isfinite(maximum_corridor_blocks)
+                    or maximum_corridor_blocks <= 0):
+                raise ContractViolation("ground direct corridor maximum must be positive and finite")
+            maximum = float(maximum_corridor_blocks)
         if (type(request) is not SurfacePlanningRequest
                 or type(frame) is not NavigationFrame
                 or type(ground_profile) is not GroundMotionProfile
@@ -892,6 +816,10 @@ class RouteAdmitter:
             raise ContractViolation(
                 "ground direct admission requires typed request, frame, and profile"
             )
+        if query_cache is not None:
+            if type(query_cache) is not WorldQueryCache:
+                raise ContractViolation("ground direct query cache must be typed")
+            query_cache.validate_for(frame.world)
         if capability_identity != GroundCapabilityIdentity.from_profile(
                 ground_profile):
             return AdmissionResult(
@@ -904,10 +832,14 @@ class RouteAdmitter:
                 AdmissionReason.WORLD_SESSION_CHANGED,
             )
         goal = request.goal_state
+        same_support = request.start == request.goal
         if (goal is None
-                or not frame.body.is_on_ground
-                or frame.body.pose != "standing"
-                or observed_ground_mode(frame.body) is not MovementMode.WALK
+                or (not same_support and (
+                    not frame.body.is_on_ground
+                    or frame.body.pose != "standing"
+                    or observed_ground_mode(frame.body) not in (
+                        (MovementMode.WALK, MovementMode.SPRINT) if ground_modes is not None
+                        else (MovementMode.WALK,))))
                 or MovementMode.WALK not in goal.allowed_modes
                 or "standing" not in goal.allowed_poses):
             return AdmissionResult(
@@ -915,7 +847,7 @@ class RouteAdmitter:
                 AdmissionReason.CANDIDATE_BASIS_MISMATCH,
             )
         start_status, start_surface, _, start_missing = (
-            self._surface_for_local_body(request, frame)
+            self._surface_for_local_body(request, frame, query_cache=query_cache)
         )
         if start_status is QueryStatus.NEEDS_INFORMATION:
             return AdmissionResult(
@@ -935,6 +867,7 @@ class RouteAdmitter:
             request.goal.column_z,
             goal.region.min_y,
             goal.region.max_y,
+            allow_thin_snow=True, query_cache=query_cache,
         )
         if target_surfaces.status is QueryStatus.NEEDS_INFORMATION:
             return AdmissionResult(
@@ -959,7 +892,8 @@ class RouteAdmitter:
                 AdmissionReason.CANDIDATE_BASIS_MISMATCH,
             )
         selected = self._goal_completion(frame.world, target_surface, goal, ground_profile,
-                                         frame.body.position)
+                                         frame.body.position,
+                                         _GoalRegionQueries(frame.world, ground_profile, query_cache=query_cache))
         if selected.status is QueryStatus.NEEDS_INFORMATION:
             return AdmissionResult(
                 AdmissionStatus.NEEDS_INFORMATION,
@@ -967,13 +901,15 @@ class RouteAdmitter:
                 missing_cells=selected.missing_cells,
             )
         if selected.status is not QueryStatus.FEASIBLE:
-            return AdmissionResult(
-                AdmissionStatus.NOT_APPLICABLE,
-                AdmissionReason.GOAL_STANDING_POINT_UNAVAILABLE,
-            )
+            reason = AdmissionReason.GOAL_STANDING_POINT_UNAVAILABLE
+            if same_support:
+                reason = (AdmissionReason.ROUTE_CAPABILITIES_CHANGED
+                          if selected.status is QueryStatus.UNSUPPORTED
+                          else AdmissionReason.CURRENT_BODY_CANNOT_CONNECT)
+            return AdmissionResult(AdmissionStatus.NOT_APPLICABLE, reason)
         assert selected.position is not None
         if math.dist(frame.body.position, selected.position) \
-                > self.maximum_corridor_blocks + 1.0e-9:
+                > maximum + 1.0e-9:
             return AdmissionResult(
                 AdmissionStatus.NOT_APPLICABLE,
                 AdmissionReason.CANDIDATE_BASIS_MISMATCH,
@@ -983,6 +919,9 @@ class RouteAdmitter:
             target_surface,
             selected.position,
             frame.body.position,
+            observed_start_minimum_support=observed_start_minimum_support,
+            ground_profile=ground_profile,
+            allow_thin_snow=True, query_cache=query_cache,
         )
         if direct.status is QueryStatus.NEEDS_INFORMATION:
             return AdmissionResult(
@@ -993,14 +932,51 @@ class RouteAdmitter:
         if direct.status is not QueryStatus.FEASIBLE:
             return AdmissionResult(
                 AdmissionStatus.NOT_APPLICABLE,
-                AdmissionReason.CURRENT_BODY_CANNOT_CONNECT,
+                (AdmissionReason.ROUTE_CAPABILITIES_CHANGED
+                 if direct.status is QueryStatus.UNSUPPORTED
+                 else AdmissionReason.CURRENT_BODY_CANNOT_CONNECT),
             )
-        if not ground_profile_allows_dependency_blocks(
-                ground_profile, frame.world, direct.dependencies):
-            return AdmissionResult(
-                AdmissionStatus.NOT_APPLICABLE,
-                AdmissionReason.ROUTE_CAPABILITIES_CHANGED,
-            )
+        sprint_profile = sprint_endpoint = sprint_position = None
+        sprint_dependencies = ()
+        if ground_modes is not None and allow_sprint and item_use_allows_sprint(frame.body):
+            from mc2p.motion_nav.flat_sprint import (
+                SPRINT_CALIBRATED_INERTIAL_SPEED, SPRINT_ENTRY_SPEED_TOLERANCE,
+                SPRINT_SUBBLOCK_DESCENT_INERTIAL_SPEED,
+                sprint_braking_distance, sprint_is_profitable)
+            from mc2p.motion_nav.ground_modes import NavigationUrgency
+            from mc2p.motion_nav.physics_types import food_allows_sprint
+            body = frame.body
+            length = math.dist(body.position, selected.position)
+            speed = math.hypot(body.velocity_blocks_per_second[0], body.velocity_blocks_per_second[2])
+            sprint = replace(ground_modes.require(MovementMode.SPRINT),
+                             minimum_food_points=request.urgency.minimum_food_points)
+            braking_distance = sprint_braking_distance() * max(
+                1., speed / SPRINT_CALIBRATED_INERTIAL_SPEED)
+            if (request.urgency is not NavigationUrgency.UNHURRIED
+                    and food_allows_sprint(body.food_points)
+                    and body.food_points >= sprint.minimum_food_points
+                    and speed <= SPRINT_SUBBLOCK_DESCENT_INERTIAL_SPEED + SPRINT_ENTRY_SPEED_TOLERANCE
+                    and sprint_is_profitable(length, speed, walk_tail_blocks=braking_distance)
+                    and length > braking_distance
+                    and ground_profile_allows_walk_clearance(
+                        sprint.motion, frame.world, body.position, selected.position)):
+                fraction = (length-braking_distance)/length
+                position = tuple(a+(b-a)*fraction for a,b in zip(body.position,selected.position))
+                supports = query_support_surfaces(frame.world, math.floor(position[0]),
+                    math.floor(position[2]), position[1], position[1],
+                    allow_thin_snow=True, query_cache=query_cache)
+                surface = next((s for s in supports.surfaces
+                                if abs(s.position[1]-position[1]) <= 1.e-9), None)
+                if supports.status is QueryStatus.FEASIBLE and surface is not None:
+                    cache = WorldQueryCache(frame.world) if query_cache is None else query_cache
+                    head = query_standable_connection(frame.world, surface, position, body.position,
+                        observed_start_minimum_support=observed_start_minimum_support,
+                        query_cache=cache, ground_profile=sprint.motion, allow_thin_snow=True)
+                    tail = query_standable_connection(frame.world, target_surface, selected.position,
+                        position, query_cache=cache, ground_profile=ground_profile, allow_thin_snow=True)
+                    if head.status is QueryStatus.FEASIBLE and tail.status is QueryStatus.FEASIBLE:
+                        sprint_profile, sprint_endpoint, sprint_position = sprint, surface, position
+                        sprint_dependencies, direct = head.dependencies, tail
         return self._direct_walk_result(
             request,
             frame,
@@ -1010,162 +986,231 @@ class RouteAdmitter:
             ground_profile=ground_profile,
             capability_identity=capability_identity,
             route_suffix="direct",
-            node_ids=(request.start, request.goal),
+            node_ids=canonical_surface_node_path((request.start, request.goal)),
             completion_region=selected.completion_region,
+            observed_start_minimum_support=observed_start_minimum_support,
+            walk_profile=(ground_modes.require(MovementMode.WALK) if ground_modes else None),
+            sprint_profile=sprint_profile, sprint_endpoint=sprint_endpoint,
+            sprint_position=sprint_position,
+            sprint_dependencies=sprint_dependencies,
         )
 
-    def admit_local_direct(
-        self,
-        request: SurfacePlanningRequest,
-        frame: NavigationFrame,
-        *,
-        ground_profile: GroundMotionProfile,
-        capability_identity: GroundCapabilityIdentity,
-    ) -> AdmissionResult:
-        """Build one proved same-support direct Walk through admission."""
-        if (type(request) is not SurfacePlanningRequest
-                or type(frame) is not NavigationFrame
-                or type(ground_profile) is not GroundMotionProfile
-                or type(capability_identity)
-                    is not GroundCapabilityIdentity):
-            raise ContractViolation(
-                "local direct admission requires typed request, frame, and profile"
-            )
-        if capability_identity != GroundCapabilityIdentity.from_profile(
-                ground_profile):
-            return self._local_result(
-                request, frame, LocalDirectAdmissionPhase.REQUEST,
-                AdmissionStatus.REJECTED,
-                AdmissionReason.ROUTE_CAPABILITIES_CHANGED,
-            )
-        if request.world_session != frame.session.value:
-            return self._local_result(
-                request, frame, LocalDirectAdmissionPhase.REQUEST,
-                AdmissionStatus.REJECTED,
-                AdmissionReason.WORLD_SESSION_CHANGED,
-            )
-        if request.start != request.goal or request.goal_state is None:
-            return self._local_result(
-                request, frame, LocalDirectAdmissionPhase.REQUEST,
-                AdmissionStatus.REJECTED,
-                AdmissionReason.CANDIDATE_BASIS_MISMATCH,
-            )
-        status, surface, _, missing = self._surface_for_local_body(
-            request, frame,
-        )
-        if status is not QueryStatus.FEASIBLE:
-            return self._local_rejection(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.BODY_SURFACE,
-                status,
-                missing_cells=missing,
-            )
-        assert surface is not None
-        if surface.node_id != request.goal:
-            return self._local_result(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.SURFACE_IDENTITY,
-                AdmissionStatus.REJECTED,
-                AdmissionReason.CURRENT_BODY_CANNOT_CONNECT,
-                body_surface_node=surface.node_id,
-            )
-        goal = request.goal_state
-        selected = self._goal_completion(frame.world, surface, goal, ground_profile,
-                                         frame.body.position)
+    def admit_ground_polyline(
+        self, request, frame, proved_legs, *, ground_profile,
+        capability_identity, ground_modes=None, allow_sprint=True,
+    ):
+        """Admit consecutive exact connection proofs without graph docking."""
+        if not proved_legs:
+            return AdmissionResult(AdmissionStatus.NOT_APPLICABLE,
+                                   AdmissionReason.CANDIDATE_HAS_NO_ACTIONS)
+        if capability_identity != GroundCapabilityIdentity.from_profile(ground_profile):
+            return AdmissionResult(AdmissionStatus.REJECTED,
+                                   AdmissionReason.ROUTE_CAPABILITIES_CHANGED)
+        starts = (frame.body.position, *(point for _, point, _ in proved_legs[:-1]))
+        lengths = tuple(math.hypot(point[0] - start[0], point[2] - start[2])
+                        for start, (_, point, _) in zip(starts, proved_legs))
+        runs = []
+        straight_tolerance_blocks = .05
+        for index, (start, (_, point, _), length) in enumerate(zip(starts, proved_legs, lengths)):
+            sprint_leg = length > 1.e-9 and abs(point[1] - start[1]) <= .6 + 1.e-9
+            if sprint_leg and runs and runs[-1][1]:
+                first = runs[-1][0]
+                origin = starts[first]
+                previous = starts[index - 1]
+                forward = ((start[0] - previous[0]) * (point[0] - start[0])
+                           + (start[2] - previous[2]) * (point[2] - start[2]))
+                dx, dz = point[0] - origin[0], point[2] - origin[2]
+                chord = math.hypot(dx, dz)
+                # Check the whole candidate run so small bends cannot accumulate.
+                if (forward > 0 and chord > 1.e-9
+                        and all(abs((x - origin[0]) * dz - (z - origin[2]) * dx)
+                                <= straight_tolerance_blocks * chord
+                                for x, _, z in starts[first + 1:index + 1])):
+                    continue
+            runs.append((index, sprint_leg))
+        surface, endpoint, _ = proved_legs[-1]
+        incoming = starts[runs[-1][0]]
+        selected = self._goal_completion(frame.world, surface, request.goal_state,
+                                         ground_profile, incoming, required_point=endpoint)
         if selected.status is not QueryStatus.FEASIBLE:
-            return self._local_rejection(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.GOAL_SELECTION,
-                selected.status,
-                missing_cells=selected.missing_cells,
-                body_surface_node=surface.node_id,
-                selected_position=selected.position,
-                selector_status=selected.status,
-            )
-        assert selected.position is not None
-        endpoint = selected.position
-        observed_start_minimum = (
-            FixedRouteConfig().minimum_support_fraction
-            if frame.body.is_on_ground else None
-        )
-        direct = query_standable_connection(
-            frame.world,
-            surface,
-            endpoint,
-            frame.body.position,
-            observed_start_minimum_support=observed_start_minimum,
-        )
-        if direct.status is not QueryStatus.FEASIBLE:
-            return self._local_rejection(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.EXACT_CONNECTION,
-                direct.status,
-                missing_cells=direct.missing_cells,
-                body_surface_node=surface.node_id,
-                selected_position=endpoint,
-                selector_status=selected.status,
-                exact_status=direct.status,
-                exact_dependency_count=len(direct.dependencies),
-            )
-        if not ground_profile_allows_dependency_blocks(
-                ground_profile, frame.world, direct.dependencies):
-            return self._local_rejection(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.MATERIAL_CAPABILITY,
-                QueryStatus.UNSUPPORTED,
-                body_surface_node=surface.node_id,
-                selected_position=endpoint,
-                selector_status=selected.status,
-                exact_status=direct.status,
-                exact_dependency_count=len(direct.dependencies),
-            )
+            return AdmissionResult(
+                AdmissionStatus.NEEDS_INFORMATION if selected.missing_cells
+                else AdmissionStatus.NOT_APPLICABLE,
+                AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION if selected.missing_cells
+                else AdmissionReason.GOAL_STANDING_POINT_UNAVAILABLE,
+                missing_cells=selected.missing_cells)
+        completion = selected.completion_region
+        if completion is None or not completion.contains(endpoint):
+            return AdmissionResult(AdmissionStatus.NOT_APPLICABLE,
+                                   AdmissionReason.GOAL_STANDING_POINT_UNAVAILABLE)
+        completion = replace(completion, reference_point=endpoint)
+        walk = None if ground_modes is None else ground_modes.require(MovementMode.WALK)
+        if any(not ground_profile_allows_walk_clearance(ground_profile, frame.world, start, point)
+               for start, (_, point, _) in zip(starts, proved_legs)):
+            return AdmissionResult(AdmissionStatus.REJECTED,
+                                   AdmissionReason.ROUTE_CAPABILITIES_CHANGED)
+        sprint = None
+        if ground_modes is not None and allow_sprint and item_use_allows_sprint(frame.body):
+            from mc2p.motion_nav.flat_sprint import (
+                SPRINT_CALIBRATED_INERTIAL_SPEED, SPRINT_ENTRY_SPEED_TOLERANCE,
+                SPRINT_SUBBLOCK_DESCENT_INERTIAL_SPEED,
+                sprint_braking_distance, sprint_is_profitable)
+            from mc2p.motion_nav.ground_modes import NavigationUrgency
+            from mc2p.motion_nav.physics_types import food_allows_sprint
+            food = frame.body.food_points
+            minimum_food = request.urgency.minimum_food_points
+            if (request.urgency is not NavigationUrgency.UNHURRIED
+                    and food_allows_sprint(food) and food >= minimum_food):
+                sprint = replace(ground_modes.require(MovementMode.SPRINT),
+                                 minimum_food_points=minimum_food)
+                base_tail = sprint_braking_distance()
 
-        length = math.dist(frame.body.position, endpoint)
-        if length <= 1.0e-9:
-            return self._local_result(
-                request,
-                frame,
-                LocalDirectAdmissionPhase.ROUTE_BUILD,
-                AdmissionStatus.REJECTED,
-                AdmissionReason.CANDIDATE_HAS_NO_ACTIONS,
-                body_surface_node=surface.node_id,
-                selected_position=endpoint,
-                selector_status=selected.status,
-                exact_status=direct.status,
-                exact_dependency_count=len(direct.dependencies),
-            )
-        result = self._direct_walk_result(
-            request,
-            frame,
-            endpoint_surface=surface,
-            endpoint=endpoint,
-            dependencies=direct.dependencies,
-            ground_profile=ground_profile,
-            capability_identity=capability_identity,
-            route_suffix="local",
-            node_ids=(request.start,),
-            completion_region=selected.completion_region,
-            observed_start_minimum_support=observed_start_minimum,
-        )
-        return self._local_result(
-            request,
-            frame,
-            LocalDirectAdmissionPhase.ROUTE_BUILD,
-            result.status,
-            result.reason,
-            route=result.route,
-            missing_cells=result.missing_cells,
-            body_surface_node=surface.node_id,
-            selected_position=endpoint,
-            selector_status=selected.status,
-            exact_status=direct.status,
-            exact_dependency_count=len(direct.dependencies),
-        )
+        pieces = []
+        run_ends = [first for first, _ in runs[1:]] + [len(proved_legs)]
+        for (first, sprint_run), end in zip(runs, run_ends):
+            walk_pieces = [(target, point, ground_profile, walk, deps)
+                           for target, point, deps in proved_legs[first:end]]
+            length = math.fsum(lengths[first:end])
+            speed = (math.hypot(frame.body.velocity_blocks_per_second[0],
+                               frame.body.velocity_blocks_per_second[2]) if first == 0 else 0.)
+            tail = (0. if sprint is None else
+                    base_tail * max(1., speed / SPRINT_CALIBRATED_INERTIAL_SPEED))
+            if (sprint is None or not sprint_run
+                    or speed > SPRINT_SUBBLOCK_DESCENT_INERTIAL_SPEED + SPRINT_ENTRY_SPEED_TOLERANCE
+                    or length <= tail or not sprint_is_profitable(length, speed, walk_tail_blocks=tail)
+                    or not all(ground_profile_allows_walk_clearance(sprint.motion, frame.world, start, point)
+                               for start, (_, point, _) in zip(starts[first:end], proved_legs[first:end]))):
+                pieces.extend(walk_pieces)
+                continue
+
+            # Place the mode boundary on the original proof geometry.
+            distance = length - tail
+            split_index = first
+            while distance > lengths[split_index] + 1.e-9:
+                distance -= lengths[split_index]
+                split_index += 1
+            target, point, _ = proved_legs[split_index]
+            start = starts[split_index]
+            split_pieces = ()
+            walk_start = split_index + 1
+            if abs(distance - lengths[split_index]) <= 1.e-9:
+                sprint_end = split_index + 1
+            elif abs(point[1] - start[1]) > 1.e-9:
+                # A height-changing leg proves its endpoints. Reserve that
+                # entire leg for Walk so the mode boundary stays on a tread.
+                sprint_end = walk_start = split_index
+                actual_tail = math.fsum(lengths[walk_start:end])
+                if sprint_end <= first or not sprint_is_profitable(
+                        length, speed, walk_tail_blocks=actual_tail):
+                    pieces.extend(walk_pieces)
+                    continue
+            else:
+                fraction = distance / lengths[split_index]
+                split = tuple(a + (b - a) * fraction for a, b in zip(start, point))
+                queries = WorldQueryCache(frame.world)
+                found = query_support_surfaces(frame.world, math.floor(split[0]),
+                    math.floor(split[2]), split[1], split[1], query_cache=queries,
+                    allow_thin_snow=True)
+                split_surface = next((surface for surface in found.surfaces
+                    if abs(surface.position[1] - split[1]) <= 1.e-9), None)
+                if found.status is not QueryStatus.FEASIBLE or split_surface is None:
+                    pieces.extend(walk_pieces)
+                    continue
+                head = query_standable_connection(frame.world, split_surface, split, start,
+                    query_cache=queries, ground_profile=sprint.motion, allow_thin_snow=True)
+                rest = query_standable_connection(frame.world, target, point, split,
+                    query_cache=queries, ground_profile=ground_profile, allow_thin_snow=True)
+                if head.status is not QueryStatus.FEASIBLE or rest.status is not QueryStatus.FEASIBLE:
+                    pieces.extend(walk_pieces)
+                    continue
+                sprint_end = split_index
+                split_pieces = (
+                    (split_surface, split, sprint.motion, sprint, head.dependencies),
+                    (target, point, ground_profile, walk, rest.dependencies),
+                )
+            pieces.extend((target, point, sprint.motion, sprint, deps)
+                          for target, point, deps in proved_legs[first:sprint_end])
+            pieces.extend(split_pieces)
+            pieces.extend(walk_pieces[walk_start - first:])
+        groups = []
+        for piece in pieces:
+            mode = None if piece[3] is None else piece[3].mode
+            if groups and (None if groups[-1][-1][3] is None else groups[-1][-1][3].mode) == mode:
+                groups[-1].append(piece)
+            else:
+                groups.append([piece])
+        route_id = f'{request.request_id}-polyline'
+        actions, plans, recipes, owners = [], [], [], []
+        start = frame.body.position
+        start_node = request.start
+        node_ids = [start_node]
+        total_length = 0.
+        from mc2p.motion_nav.known_map_planner import _walk_transition
+        for action_index, group in enumerate(groups):
+            fixed_id = f'{route_id}/ground/{action_index}'
+            points, nodes, bindings, transitions = [RoutePoint(*start)], [start_node], [], []
+            dependencies = tuple(sorted({p for piece in group for p in piece[4]}))
+            terminal = action_index == len(groups)-1
+            profile = group[0][2]
+            contract = (GroundRouteExecutionContract.for_completion(completion, dependencies, profile.profile_id)
+                if terminal else GroundRouteExecutionContract(dependencies, profile.profile_id))
+            progress = 0.
+            for leg_index, (target, point, motion, mode, deps) in enumerate(group):
+                length = math.dist(start, point)
+                minimum_start_support = (observed_subblock_start_support(frame.body, point)
+                                         if action_index == leg_index == 0 else None)
+                proof = _StandableQueryProof(StandableConnectionQueryArgs(
+                    target, point, start, .6, 1.8, minimum_start_support), deps)
+                context = _DirectWalkProofContext(request.world_session, route_id, action_index,
+                    fixed_id, start, point, motion, GroundCapabilityIdentity.from_profile(motion), proof)
+                recipe = self._direct_walk_recipe(context, f'{route_id}/validation/recipe/{len(recipes)+1:03}')
+                owner = DependencyOwner(f'{route_id}/validation/owner/{len(owners)+1:03}',
+                    DependencyOwnerKind.WALK_LEG, action_index, fixed_id, recipe.recipe_id)
+                recipes.append(recipe)
+                owners.append(owner)
+                bindings.append(WalkLegValidationBinding(owner.owner_id, recipe.recipe_id,
+                    leg_index, leg_index+1, progress, progress+length))
+                if mode is not None:
+                    transitions.append(_walk_transition(motion, length/motion.maximum_speed_blocks_per_second,
+                                                        deps, mode_profile=mode))
+                points.append(RoutePoint(*point))
+                nodes.append(target.node_id)
+                node_ids.append(target.node_id)
+                progress += length
+                start, start_node = point, target.node_id
+            fixed = FixedRoute(fixed_id, tuple(points), contract if terminal else None,
+                sprint_entry_inertia=(action_index == 0
+                    and (group[0][3] is None or group[0][3].mode is MovementMode.WALK)
+                    and observed_ground_mode(frame.body) is MovementMode.SPRINT))
+            transition = (None if not transitions else transitions[0] if len(transitions) == 1
+                else compose_movement_transitions(f'{fixed_id}/transition', tuple(transitions)))
+            actions.append(WalkSegment(fixed, canonical_surface_node_path(tuple(nodes)),
+                                       contract.dependencies, transition))
+            plans.append(WalkActionValidationPlan(action_index, fixed_id, tuple(bindings)))
+            total_length += progress
+        if completion.dependencies:
+            recipe = WalkValidationRecipe(f'{route_id}/validation/recipe/{len(recipes)+1:03}',
+                WalkValidationQueryKind.STANDABLE_REGION, None, None, ground_profile,
+                capability_identity, completion.dependencies,
+                StandableRegionQueryArgs(surface, request.goal_state.region, incoming, completion))
+            recipes.append(recipe)
+            owners.append(DependencyOwner(f'{route_id}/validation/owner/{len(owners)+1:03}',
+                DependencyOwnerKind.COMPLETION_REGION, len(actions)-1,
+                actions[-1].fixed_route.route_id, recipe.recipe_id))
+        dependencies = tuple(sorted({p for recipe in recipes for p in recipe.dependencies}))
+        plan = ActiveRouteValidationPlan(tuple(plans), tuple(recipes), tuple(owners), None,
+            tuple(DependencyProvenance(p, tuple(sorted(owner.owner_id
+                for owner, recipe in zip(owners, recipes) if p in recipe.dependencies))) for p in dependencies))
+        action_route = self._risk_tiered_action_routes(ActionRoute(route_id, tuple(actions),
+            request.goal_state, request.initial_resources))
+        route = ActiveRoute(route_id, 1, request.request_id, request.goal_id,
+            request.goal_revision, request.world_session,
+            action_route.actions[0].fixed_route if len(actions) == 1 else None,
+            total_length, 0., (), ExecutableCorridor(canonical_surface_node_path(tuple(node_ids)),
+                dependencies, total_length, request.goal), action_route, request.goal_state,
+            request.sequence, request.work_identity, plan,
+            admission_observation_sequence_id=frame.body.sequence_id)
+        return AdmissionResult(AdmissionStatus.ACCEPTED, AdmissionReason.CANDIDATE_ADMITTED, route)
 
     @staticmethod
     def bind_verified_motion(
@@ -1181,7 +1226,7 @@ class RouteAdmitter:
             raise ContractViolation("verified motion action index is outside the route")
         action = route.action_route.actions[action_index]
         expected_kind = action_spec(action).solve_kind
-        if expected_kind is None or proof.kind is not expected_kind:
+        if expected_kind is None or proof.kind != expected_kind:
             raise ContractViolation(
                 "verified motion kind does not match its route action"
             )
@@ -1205,10 +1250,55 @@ class RouteAdmitter:
             world: PhysicsWorldView | None = None,
             input_ledger: InputApplicationLedger | None = None,
     ) -> MotionCandidateAdmission:
+        return self._admit_verified_motion(
+            candidate, route, anchor,
+            candidate_revision=candidate_revision,
+            intended_start_tick=intended_start_tick,
+            changed_cells=changed_cells,
+            damage_budget=damage_budget,
+            world=world,
+            input_ledger=input_ledger,
+        )
+
+
+    def _admit_verified_motion(
+            self, candidate: VerifiedMotionCandidate, route: ActiveRoute,
+            anchor: StateAnchor, *,
+            candidate_revision: int,
+            intended_start_tick: int,
+            changed_cells: tuple[BlockPos, ...],
+            damage_budget: TaskDamageBudget,
+            world: PhysicsWorldView | None,
+            input_ledger: InputApplicationLedger | None,
+    ) -> MotionCandidateAdmission:
         if type(route) is not ActiveRoute:
             raise ContractViolation("verified motion admission requires an active route")
-        admission = self._motion_admitter.admit(
-            candidate, anchor,
+        versions = (
+            candidate.proof.world_dependency_versions
+            if type(candidate) is VerifiedMotionCandidate else ()
+        )
+        if versions:
+            owner = (
+                None if type(world) is not PhysicsWorldView
+                or world.session != anchor.session
+                else world._world._owner
+            )
+            if owner is None:
+                return MotionCandidateAdmission(
+                    MotionCandidateStatus.REJECTED,
+                    "world_dependency_history_unavailable",
+                    can_recompute=True,
+                )
+            dependency_check = owner.dependency_changes(versions)
+            if dependency_check.status is not DependencyStatus.UNCHANGED:
+                return MotionCandidateAdmission(
+                    MotionCandidateStatus.REJECTED,
+                    ("world_dependency_changed"
+                     if dependency_check.status is DependencyStatus.CHANGED
+                     else "world_dependency_history_incomplete"),
+                    can_recompute=True,
+                )
+        values = dict(
             planning_request_id=route.source_request_id,
             planning_generation=route.planning_generation,
             goal_id=route.goal_id, goal_revision=route.goal_revision,
@@ -1220,213 +1310,11 @@ class RouteAdmitter:
             changed_cells=changed_cells,
             input_ledger=input_ledger,
         )
+        admission = self._motion_admitter.admit(candidate, anchor, **values)
         # A changed anchor is a domain result. The coordinator may submit a
         # bounded worker revalidation; admission never rolls out physics here.
         return admission
 
-    @staticmethod
-    def _route_id(candidate: RouteCandidate) -> str:
-        identity=dict(world=candidate.world_session,goal=candidate.goal_id,
-                      goal_revision=candidate.goal_revision,
-                      path=[node.node_id for node in candidate.path],
-                      actions=[{
-                      "kind": "jump_up" if type(edge) is JumpUpEdge else "walk",
-                      "start": edge.start,
-                      "end": edge.end,
-                      "profile": (edge.profile_id if type(edge) is JumpUpEdge
-                                  else (edge.transition.trajectory_profile_id
-                                        if edge.transition is not None else None)),
-                      "mode": (None if type(edge) is JumpUpEdge or edge.transition is None
-                               else edge.transition.mode.value),
-                      } for edge in candidate.segments])
-        return hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:24]
-
-    @staticmethod
-    def _simplified_path(candidate: RouteCandidate):
-        if len(candidate.path)<=2:return candidate.path
-        kept=[candidate.path[0]]
-        previous_direction=None
-        for first,second in zip(candidate.path,candidate.path[1:]):
-            direction=(second.node_id[0]-first.node_id[0],
-                       second.node_id[1]-first.node_id[1],
-                       second.node_id[2]-first.node_id[2])
-            if previous_direction is not None and direction!=previous_direction:
-                kept.append(first)
-            previous_direction=direction
-        kept.append(candidate.path[-1])
-        return tuple(kept)
-
-    @staticmethod
-    def _simplified_nodes(nodes: tuple[WalkNode, ...]) -> tuple[WalkNode, ...]:
-        if len(nodes) <= 2:
-            return nodes
-        kept = [nodes[0]]
-        previous_direction = None
-        for first, second in zip(nodes, nodes[1:]):
-            direction = (
-                second.node_id[0] - first.node_id[0],
-                second.node_id[1] - first.node_id[1],
-                second.node_id[2] - first.node_id[2],
-            )
-            if previous_direction is not None and direction != previous_direction:
-                kept.append(first)
-            previous_direction = direction
-        kept.append(nodes[-1])
-        return tuple(kept)
-
-    @classmethod
-    def _action_route(cls, candidate: RouteCandidate, frame: NavigationFrame,
-                      connection_length: float,
-                      connection_dependencies: tuple[BlockPos, ...],
-                      route_id: str) -> ActionRoute | None:
-        actions = []
-        pending_nodes = [candidate.path[0]]
-        pending_points = []
-        pending_dependencies = set(connection_dependencies)
-        pending_transitions = []
-        if connection_length > 1e-9:
-            pending_points.append(RoutePoint(
-                frame.body.position[0], candidate.path[0].position[1],
-                frame.body.position[2],
-            ))
-        pending_points.append(RoutePoint(*candidate.path[0].position))
-
-        def flush_walk() -> None:
-            nonlocal pending_nodes, pending_points, pending_dependencies, pending_transitions
-            if len(pending_points) >= 2:
-                if connection_length > 1e-9 and len(actions) == 0:
-                    graph_nodes = tuple(pending_nodes)
-                    route_points = tuple(pending_points)
-                else:
-                    simplified = cls._simplified_nodes(tuple(pending_nodes))
-                    graph_nodes = tuple(node.node_id for node in pending_nodes)
-                    route_points = tuple(RoutePoint(*node.position) for node in simplified)
-                actions.append(WalkSegment(
-                    FixedRoute(f"{route_id}-walk-{len(actions)}", route_points),
-                    tuple(node.node_id for node in pending_nodes),
-                    tuple(sorted(pending_dependencies)),
-                    ((pending_transitions[0] if len(pending_transitions) == 1
-                      else compose_movement_transitions(
-                          f"{route_id}/walk/{len(actions)}", tuple(pending_transitions),
-                      )) if pending_transitions
-                     and len(pending_transitions) == len(pending_nodes) - 1
-                     else None),
-                ))
-            pending_nodes = []
-            pending_points = []
-            pending_dependencies = set()
-            pending_transitions = []
-
-        for segment_index, (edge, next_node) in enumerate(
-                zip(candidate.segments, candidate.path[1:])):
-            if type(edge) is WalkEdge:
-                if (pending_transitions and edge.transition is not None
-                        and edge.transition.mode is not pending_transitions[-1].mode):
-                    flush_walk()
-                changes_resources = (edge.transition is not None and any(
-                    abs(delta) > 1.0e-12
-                    for _, delta in edge.transition.resource_change.deltas
-                ))
-                if changes_resources:
-                    flush_walk()
-                if not pending_nodes:
-                    previous = candidate.path[segment_index]
-                    pending_nodes = [previous]
-                    pending_points = [RoutePoint(*previous.position)]
-                pending_nodes.append(next_node)
-                pending_points.append(RoutePoint(*next_node.position))
-                pending_dependencies.update(edge.dependencies)
-                pending_dependencies.update(next_node.dependencies)
-                if edge.transition is not None:
-                    pending_transitions.append(edge.transition)
-                if changes_resources:
-                    flush_walk()
-            else:
-                flush_walk()
-                assert type(edge) is JumpUpEdge
-                actions.append(JumpUpSegment(edge, edge.dependencies, edge.transition))
-                pending_nodes = [next_node]
-                pending_points = [RoutePoint(*next_node.position)]
-                pending_dependencies = set(next_node.dependencies)
-        flush_walk()
-        return (ActionRoute(
-            route_id, tuple(actions), candidate.goal_state,
-            candidate.final_resources if candidate.final_resources is not None else ResourceState(),
-        ) if actions else None)
-
-    @staticmethod
-    def _connection(candidate: RouteCandidate, frame: NavigationFrame
-                    ) -> tuple[bool, float, tuple[BlockPos, ...]]:
-        first=candidate.path[0].position
-        dx,dz=first[0]-frame.body.position[0],first[2]-frame.body.position[2]
-        if abs(first[1]-frame.body.position[1])>.10 or math.hypot(dx,dz)>.80:
-            return False,0.0,()
-        movement=sweep(frame.body.body_box,(dx,0.0,dz),frame.world)
-        dependencies=set(movement.dependencies)
-        if movement.status is not QueryStatus.FEASIBLE:
-            return False,0.0,tuple(sorted(dependencies))
-        for fraction in (.5,1.0):
-            support=query_support(frame.body.body_box.moved(dx*fraction,0.0,dz*fraction),frame.world)
-            dependencies.update(support.dependencies)
-            if support.status is not QueryStatus.FEASIBLE:
-                return False,0.0,tuple(sorted(dependencies))
-        return True,math.hypot(dx,dz),tuple(sorted(dependencies))
-
-    def admit(self, candidate: RouteCandidate, frame: NavigationFrame, *,
-              expected_request_id: str, goal_id: str,
-              goal_revision: int, changed_cells: tuple[BlockPos,...]) -> AdmissionResult:
-        if type(candidate) is not RouteCandidate or type(frame) is not NavigationFrame:
-            raise ContractViolation("route admission requires a candidate and navigation frame")
-        if type(changed_cells) is not tuple:
-            raise ContractViolation("route changes must be immutable")
-        if candidate.status is not PlanningStatus.COMPLETE or not candidate.path:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.CANDIDATE_NOT_COMPLETE)
-        if candidate.request_id!=expected_request_id:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.PLANNING_REQUEST_REPLACED)
-        if candidate.world_session!=frame.session.value:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.WORLD_SESSION_CHANGED)
-        if candidate.goal_id!=goal_id or candidate.goal_revision!=goal_revision:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.GOAL_REVISION_CHANGED)
-        if frame.world.geometry_revision!=candidate.geometry_revision and not changed_cells:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.WORLD_DELTA_MISSING)
-        if set(candidate.dependencies).intersection(changed_cells):
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.ROUTE_DEPENDENCIES_CHANGED)
-        connected,connection_length,connection_dependencies=self._connection(candidate,frame)
-        if not connected:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.CURRENT_BODY_CANNOT_CONNECT)
-
-        length=0.0;corridor_nodes=[candidate.path[0]];corridor_segments=[]
-        for edge,node in zip(candidate.segments,candidate.path[1:]):
-            segment_length=math.dist(candidate.path[len(corridor_segments)].position,node.position)
-            if (corridor_segments and connection_length+length+segment_length
-                    > self.maximum_corridor_blocks):
-                break
-            corridor_segments.append(edge);corridor_nodes.append(node);length+=segment_length
-        dependencies=tuple(sorted(
-            {cell for node in corridor_nodes for cell in node.dependencies}
-            | {cell for edge in corridor_segments for cell in edge.dependencies}
-            | set(connection_dependencies)
-        ))
-        route_id=self._route_id(candidate)
-        action_route=self._action_route(
-            candidate,frame,connection_length,connection_dependencies,route_id,
-        )
-        if action_route is None:
-            return AdmissionResult(AdmissionStatus.REJECTED,AdmissionReason.CANDIDATE_HAS_NO_ACTIONS)
-        fixed_route=(action_route.actions[0].fixed_route
-                     if len(action_route.actions)==1
-                     and type(action_route.actions[0]) is WalkSegment else None)
-        full_length=connection_length+sum(
-            math.dist(first.position,second.position)
-            for first,second in zip(candidate.path,candidate.path[1:]))
-        corridor=ExecutableCorridor(tuple(node.node_id for node in corridor_nodes),dependencies,
-                                    connection_length+length,corridor_nodes[-1].node_id)
-        active=ActiveRoute(route_id,1,candidate.request_id,candidate.goal_id,
-                           candidate.goal_revision,candidate.world_session,fixed_route,
-                           full_length,connection_length,connection_dependencies,corridor,
-                           action_route,candidate.goal_state,candidate.request_sequence,
-                           candidate.work_identity)
-        return AdmissionResult(AdmissionStatus.ACCEPTED,AdmissionReason.CANDIDATE_ADMITTED,active)
 
     @staticmethod
     def _replay_resources(candidate, initial: ResourceState, minimum: ResourceState,
@@ -1459,29 +1347,65 @@ class RouteAdmitter:
             resources = updated
         return resources
 
+    def admit_mixed_route_advice(self, proof, request, frame, *, ground_modes,
+                                 remaining_damage_budget, state_anchor):
+        """Bind an ordered, same-frame route proof to the ordinary candidate admission."""
+        from mc2p.motion_nav.flat_sprint import annotate_sprint_candidate
+
+        if proof.world is not frame.world:
+            return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.WORLD_DELTA_MISSING)
+        dependencies = {cell for node in proof.path for cell in node.dependencies}
+        walk_geometry = {}
+        for first, last, edge in zip(proof.path, proof.path[1:], proof.segments):
+            dependencies.update(edge.dependencies)
+            if type(edge) is SurfaceWalkEdge and not edge.requires_ground_traversal_proof:
+                walk_geometry[first.surface, last.surface, edge.body_height_blocks] = edge.dependencies
+        if any(not ground_profile_allows_walk_clearance(
+                   proof.ground_profile, frame.world, first.position, last.position,
+                   body_height_blocks=height)
+               for first, last, height in walk_geometry):
+            return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.ROUTE_CAPABILITIES_CHANGED)
+        candidate = SurfaceRouteCandidate(
+            request.sequence, request.request_id, request.goal_id, request.goal_revision,
+            request.world_session, frame.world.geometry_revision, request.start, request.goal,
+            SurfacePlanningStatus.COMPLETE, proof.path, proof.segments,
+            sum(edge.cost_seconds for edge in proof.segments), tuple(sorted(dependencies)), 0,
+            goal_state=request.goal_state, initial_resources=request.initial_resources,
+            minimum_resources=request.minimum_resources,
+            total_cost_ticks=sum(seconds_to_planning_ticks(edge.cost_seconds) for edge in proof.segments),
+            ground_traversal_plans=proof.traversal_plans, work_identity=request.work_identity,
+            ground_profile=proof.ground_profile)
+        candidate = annotate_sprint_candidate(candidate, request, frame, ground_modes,
+            physics_state=None if state_anchor is None else state_anchor.physics_state,
+            checked_geometry=walk_geometry)
+        return self.admit_current_request(candidate, request, request, frame,
+            remaining_damage_budget=remaining_damage_budget, changed_cells=(),
+            ground_connections=walk_geometry)
+
     def admit_current_request(
-        self, candidate: RouteCandidate | SurfaceRouteCandidate,
-        calculation_request: PlanningRequest | SurfacePlanningRequest,
-        current_request: PlanningRequest | SurfacePlanningRequest,
+        self, candidate: SurfaceRouteCandidate,
+        calculation_request: SurfacePlanningRequest,
+        current_request: SurfacePlanningRequest,
         frame: NavigationFrame, *, remaining_damage_budget: TaskDamageBudget,
         changed_cells: tuple[BlockPos, ...],
         edge_probe: LandingEdgeProbe | None = None,
+        connection_fallback_allowed: bool = False,
+        ground_connections=None,
     ) -> AdmissionResult:
         """Recheck the whole original positive route, then bind its proven exit.
 
         Identity/time eligibility belongs to the caller's AsyncWorkLifecycle.
         This boundary never cuts a path or rebuilds a tail for the new goal.
         """
-        surface = type(candidate) is SurfaceRouteCandidate
-        request_type = SurfacePlanningRequest if surface else PlanningRequest
-        if (type(candidate) not in (RouteCandidate, SurfaceRouteCandidate)
+        request_type = SurfacePlanningRequest
+        if (type(candidate) is not SurfaceRouteCandidate
                 or type(calculation_request) is not request_type
                 or type(current_request) is not request_type
                 or type(frame) is not NavigationFrame
                 or type(remaining_damage_budget) is not TaskDamageBudget
                 or type(changed_cells) is not tuple):
             raise ContractViolation("current route binding requires typed producer and current facts")
-        complete = SurfacePlanningStatus.COMPLETE if surface else PlanningStatus.COMPLETE
+        complete = SurfacePlanningStatus.COMPLETE
         if candidate.status is not complete or not candidate.path:
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.CANDIDATE_NOT_COMPLETE)
         if (candidate.request_id != calculation_request.request_id
@@ -1493,16 +1417,14 @@ class RouteAdmitter:
                 or candidate.planning_goal != calculation_request.goal
                 or candidate.goal_state != calculation_request.goal_state
                 or candidate.work_identity != calculation_request.work_identity
-                or (surface and (
-                    candidate.initial_resources != calculation_request.initial_resources
-                    or candidate.minimum_resources != calculation_request.minimum_resources))):
+                or candidate.initial_resources != calculation_request.initial_resources
+                or candidate.minimum_resources != calculation_request.minimum_resources):
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.CANDIDATE_BASIS_MISMATCH)
         if current_request.world_session != frame.session.value:
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.WORLD_SESSION_CHANGED)
-        original_policy = (calculation_request.damage_budget.risk_policy_id if surface
-            else (candidate.goal_state.risk_policy_id if candidate.goal_state else "no_expected_damage"))
+        original_policy = calculation_request.damage_budget.risk_policy_id
         if (original_policy != remaining_damage_budget.risk_policy_id
-                or (surface and current_request.damage_budget.risk_policy_id != original_policy)):
+                or (current_request.damage_budget.risk_policy_id != original_policy)):
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.ROUTE_RISK_POLICY_CHANGED)
         minimum = current_request.minimum_resources
         if current_request.goal_state is not None:
@@ -1523,20 +1445,16 @@ class RouteAdmitter:
         # route admission rechecks the task's remaining damage capacity here.
         if predicted_damage > remaining_damage_budget.maximum_expected_damage_points:
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.ROUTE_RESOURCES_UNAVAILABLE)
-        if surface:
-            checked = replace(candidate, initial_resources=initial, minimum_resources=minimum)
-            admitted = self.admit_surface(checked, frame,
-                expected_request_id=calculation_request.request_id,
-                goal_id=calculation_request.goal_id, goal_revision=calculation_request.goal_revision,
-                changed_cells=changed_cells, edge_probe=edge_probe)
+        checked = replace(candidate, initial_resources=initial, minimum_resources=minimum)
+        if ground_connections is not None:
+            extra_admission = {'ground_connections': ground_connections}
         else:
-            resources = self._replay_resources(candidate, initial, minimum, frame)
-            if type(resources) is AdmissionReason:
-                return AdmissionResult(AdmissionStatus.REJECTED, resources)
-            admitted = self.admit(replace(candidate, final_resources=resources), frame,
-                expected_request_id=calculation_request.request_id,
-                goal_id=calculation_request.goal_id, goal_revision=calculation_request.goal_revision,
-                changed_cells=changed_cells)
+            extra_admission = {}
+        admitted = self.admit_surface(checked, frame,
+            expected_request_id=calculation_request.request_id,
+            goal_id=calculation_request.goal_id, goal_revision=calculation_request.goal_revision,
+            changed_cells=changed_cells, edge_probe=edge_probe,
+            connection_fallback_allowed=connection_fallback_allowed, **extra_admission)
         if admitted.status is not AdmissionStatus.ACCEPTED:
             return admitted
         route = admitted.route
@@ -1557,25 +1475,10 @@ class RouteAdmitter:
 
     @staticmethod
     def _body_meets_route_entry(route: ActiveRoute, frame: NavigationFrame) -> bool:
-        if not frame.body.is_on_ground:
+        declaration = BODY_STATE_DECLARATIONS[classify_body_state(frame.body)]
+        if not declaration.can_start_route(frame.body):
             return False
-        mode = observed_ground_mode(frame.body)
-        if mode is None:
-            return False
-        first = route.action_route.actions[0]
-        window = (first.traversal_plan.entry_window
-                  if type(first) is WalkSegment and first.traversal_plan is not None
-                  else getattr(first, 'entry_window', None))
-        if window is not None:
-            return body_fits_segment_entry(window, frame.body, mode)
-        if type(first) is not WalkSegment or first.transition is None:
-            return False
-        entry = first.transition.entry
-        speed = math.hypot(frame.body.velocity_blocks_per_second[0],
-                           frame.body.velocity_blocks_per_second[2])
-        return (mode is entry.mode and frame.body.pose == entry.pose
-            and entry.minimum_speed_blocks_per_second <= speed + 1.e-12
-            and speed <= entry.maximum_speed_blocks_per_second + 1.e-12)
+        return _body_meets_action_entry(route, frame)
 
     @staticmethod
     def _terminal_meets_current_goal(route, candidate, request, resources, damage_budget) -> bool:
@@ -1583,13 +1486,7 @@ class RouteAdmitter:
         if goal is None:
             return candidate.planning_goal == request.goal
         last = route.action_route.actions[-1]
-        if type(last) is WalkSegment:
-            point = last.fixed_route.points[-1]
-            position = (point.x, point.y, point.z)
-        elif type(last) is JumpUpSegment:
-            position = last.edge.end
-        else:
-            position = last.end_surface.position
+        position = ACTION_REGISTRY.for_type(type(last)).segment_end_position(last)
         transition = last.transition
         if transition is None or goal.required_yaw_radians is not None:
             # The current route contract has no yaw exit range. A path's
@@ -1602,7 +1499,7 @@ class RouteAdmitter:
             for exit_state in transition.exits)
 
     @staticmethod
-    def _surface_route_id(candidate: SurfaceRouteCandidate) -> str:
+    def _surface_route_id(candidate: SurfaceRouteCandidate, refinement_revision: int = 1) -> str:
         def node_value(node_id):
             return [node_id.column_x, node_id.column_z,
                     node_id.vertical_band, node_id.surface_index]
@@ -1612,24 +1509,42 @@ class RouteAdmitter:
             "goal_revision": candidate.goal_revision,
             "path": [node_value(node.node_id) for node in candidate.path],
             "actions": [{
-                "kind": ("step" if type(edge) is StepEdge else
-                          "jump_up" if type(edge) is SurfaceJumpUpEdge else
-                          "jump_gap" if type(edge) is SurfaceJumpGapEdge else
-                          "controlled_drop"
-                          if type(edge) is SurfaceControlledDropEdge else "walk"),
+                "kind": ACTION_REGISTRY.for_edge(type(edge)).kind_name,
                 "start": node_value(edge.start),
                 "end": node_value(edge.end),
-                "profile": (edge.profile_id if type(edge) is StepEdge else
-                            edge.jump_edge.profile_id
-                            if type(edge) is SurfaceJumpUpEdge else
-                            edge.air_edge.profile_id
-                            if type(edge) in (SurfaceJumpGapEdge,
-                                              SurfaceControlledDropEdge) else None),
+                "profile": ACTION_REGISTRY.for_edge(type(edge)).edge_route_profile_id(edge),
             } for edge in candidate.segments],
         }
+        if refinement_revision > 1:
+            identity["refinement_revision"] = refinement_revision
+            identity["positions"] = [node.position for node in candidate.path]
         return hashlib.sha256(json.dumps(
             identity, sort_keys=True, separators=(",", ":"),
         ).encode()).hexdigest()[:24]
+
+    def _risk_tiered_action_routes(self, route: ActionRoute) -> ActionRoute:
+        """Carry distance through all ordinary ground segments to the next strict entry."""
+        if not self.risk_tiered_tracking.enabled:
+            return route
+        actions = list(route.actions)
+        for index, distance in ordinary_ground_strict_entry_distances(actions).items():
+            action = actions[index]
+            actions[index] = replace(action, fixed_route=replace(action.fixed_route,
+                risk_tiered_tracking=self.risk_tiered_tracking,
+                strict_entry_distance_blocks=distance))
+        return replace(route, actions=tuple(actions))
+
+    def _relaxed_connection_dependencies(self, action_route: ActionRoute,
+            candidate: SurfaceRouteCandidate, frame: NavigationFrame) -> tuple[BlockPos, ...] | None:
+        """Prove a reference-route input, without inventing a straight connector."""
+        action = action_route.actions[0]
+        pre = relaxed_entry_profiles(action, candidate, frame)
+        if pre is None:
+            return None
+        controller = FixedRouteController(pre[0], mode_profile=pre[1])
+        controller.start(action.fixed_route, frame)
+        return accept_relaxed_entry(controller.relaxed_entry_probes(
+            frame, project_progress=self.risk_tiered_tracking.lookahead))
 
     @classmethod
     def _surface_action_route(
@@ -1640,13 +1555,17 @@ class RouteAdmitter:
         connection_dependencies: tuple[BlockPos, ...],
         route_id: str,
         terminal_target=None,
-        skip_first_walk_start: bool = False,
+        entry_index: int = 0,
         forward_entry: _ForwardGroundEntry | None = None,
         terminal_proofs: list[_StandableQueryProof] | None = None,
         terminal_execution_dependencies: list[
             _ExactTerminalExecutionDependencies
         ] | None = None,
+        queries: _GoalRegionQueries | None = None,
     ) -> ActionRoute | None:
+        if queries is None:
+            queries = _GoalRegionQueries(frame.world, candidate.ground_profile)
+
         def entry_window(previous, next_node, transition) -> SegmentEntryWindow:
             if type(transition) is not MovementTransition:
                 raise ContractViolation(
@@ -1663,7 +1582,7 @@ class RouteAdmitter:
             return SegmentEntryWindow(
                 reference_point=previous.position,
                 horizontal_approach_direction=(dx / length, dz / length),
-                minimum_longitudinal_offset_blocks=-0.25,
+                minimum_longitudinal_offset_blocks=-STEP_ENTRY_BACKWARD_OFFSET_BLOCKS,
                 maximum_longitudinal_offset_blocks=0.05,
                 maximum_lateral_offset_blocks=0.25,
                 minimum_feet_y=previous.position[1] - 0.10,
@@ -1686,11 +1605,15 @@ class RouteAdmitter:
             )
 
         actions = []
-        entry_index = 1 if skip_first_walk_start else 0
+        pending_spec = ACTION_REGISTRY.for_type(WalkSegment)
         pending_nodes = [candidate.path[entry_index]]
         pending_points = []
         pending_dependencies = set(connection_dependencies)
         pending_transitions = []
+        connection_transition = (None if forward_entry is None
+                                 else forward_entry.connection_transition)
+        if connection_transition is not None:
+            pending_transitions.append(connection_transition)
         if connection_length > 1.0e-9:
             pending_points.append(RoutePoint(
                 frame.body.position[0], candidate.path[entry_index].position[1],
@@ -1698,34 +1621,39 @@ class RouteAdmitter:
             ))
         pending_points.append(RoutePoint(*candidate.path[entry_index].position))
 
+        def pending_traversal():
+            node_path = canonical_surface_node_path(tuple(node.node_id for node in pending_nodes))
+            return next((plan for plan in candidate.ground_traversal_plans
+                         if canonical_surface_node_path(plan.surface_node_path) == node_path), None)
+
         def flush_walk() -> None:
             nonlocal pending_nodes, pending_points, pending_dependencies, pending_transitions
             if len(pending_points) >= 2:
                 fixed_route = FixedRoute(
                     f"{route_id}-walk-{len(actions)}", tuple(pending_points)
                 )
-                traversal_plan = next((
-                    plan for plan in candidate.ground_traversal_plans
-                    if canonical_surface_node_path(plan.surface_node_path)
-                    == tuple(node.node_id for node in pending_nodes)
-                ), None)
+                traversal_plan = pending_traversal()
                 if traversal_plan is not None:
                     # Execute the concrete entry route that the calculator
                     # proved.  Rebuilding it from graph-node centres would
                     # discard an overhanging or offset current position.
                     fixed_route = traversal_plan.route
-                actions.append(WalkSegment(
-                    fixed_route,
-                    tuple(node.node_id for node in pending_nodes),
-                    tuple(sorted(pending_dependencies)),
-                    ((pending_transitions[0] if len(pending_transitions) == 1
+                actions.append(pending_spec.edge_to_segment(None, EdgeToSegmentContext(
+                    fixed_route=fixed_route,
+                    node_ids=(tuple(node.node_id for node in pending_nodes) if traversal_plan is None
+                              else canonical_surface_node_path(traversal_plan.surface_node_path)),
+                    dependencies=tuple(sorted(pending_dependencies)),
+                    transition=((pending_transitions[0] if len(pending_transitions) == 1
                       else compose_movement_transitions(
                           f"{route_id}/walk/{len(actions)}", tuple(pending_transitions),
                       )) if pending_transitions
-                     and len(pending_transitions) == len(pending_nodes) - 1
+                     and len(pending_transitions) == (
+                         len(pending_nodes) - 1
+                         + (1 if connection_transition is not None
+                            and not actions else 0))
                      else None),
-                    traversal_plan,
-                ))
+                    traversal_plan=traversal_plan,
+                )))
             pending_nodes = []
             pending_points = []
             pending_dependencies = set()
@@ -1733,16 +1661,19 @@ class RouteAdmitter:
 
         for index, (edge, next_node) in enumerate(zip(
                 candidate.segments, candidate.path[1:])):
-            if skip_first_walk_start and index == 0:
+            if index < entry_index:
                 continue
-            if type(edge) is SurfaceWalkEdge:
+            spec = ACTION_REGISTRY.for_edge(type(edge))
+            if spec.merges_consecutive_edges:
                 if (pending_transitions
-                        and edge.transition.mode is not pending_transitions[-1].mode):
+                        and (spec.edge_type is not pending_spec.edge_type
+                             or edge.transition.mode is not pending_transitions[-1].mode)):
                     flush_walk()
                 if not pending_nodes:
                     previous = candidate.path[index]
                     pending_nodes = [previous]
                     pending_points = [RoutePoint(*previous.position)]
+                pending_spec = spec
                 pending_nodes.append(next_node)
                 pending_points.append(RoutePoint(*next_node.position))
                 pending_dependencies.update(edge.dependencies)
@@ -1751,30 +1682,10 @@ class RouteAdmitter:
             else:
                 flush_walk()
                 previous = candidate.path[index]
-                if type(edge) is StepEdge:
-                    actions.append(StepSegment(
-                        edge, previous.surface, next_node.surface,
-                        edge.dependencies, edge.transition,
-                        entry_window(previous, next_node, edge.transition),
-                    ))
-                elif type(edge) is SurfaceJumpUpEdge:
-                    actions.append(JumpUpSegment(
-                        edge.jump_edge, edge.dependencies, edge.transition,
-                        edge.entry_window,
-                    ))
-                elif type(edge) is SurfaceJumpGapEdge:
-                    actions.append(JumpGapSegment(
-                        edge.air_edge, previous.surface, next_node.surface,
-                        edge.dependencies, edge.transition,
-                        edge.entry_window,
-                    ))
-                else:
-                    assert type(edge) is SurfaceControlledDropEdge
-                    actions.append(ControlledDropSegment(
-                        edge.air_edge, previous.surface, next_node.surface,
-                        edge.dependencies, edge.transition,
-                        edge.entry_window,
-                    ))
+                actions.append(spec.edge_to_segment(edge, EdgeToSegmentContext(
+                    previous=previous, next_node=next_node, entry_window=entry_window,
+                )))
+                pending_spec = ACTION_REGISTRY.for_type(WalkSegment)
                 pending_nodes = [next_node]
                 pending_points = [RoutePoint(*next_node.position)]
                 pending_dependencies = set(next_node.dependencies)
@@ -1782,24 +1693,18 @@ class RouteAdmitter:
         terminal_matches_last = False
         if terminal_target is not None:
             terminal = RoutePoint(*terminal_target.position)
-            last = pending_points[-1]
+            tail_proof = pending_traversal()
+            last = pending_points[-1] if tail_proof is None else tail_proof.route.points[-1]
             preterminal_dependencies = tuple(sorted(pending_dependencies))
             if last != terminal:
-                has_proof = any(canonical_surface_node_path(plan.surface_node_path)
-                                == tuple(node.node_id for node in pending_nodes)
-                                for plan in candidate.ground_traversal_plans)
-                if has_proof:
+                if tail_proof is not None:
                     # Preserve the proved trajectory; its final same-height
                     # connection is a separate ordinary closed-loop walk.
-                    tail_proof = next(plan for plan in candidate.ground_traversal_plans
-                        if canonical_surface_node_path(plan.surface_node_path)
-                        == tuple(node.node_id for node in pending_nodes))
-                    tail_start = tail_proof.route.points[-1]
+                    tail_start = last
                     tail_start_position = (
                         tail_start.x, tail_start.y, tail_start.z,
                     )
-                    direct = query_standable_connection(
-                        frame.world,
+                    direct = queries.connection(
                         candidate.path[-1].surface,
                         terminal_target.position,
                         tail_start_position,
@@ -1848,16 +1753,16 @@ class RouteAdmitter:
                     if len(pending_points) >= 2:
                         before = pending_points[-2]
                         direct_from = (before.x, before.y, before.z)
-                        direct = query_standable_connection(frame.world,
-                            candidate.path[-1].surface, terminal_target.position,
-                            direct_from)
-                        if direct.status is not QueryStatus.FEASIBLE:
+                        if before != terminal:
+                            direct = queries.connection(
+                                candidate.path[-1].surface, terminal_target.position,
+                                direct_from)
+                        if direct is None or direct.status is not QueryStatus.FEASIBLE:
                             last_point = pending_points[-1]
                             direct_from = (
                                 last_point.x, last_point.y, last_point.z,
                             )
-                            direct = query_standable_connection(
-                                frame.world,
+                            direct = queries.connection(
                                 candidate.path[-1].surface,
                                 terminal_target.position,
                                 direct_from,
@@ -1900,11 +1805,10 @@ class RouteAdmitter:
         if terminal_target is not None and actions:
             final_action = actions[-1]
             if (terminal_matches_last and exact_terminal_execution is None
-                    and type(final_action) is WalkSegment
-                    and final_action.traversal_plan is None):
+                    and action_spec(final_action).can_attach_completion_contract(final_action)):
                 if (len(final_action.fixed_route.points) == 2
                         and len(final_action.node_ids) == 1
-                        and skip_first_walk_start
+                        and entry_index > 0
                         and forward_entry is not None):
                     first, last = final_action.fixed_route.points
                     args = forward_entry.proof.args
@@ -1932,7 +1836,7 @@ class RouteAdmitter:
                     nodes = {node.node_id: node for node in candidate.path}
                     final_edge = next((
                         edge for edge in candidate.segments
-                        if type(edge) is SurfaceWalkEdge
+                        if ACTION_REGISTRY.for_edge(type(edge)).forms_ground_traversal_run
                         and edge.start == start_id
                         and edge.end == end_id
                     ), None)
@@ -1940,8 +1844,7 @@ class RouteAdmitter:
                     last = points[-1]
                     final_leg_maps = (
                         final_edge is not None
-                        and not final_edge.requires_ground_traversal_proof
-                        and final_edge.transition.mode is MovementMode.WALK
+                        and ACTION_REGISTRY.for_edge(type(final_edge)).allows_forward_route_entry(final_edge)
                         and start_id in nodes
                         and end_id in nodes
                         and (before.x, before.y, before.z)
@@ -1952,8 +1855,7 @@ class RouteAdmitter:
                             == terminal_target.position
                     )
                     if final_leg_maps:
-                        direct = query_standable_connection(
-                            frame.world,
+                        direct = queries.connection(
                             candidate.path[-1].surface,
                             terminal_target.position,
                             (before.x, before.y, before.z),
@@ -1981,8 +1883,7 @@ class RouteAdmitter:
                         and len(final_action.fixed_route.points) >= 2):
                     before = final_action.fixed_route.points[-2]
                     direct_from = (before.x, before.y, before.z)
-                    direct = query_standable_connection(
-                        frame.world,
+                    direct = queries.connection(
                         candidate.path[-1].surface,
                         terminal_target.position,
                         direct_from,
@@ -2010,12 +1911,6 @@ class RouteAdmitter:
             if exact_terminal_execution is not None:
                 exact_terminal_execution = replace(exact_terminal_execution,
                     completion_dependencies=completion.dependencies)
-            if exact_terminal_execution is None:
-                actions[-1] = replace(actions[-1], dependencies=tuple(sorted(
-                    set(actions[-1].dependencies)
-                    | set(terminal_target.dependencies)
-                    | set(completion.dependencies))))
-            else:
                 if exact_terminal_execution.action_index != len(actions) - 1:
                     raise ContractViolation(
                         "exact terminal proof does not belong to final action"
@@ -2030,8 +1925,13 @@ class RouteAdmitter:
                     terminal_execution_dependencies.append(
                         exact_terminal_execution
                     )
-            if (type(actions[-1]) is WalkSegment
-                    and actions[-1].traversal_plan is None
+            elif not (_uses_strict_action_dependencies(final_action) and completion is not None
+                      and candidate.ground_profile is not None):
+                actions[-1] = replace(actions[-1], dependencies=tuple(sorted(
+                    set(actions[-1].dependencies)
+                    | set(terminal_target.dependencies)
+                    | (set(completion.dependencies) if completion is not None else set()))))
+            if (action_spec(actions[-1]).can_attach_completion_contract(actions[-1])
                     and candidate.ground_profile is not None):
                 final = actions[-1]
                 contract = GroundRouteExecutionContract.for_completion(completion, final.dependencies,
@@ -2048,54 +1948,23 @@ class RouteAdmitter:
     def _forward_ground_entry(
         candidate: SurfaceRouteCandidate,
         frame: NavigationFrame,
+        *,
+        preserve_first_support: bool = False,
+        selection: ForwardEntrySelection | None = None,
     ) -> _ForwardGroundEntry | None:
-        if len(candidate.path) < 2 or not candidate.segments:
+        if selection is None:
+            selection = select_forward_ground_entry(
+                candidate, frame, preserve_first_support=preserve_first_support)
+        if selection is None:
             return None
-        edge = candidate.segments[0]
-        if (type(edge) is not SurfaceWalkEdge
-                or edge.requires_ground_traversal_proof
-                or edge.transition.mode is not MovementMode.WALK
-                or not frame.body.is_on_ground
-                or observed_ground_mode(frame.body) is not MovementMode.WALK):
-            return None
-        first, following = candidate.path[:2]
-        if abs(first.position[1] - following.position[1]) > 1.0e-9:
-            return None
-        first_ids = (first.node_id, following.node_id)
-        if any(
-            canonical_surface_node_path(plan.surface_node_path)[:2] == first_ids
-            for plan in candidate.ground_traversal_plans
-        ):
-            return None
-        dx = following.position[0] - first.position[0]
-        dz = following.position[2] - first.position[2]
-        edge_length = math.hypot(dx, dz)
-        if edge_length <= 1.0e-9:
-            return None
-        along = (
-            (frame.body.position[0] - first.position[0]) * dx
-            + (frame.body.position[2] - first.position[2]) * dz
-        ) / edge_length
-        if not 1.0e-9 < along < edge_length - 1.0e-9:
-            return None
-        direct = query_standable_connection(
-            frame.world, following.surface, following.position,
-            frame.body.position,
-        )
-        if direct.status is not QueryStatus.FEASIBLE:
-            return None
+        following = selection.following
         return _ForwardGroundEntry(
-            math.dist(frame.body.position, following.position),
-            _StandableQueryProof(
-                StandableConnectionQueryArgs(
-                    following.surface,
-                    following.position,
-                    frame.body.position,
-                    .6,
-                    1.8,
-                ),
-                direct.dependencies,
-            ),
+            selection.length_blocks,
+            _StandableQueryProof(StandableConnectionQueryArgs(
+                following.surface, following.position, frame.body.position, .6, 1.8,
+            ), selection.direct_dependencies),
+            selection.path_index,
+            selection.connection_transition,
         )
 
     @staticmethod
@@ -2109,6 +1978,9 @@ class RouteAdmitter:
         terminal_proof: _StandableQueryProof | None,
         terminal_execution: _ExactTerminalExecutionDependencies | None,
         completion_proof: StandableRegionQueryArgs | None = None,
+        relaxed_dependencies: tuple[BlockPos, ...] = (),
+        relaxed_base_dependencies: tuple[BlockPos, ...] = (),
+        ground_connections=None,
     ) -> ActiveRouteValidationPlan:
         """Describe proofs for the final route without authorizing execution."""
         recipes: list[WalkValidationRecipe] = []
@@ -2117,7 +1989,12 @@ class RouteAdmitter:
         owner_dependencies: dict[str, set[BlockPos]] = {}
         recipe_sequence = 0
         owner_sequence = 0
-        profile = candidate.ground_profile
+        profiles_by_mode = {profile.mode: profile.motion
+                            for profile in candidate.ground_mode_profiles}
+        profile = (profiles_by_mode.get(action_route.actions[0].transition.mode,
+                                       candidate.ground_profile)
+                   if action_route.actions[0].transition is not None
+                   else candidate.ground_profile)
         capability = (
             None if profile is None
             else GroundCapabilityIdentity.from_profile(profile)
@@ -2168,12 +2045,13 @@ class RouteAdmitter:
             *,
             fixed_route_id: str | None = None,
             recipe: WalkValidationRecipe | None = None,
+            owner_id: str | None = None,
         ) -> DependencyOwner | None:
             dependency_set = set(dependencies)
             if not dependency_set:
                 return None
             owner = DependencyOwner(
-                next_owner_id(),
+                next_owner_id() if owner_id is None else owner_id,
                 kind,
                 action_index,
                 fixed_route_id,
@@ -2215,7 +2093,7 @@ class RouteAdmitter:
             first_action = action_route.actions[0]
             forward_maps_to_final_route = False
             if (forward_entry is not None
-                    and type(first_action) is WalkSegment
+                    and action_spec(first_action).owns_segmented_validation_plan
                     and len(first_action.fixed_route.points) >= 2):
                 first, second = first_action.fixed_route.points[:2]
                 args = forward_entry.proof.args
@@ -2245,10 +2123,7 @@ class RouteAdmitter:
                 DependencyOwnerKind.INITIAL_CONNECTION,
                 0,
                 initial_dependencies,
-                fixed_route_id=(
-                    first_action.fixed_route.route_id
-                    if type(first_action) is WalkSegment else None
-                ),
+                fixed_route_id=ACTION_REGISTRY.for_type(type(first_action)).initial_connection_fixed_route_id(first_action),
                 recipe=initial_recipe,
             )
             if initial_owner is not None:
@@ -2265,16 +2140,21 @@ class RouteAdmitter:
         edges = {
             (edge.start, edge.end): edge
             for edge in candidate.segments
-            if type(edge) is SurfaceWalkEdge
+            if ACTION_REGISTRY.for_edge(type(edge)).forms_ground_traversal_run
         }
+        standable = {(start.position, end.position): (end, height, deps)
+                     for (start, end, height), deps in (ground_connections or {}).items()}
 
         def point_value(point: RoutePoint) -> tuple[float, float, float]:
             return point.x, point.y, point.z
 
         for action_index, action in enumerate(action_route.actions):
+            profile = (profiles_by_mode.get(action.transition.mode, candidate.ground_profile)
+                       if action.transition is not None else candidate.ground_profile)
+            capability = (None if profile is None
+                          else GroundCapabilityIdentity.from_profile(profile))
             completion_dependencies: set[BlockPos] = set()
             if (completion_proof is not None
-                    and terminal_execution is not None
                     and action_index == len(action_route.actions) - 1
                     and completion_proof.expected_region.dependencies):
                 completion_dependencies.update(
@@ -2302,7 +2182,7 @@ class RouteAdmitter:
                 covered_by_action[action_index].update(
                     completion_dependencies
                 )
-            if type(action) is not WalkSegment:
+            if action_spec(action).dependency_validation is DependencyValidation.STRICT_ACTION:
                 add_owner(
                     DependencyOwnerKind.STRICT_ACTION,
                     action_index,
@@ -2338,12 +2218,13 @@ class RouteAdmitter:
                 start_point_index = node_index + point_offset
                 end_point_index = start_point_index + 1
                 if (edge is None or end_point_index >= len(points)
-                        or edge.requires_ground_traversal_proof
-                        or edge.transition.mode is not MovementMode.WALK
+                        or not (ACTION_REGISTRY.for_edge(type(edge)).allows_forward_route_entry(edge)
+                                or edge.transition.mode is MovementMode.SPRINT)
                         or profile is None):
                     continue
                 start_point = point_value(points[start_point_index])
                 end_point = point_value(points[end_point_index])
+                proved_connection = standable.get((start_point, end_point))
                 recipe = None
                 maps_terminal_proof = False
                 if (terminal_proof is not None
@@ -2357,9 +2238,17 @@ class RouteAdmitter:
                     )
                     maps_terminal_proof = True
                     terminal_proof_mapped = True
+                elif proved_connection is not None:
+                    surface, height, dependencies = proved_connection
+                    recipe = add_recipe(
+                        query_kind=WalkValidationQueryKind.STANDABLE_CONNECTION,
+                        standable=StandableConnectionQueryArgs(
+                            surface, end_point, start_point, .6, height),
+                        dependencies=dependencies,
+                    )
                 elif (start_point == nodes[start_id].position
                         and end_point == nodes[end_id].position
-                        and abs(start_point[1] - end_point[1]) <= 1.0e-9):
+                        and abs(start_point[1] - end_point[1]) <= .6 + 1.0e-9):
                     recipe = add_recipe(
                         query_kind=WalkValidationQueryKind.SURFACE_EDGE,
                         surface_edge=SurfaceEdgeQueryArgs(
@@ -2453,10 +2342,18 @@ class RouteAdmitter:
             add_owner(
                 DependencyOwnerKind.NON_RECIPE,
                 action_index,
-                remaining,
+                ((remaining - set(relaxed_dependencies))
+                 | (set(relaxed_base_dependencies) - covered_by_action[action_index])
+                 if relaxed_dependencies and action_index == 0 else remaining),
                 fixed_route_id=action.fixed_route.route_id,
             )
 
+        if relaxed_dependencies:
+            # This proof survives geometric leg progress, then is superseded by
+            # a fresh controller proof only after actual body ownership.
+            add_owner(DependencyOwnerKind.NON_RECIPE, 0, relaxed_dependencies,
+                      fixed_route_id=action_route.actions[0].fixed_route.route_id,
+                      owner_id=_admission_proof_owner_id(action_route.route_id))
         provenance: dict[BlockPos, set[str]] = {}
         for owner in owners:
             for position in owner_dependencies[owner.owner_id]:
@@ -2482,6 +2379,11 @@ class RouteAdmitter:
         goal_revision: int,
         changed_cells: tuple[BlockPos, ...],
         edge_probe: LandingEdgeProbe | None = None,
+        connection_fallback_allowed: bool = False,
+        refinement_revision: int = 1,
+        refinement_cursor: int = 0,
+        refinement_parent_id: str | None = None,
+        ground_connections=None,
     ) -> AdmissionResult:
         """Recheck a B07 surface route before it enters the control thread."""
         if type(candidate) is not SurfaceRouteCandidate or type(frame) is not NavigationFrame:
@@ -2500,73 +2402,165 @@ class RouteAdmitter:
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.WORLD_DELTA_MISSING)
         if set(candidate.dependencies).intersection(changed_cells):
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.ROUTE_DEPENDENCIES_CHANGED)
-        resources = self._replay_resources(candidate, candidate.initial_resources,
-                                           candidate.minimum_resources, frame)
-        if type(resources) is AdmissionReason:
-            return AdmissionResult(AdmissionStatus.REJECTED, resources)
-        candidate = replace(candidate, final_resources=resources)
+        if candidate.ground_mode_profiles:
+            profiles = {profile.mode: profile for profile in candidate.ground_mode_profiles}
+            traversal_pairs = {(start, end) for plan in candidate.ground_traversal_plans
+                               for start, end in zip(plan.surface_node_path, plan.surface_node_path[1:])}
+            for start, end, edge in zip(candidate.path, candidate.path[1:], candidate.segments):
+                mode = edge.transition.mode
+                if mode is not MovementMode.SPRINT:
+                    continue
+                selected = profiles.get(mode)
+                if (selected is None
+                        or edge.transition.trajectory_profile_id != selected.motion.profile_id
+                        or edge.transition.environment_id != selected.motion.environment_id
+                        or not edge.transition.minimum_entry_resources.at_least(
+                            ResourceState((("food_points", float(selected.minimum_food_points)),))
+                            if selected.minimum_food_points else ResourceState())):
+                    return AdmissionResult(AdmissionStatus.REJECTED,
+                                           AdmissionReason.ROUTE_CAPABILITIES_CHANGED)
+                if (type(getattr(edge, "requires_ground_traversal_proof", None)) is not bool
+                        or edge.requires_ground_traversal_proof
+                        or (edge.start, edge.end) in traversal_pairs
+                        or abs(start.position[1] - end.position[1]) > .6 + 1.e-9):
+                    return AdmissionResult(AdmissionStatus.REJECTED,
+                                           AdmissionReason.GROUND_TRAVERSAL_PROOF_MISSING)
+                dependencies = (None if ground_connections is None else
+                    ground_connections.get((start.surface, end.surface, edge.body_height_blocks)))
+                status = QueryStatus.FEASIBLE
+                if dependencies is None:
+                    status, dependencies = query_surface_walk_edge(
+                         frame.world, start.surface, end.surface,
+                         body_height_blocks=edge.body_height_blocks, ground_profile=selected.motion)
+                elif not ground_profile_allows_walk_clearance(
+                        selected.motion, frame.world, start.position, end.position,
+                        body_height_blocks=edge.body_height_blocks):
+                    status = QueryStatus.UNSUPPORTED
+                if status is not QueryStatus.FEASIBLE:
+                    return AdmissionResult(AdmissionStatus.REJECTED,
+                                           AdmissionReason.ROUTE_DEPENDENCIES_CHANGED)
         first_edge = candidate.segments[0] if candidate.segments else None
         body_mode = observed_ground_mode(frame.body)
         starts_at_first_action = (
-            type(first_edge) is SurfaceControlledDropEdge
+            first_edge is not None
+            and ACTION_REGISTRY.for_edge(type(first_edge)).may_start_from_own_entry_window
             and first_edge.entry_window is not None
             and body_mode is not None
             and body_fits_segment_entry(
                 first_edge.entry_window, frame.body, body_mode,
             )
         )
-        skip_first_walk_start = False
-        if starts_at_first_action:
-            connected, connection_length, connection_dependencies = True, 0.0, ()
+        relaxed_connection = False
+        relaxed_dependencies: tuple[BlockPos, ...] = ()
+        relaxed_base_dependencies: tuple[BlockPos, ...] = ()
+        traversal_entry = (ground_connections is not None
+            and type(first_edge) is SurfaceWalkEdge and first_edge.requires_ground_traversal_proof
+            and any(plan.surface_node_path[:2] == (first_edge.start, first_edge.end)
+                    and plan.trajectory[0].session == frame.session
+                    and plan.trajectory[0].movement_tick_id == frame.body.movement_tick_id
+                    and plan.trajectory[0].position == frame.body.position
+                    for plan in candidate.ground_traversal_plans))
+        if (ground_connections is not None and frame.body.is_on_ground
+                and (frame.body.position == candidate.path[0].position or traversal_entry)):
+            entry = RouteEntryDecision(RouteEntryKind.CONNECTED, 0., (), 0, None)
         else:
-            connected, connection_length, connection_dependencies = self._connection(
-                candidate, frame,
-            )
-        if not connected:
+            entry = dock_route_entry(candidate, frame, starts_at_first_action=starts_at_first_action,
+                relaxed_admission=self.risk_tiered_tracking.enabled and self.risk_tiered_tracking.admission,
+                connection_fallback_allowed=connection_fallback_allowed)
+        if entry.kind is RouteEntryKind.REJECTED:
             return AdmissionResult(AdmissionStatus.REJECTED,
-                                   AdmissionReason.CURRENT_BODY_CANNOT_CONNECT)
-        forward_entry = self._forward_ground_entry(candidate, frame)
-        if forward_entry is not None:
-            connection_length = forward_entry.length_blocks
-            direct_dependencies = forward_entry.proof.dependencies
-            connection_dependencies = tuple(sorted(
-                set(connection_dependencies) | set(direct_dependencies)
-            ))
-            skip_first_walk_start = True
+                AdmissionReason.ROUTE_CAPABILITIES_CHANGED
+                if entry.connection_status is QueryStatus.UNSUPPORTED
+                else AdmissionReason.CURRENT_BODY_CANNOT_CONNECT)
+        if entry.kind is RouteEntryKind.RELAXED_PENDING:
+            relaxed_connection = True
+        connection_length, connection_dependencies = entry.connection_length, entry.connection_dependencies
+        entry_index = entry.entry_index
+        forward_entry = (self._forward_ground_entry(candidate, frame, selection=entry.forward)
+                         if entry.kind is RouteEntryKind.FORWARD else None)
+        if (forward_entry is not None
+                and forward_entry.connection_transition is not None):
+            connection_profile = next((
+                profile.motion for profile in candidate.ground_mode_profiles
+                if profile.mode is forward_entry.connection_transition.mode
+            ), candidate.ground_profile)
+            if (connection_profile is not None
+                    and not ground_profile_allows_walk_clearance(
+                        connection_profile, frame.world, frame.body.position,
+                        forward_entry.proof.args.position)):
+                return AdmissionResult(AdmissionStatus.REJECTED,
+                                       AdmissionReason.ROUTE_CAPABILITIES_CHANGED)
+        resource_edges = candidate.segments[entry_index:]
+        if (forward_entry is not None
+                and forward_entry.connection_transition is not None):
+            resource_edges = (candidate.segments[entry_index - 1], *resource_edges)
+        resources = self._replay_resources(
+            replace(candidate, segments=resource_edges), candidate.initial_resources,
+            candidate.minimum_resources, frame)
+        if type(resources) is AdmissionReason:
+            return AdmissionResult(AdmissionStatus.REJECTED, resources)
+        candidate = replace(candidate, final_resources=resources)
         if (any(
-                type(edge) is SurfaceWalkEdge
-                and edge.requires_ground_traversal_proof
+                ACTION_REGISTRY.for_edge(type(edge)).edge_requires_ground_traversal_proof(edge)
                 for edge in candidate.segments)
                 and not candidate.ground_traversal_plans):
             return AdmissionResult(
                 AdmissionStatus.REJECTED,
                 AdmissionReason.GROUND_TRAVERSAL_PROOF_MISSING,
             )
-        route_id = self._surface_route_id(candidate)
+        route_id = self._surface_route_id(candidate, refinement_revision)
         terminal_target = None
+        queries = _GoalRegionQueries(frame.world, candidate.ground_profile,
+                                    ground_connections=ground_connections)
         if candidate.goal_state is not None:
             incoming = (candidate.path[-2].position if len(candidate.path) >= 2
                         else frame.body.position)
             terminal_target = self._goal_completion(frame.world, candidate.path[-1].surface,
-                candidate.goal_state, candidate.ground_profile, incoming)
+                candidate.goal_state, candidate.ground_profile, incoming, queries)
             if terminal_target.status is not QueryStatus.FEASIBLE:
                 return AdmissionResult(AdmissionStatus.REJECTED,
                     AdmissionReason.GOAL_STANDING_POINT_NEEDS_INFORMATION if terminal_target.missing_cells
                     else AdmissionReason.GOAL_STANDING_POINT_UNAVAILABLE,
                     missing_cells=terminal_target.missing_cells)
+            completion = terminal_target.completion_region
+            endpoint = candidate.path[-1].position
+            if completion.reference_point == incoming and completion.contains(endpoint):
+                # Keep the proved endpoint when snapping would collapse the final leg.
+                terminal_target = replace(terminal_target, completion_region=replace(
+                    completion, reference_point=endpoint))
         terminal_proofs: list[_StandableQueryProof] = []
         terminal_execution_dependencies: list[
             _ExactTerminalExecutionDependencies
         ] = []
         action_route = self._surface_action_route(
             candidate, frame, connection_length, connection_dependencies, route_id, terminal_target,
-            skip_first_walk_start=skip_first_walk_start,
+            queries=queries,
+            entry_index=entry_index,
             forward_entry=forward_entry,
             terminal_proofs=terminal_proofs,
             terminal_execution_dependencies=terminal_execution_dependencies,
         )
         if action_route is None:
             return AdmissionResult(AdmissionStatus.REJECTED, AdmissionReason.CANDIDATE_HAS_NO_ACTIONS)
+        action_route = self._risk_tiered_action_routes(action_route)
+        if relaxed_connection:
+            evidence = self._relaxed_connection_dependencies(action_route, candidate, frame)
+            if evidence is None:
+                return AdmissionResult(AdmissionStatus.REJECTED,
+                                       AdmissionReason.CURRENT_BODY_CANNOT_CONNECT)
+            relaxed_dependencies = evidence
+            first = action_route.actions[0]
+            relaxed_base_dependencies = first.dependencies
+            first = replace(first, dependencies=tuple(sorted(set(first.dependencies) | set(evidence))))
+            if terminal_execution_dependencies and terminal_execution_dependencies[0].action_index == 0:
+                exact = terminal_execution_dependencies[0]
+                exact = replace(exact, preterminal_dependencies=tuple(sorted(
+                    set(exact.preterminal_dependencies) | set(evidence))))
+                terminal_execution_dependencies[0] = exact
+                first = replace(first, fixed_route=replace(first.fixed_route,
+                    execution_contract=replace(first.fixed_route.execution_contract,
+                        dependencies=exact.execution_dependencies)))
+            action_route = replace(action_route, actions=(first, *action_route.actions[1:]))
         if (forward_entry is not None and terminal_execution_dependencies
                 and terminal_execution_dependencies[0].action_index == 0
                 and len(action_route.actions) == 1
@@ -2577,7 +2571,8 @@ class RouteAdmitter:
             if (proof.args.connection_from == (first.x, first.y, first.z)
                     and proof.args.position == (last.x, last.y, last.z)):
                 connection_length = math.dist(proof.args.connection_from, proof.args.position)
-                forward_entry = _ForwardGroundEntry(connection_length, proof)
+                forward_entry = replace(forward_entry, length_blocks=connection_length,
+                                        proof=proof)
                 connection_dependencies = proof.dependencies
                 exact = replace(terminal_execution_dependencies[0],
                     preterminal_dependencies=(),
@@ -2590,9 +2585,7 @@ class RouteAdmitter:
                     fixed_route=replace(final.fixed_route, execution_contract=contract))
                 action_route = replace(action_route, actions=(final,))
         if any(
-            type(action) is WalkSegment
-            and len({point.y for point in action.fixed_route.points}) > 1
-            and action.traversal_plan is None
+            action_spec(action).requires_height_traversal_proof(action)
             for action in action_route.actions
         ):
             return AdmissionResult(
@@ -2600,7 +2593,14 @@ class RouteAdmitter:
                 AdmissionReason.GROUND_TRAVERSAL_PROOF_MISSING,
             )
 
-        corridor_start = 1 if skip_first_walk_start else 0
+        first = action_route.actions[0]
+        if (entry.connection_fallback_used and body_mode is MovementMode.SPRINT
+                and getattr(first, "fixed_route", None) is not None
+                and (first.transition is None or first.transition.mode is MovementMode.WALK)):
+            first = replace(first, fixed_route=replace(first.fixed_route, sprint_entry_inertia=True))
+            action_route = replace(action_route, actions=(first, *action_route.actions[1:]))
+
+        corridor_start = entry_index
         length = 0.0
         corridor_nodes = [candidate.path[corridor_start]]
         corridor_segments = []
@@ -2637,6 +2637,7 @@ class RouteAdmitter:
             {cell for node in corridor_nodes for cell in node.dependencies}
             | {cell for edge in corridor_segments for cell in edge.dependencies}
             | set(connection_dependencies)
+            | set(relaxed_dependencies)
             | ((set(terminal_execution.exact_dependencies)
                 | set(terminal_target.completion_region.dependencies)
                 if terminal_execution is not None
@@ -2671,14 +2672,24 @@ class RouteAdmitter:
             terminal_execution=terminal_execution,
             completion_proof=(StandableRegionQueryArgs(candidate.path[-1].surface,
                 candidate.goal_state.region, incoming, terminal_target.completion_region)
-                if terminal_target is not None else None),
+                if (terminal_target is not None and terminal_target.completion_region is not None
+                    and candidate.ground_profile is not None
+                    and (terminal_execution is not None
+                         or _uses_strict_action_dependencies(action_route.actions[-1]))) else None),
+            relaxed_dependencies=relaxed_dependencies,
+            relaxed_base_dependencies=relaxed_base_dependencies,
+            ground_connections=ground_connections,
         )
+        from mc2p.motion_nav.rolling_ground_route import supports_rolling_refinement
+        refinement_source = candidate if self.rolling_ground and supports_rolling_refinement(candidate) else None
         active = ActiveRoute(
-            route_id, 1, candidate.request_id, candidate.goal_id,
+            route_id, refinement_revision, candidate.request_id, candidate.goal_id,
             candidate.goal_revision, candidate.world_session, None,
             full_length, connection_length, connection_dependencies, corridor,
             action_route, candidate.goal_state, candidate.request_sequence,
-            candidate.work_identity, validation_plan,
+            candidate.work_identity, validation_plan, refinement_source,
+            refinement_cursor, refinement_parent_id,
+            admission_observation_sequence_id=frame.body.sequence_id,
         )
         return AdmissionResult(AdmissionStatus.ACCEPTED,
                                AdmissionReason.CANDIDATE_ADMITTED, active)
@@ -2703,11 +2714,11 @@ class ActiveRouteTracker:
     """Own runtime proof progress and legacy corridor facts for one route."""
 
     def __init__(self, route: ActiveRoute,
-                 candidate: RouteCandidate | SurfaceRouteCandidate | None = None,
+                 candidate: SurfaceRouteCandidate | None = None,
                  *, maximum_corridor_blocks: float = 8.0) -> None:
         if (type(route) is not ActiveRoute
                 or (candidate is not None and type(candidate) not in (
-                    RouteCandidate, SurfaceRouteCandidate,
+                    SurfaceRouteCandidate,
                 ))):
             raise ContractViolation("route tracker requires an active route")
         if candidate is not None and route.source_request_id!=candidate.request_id:
@@ -2734,9 +2745,7 @@ class ActiveRouteTracker:
         self._progress_epoch = 0
         if self._plan is None:
             self._active_owner_dependencies: dict[str, set[BlockPos]] = {}
-            self._fallback_dependencies = set(route.connection_dependencies) | set(
-                route.action_route.dependencies
-            )
+            self._fallback_dependencies = set(route.dependencies)
         else:
             self._active_owner_dependencies = {
                 owner.owner_id: set(
@@ -2785,6 +2794,7 @@ class ActiveRouteTracker:
         refreshed: tuple[BlockPos, ...] = (),
         missing: tuple[BlockPos, ...] = (),
         queries_used: int = 0,
+        current_action_affected: bool = True,
     ) -> ActiveRouteValidation:
         return ActiveRouteValidation(
             disposition, reason, self.identity,
@@ -2792,6 +2802,7 @@ class ActiveRouteTracker:
             tuple(sorted(set(refreshed))),
             tuple(sorted(set(missing))),
             queries_used,
+            current_action_affected=current_action_affected,
         )
 
     def prepare_progress(
@@ -2955,12 +2966,33 @@ class ActiveRouteTracker:
         )
         return self.commit_progress(plan)
 
+    def retire_admission_proof(self, evidence: RouteProgressEvidence) -> None:
+        """Replace only the initial candidate proof after owned control revalidation.
+
+        Body ownership and the fresh complete lease/release proof are checked by
+        the supervisor and RouteControl. Ordinary progress alone cannot retire it.
+        """
+        if (type(evidence) is not RouteProgressEvidence
+                or self._progress_failure is not None
+                or self._plan is None
+                or evidence.action_index != self._current_action_index
+                or evidence.action_index != 0
+                or self._last_progress.get(0) != evidence.progress_blocks
+                or self.route.action_route.actions[0].fixed_route.route_id
+                    != evidence.fixed_route_id):
+            raise ContractViolation("admission proof retirement needs committed current progress")
+        owner_id = _admission_proof_owner_id(self.route.route_id)
+        if owner_id in self._active_owner_dependencies:
+            self._active_owner_dependencies.pop(owner_id)
+            self._progress_epoch += 1
+
     def validate(
         self,
         world: WorldView,
         changed_cells: tuple[BlockPos, ...],
         *,
         ground_profile: GroundMotionProfile | None = None,
+        ground_modes: GroundModeProfiles | None = None,
         action_index: int | None = None,
         expected_identity: ActiveRouteValidationIdentity | None = None,
         query_cache: WorldQueryCache | None = None,
@@ -3008,14 +3040,13 @@ class ActiveRouteTracker:
                 ActiveRouteValidationReason.NO_INTERSECTION,
             )
         effective_dependencies = self.effective_dependencies
-        affected = tuple(sorted(
-            set(changed_cells).intersection(effective_dependencies)
-        ))
-        if not affected:
+        affected_cells = set(changed_cells).intersection(effective_dependencies)
+        if not affected_cells:
             return self._validation(
                 ActiveRouteValidationDisposition.UNAFFECTED,
                 ActiveRouteValidationReason.NO_INTERSECTION,
             )
+        affected = tuple(sorted(affected_cells))
         if self._plan is None:
             return self._validation(
                 ActiveRouteValidationDisposition.STOP,
@@ -3025,7 +3056,7 @@ class ActiveRouteTracker:
         owner_refs = tuple(sorted({
             owner_ref
             for owner_ref, dependencies in self._active_owner_dependencies.items()
-            if set(affected).intersection(dependencies)
+            if affected_cells.intersection(dependencies)
         }))
         owners = {owner.owner_id: owner for owner in self._plan.owners}
         if not owner_refs or any(owner_ref not in owners for owner_ref in owner_refs):
@@ -3034,27 +3065,45 @@ class ActiveRouteTracker:
                 ActiveRouteValidationReason.OWNER_REFERENCE_INVALID,
                 affected=affected,
             )
+        replay_owners: dict[str, list[DependencyOwner]] = {}
+        stop_reason = None
+        missing_cells: tuple[BlockPos, ...] = ()
+        current_action_affected = False
+
+        def record_stop(
+            reason: ActiveRouteValidationReason,
+            failed_owners: tuple[DependencyOwner, ...] | list[DependencyOwner],
+            missing: tuple[BlockPos, ...] = (),
+        ) -> None:
+            nonlocal stop_reason, missing_cells, current_action_affected
+            if stop_reason is None:
+                stop_reason = reason
+                missing_cells = missing
+            current_action_affected |= any(
+                owner.action_index is None or owner.action_index <= self._current_action_index
+                for owner in failed_owners
+            )
+
         for owner_ref in owner_refs:
             owner = owners[owner_ref]
             if owner.kind is DependencyOwnerKind.STRICT_ACTION:
-                return self._validation(
-                    ActiveRouteValidationDisposition.STOP,
-                    ActiveRouteValidationReason.STRICT_OWNER_CHANGED,
-                    affected=affected,
-                )
-            if owner.kind is DependencyOwnerKind.NON_RECIPE:
-                return self._validation(
-                    ActiveRouteValidationDisposition.STOP,
-                    ActiveRouteValidationReason.NON_RECIPE_OWNER_CHANGED,
-                    affected=affected,
-                )
-            if owner.recipe_ref is None:
+                action = self.route.action_route.actions[owner.action_index]
+                owner_changes = self._active_owner_dependencies[owner_ref].intersection(affected_cells)
+                if not action_spec(action).preserves_changed_dependencies(action, world, owner_changes):
+                    record_stop(ActiveRouteValidationReason.STRICT_OWNER_CHANGED, (owner,))
+            elif owner.kind is DependencyOwnerKind.NON_RECIPE:
+                record_stop(ActiveRouteValidationReason.NON_RECIPE_OWNER_CHANGED, (owner,))
+            elif owner.recipe_ref is None:
                 return self._validation(
                     ActiveRouteValidationDisposition.STOP,
                     ActiveRouteValidationReason.OWNER_REFERENCE_INVALID,
                     affected=affected,
                 )
-        recipe_refs = tuple(sorted({owners[ref].recipe_ref for ref in owner_refs}))
+            else:
+                replay_owners.setdefault(owner.recipe_ref, []).append(owner)
+        if not replay_owners and stop_reason is None:
+            return self.unaffected()
+        recipe_refs = tuple(sorted(replay_owners))
         region_queries = sum(self._plan.recipe(ref).query_kind is WalkValidationQueryKind.STANDABLE_REGION
                              for ref in recipe_refs)
         if len(recipe_refs) > 2 + min(1, region_queries):
@@ -3072,6 +3121,11 @@ class ActiveRouteTracker:
         if (type(query_cache) is not WorldQueryCache
                 or query_cache.world is not world):
             raise ContractViolation("route validation cache belongs to another world")
+        if ground_modes is not None and type(ground_modes) is not GroundModeProfiles:
+            raise ContractViolation("route validation ground modes must be typed")
+        available_profiles = (() if ground_profile is None else (ground_profile,))
+        if ground_modes is not None:
+            available_profiles += tuple(mode.motion for mode in ground_modes.modes.values())
         updates: dict[str, tuple[BlockPos, ...]] = {}
         before_queries = budget.queries_used
         status_reason = {
@@ -3082,16 +3136,17 @@ class ActiveRouteTracker:
         }
         for recipe_ref in recipe_refs:
             recipe = self._plan.recipe(recipe_ref)
-            if (ground_profile is None
-                    or ground_profile != recipe.ground_profile
-                    or GroundCapabilityIdentity.from_profile(ground_profile)
+            selected_profile = next((profile for profile in available_profiles
+                                     if profile == recipe.ground_profile), None)
+            if (selected_profile is None
+                    or GroundCapabilityIdentity.from_profile(selected_profile)
                         != recipe.capability):
-                return self._validation(
-                    ActiveRouteValidationDisposition.STOP,
+                record_stop(
                     ActiveRouteValidationReason.CAPABILITY_IDENTITY_CHANGED,
-                    affected=affected,
-                    queries_used=budget.queries_used - before_queries,
+                    replay_owners[recipe_ref],
                 )
+                current_action_affected = True
+                continue
             if not budget.consume():
                 return self._validation(
                     ActiveRouteValidationDisposition.STOP,
@@ -3103,17 +3158,20 @@ class ActiveRouteTracker:
                 recipe, world, query_cache=query_cache,
             )
             if status is not QueryStatus.FEASIBLE:
-                reason = status_reason[status]
-                return self._validation(
-                    ActiveRouteValidationDisposition.STOP, reason,
-                    affected=affected,
-                    missing=(dependencies if status is QueryStatus.NEEDS_INFORMATION
-                             else ()),
-                    queries_used=budget.queries_used - before_queries,
+                record_stop(
+                    status_reason[status], replay_owners[recipe_ref],
+                    dependencies if status is QueryStatus.NEEDS_INFORMATION else (),
                 )
-            for owner_ref in owner_refs:
-                if owners[owner_ref].recipe_ref == recipe_ref:
-                    updates[owner_ref] = dependencies
+                continue
+            for owner in replay_owners[recipe_ref]:
+                updates[owner.owner_id] = dependencies
+        if stop_reason is not None:
+            return self._validation(
+                ActiveRouteValidationDisposition.STOP, stop_reason,
+                affected=affected, missing=missing_cells,
+                queries_used=budget.queries_used - before_queries,
+                current_action_affected=current_action_affected,
+            )
         refreshed: set[BlockPos] = set()
         for owner_ref, dependencies in updates.items():
             prior = self._active_owner_dependencies[owner_ref]
@@ -3133,9 +3191,7 @@ class ActiveRouteTracker:
             raise ContractViolation("route tracker changes must be immutable")
         if self.candidate is None:
             raise ContractViolation("legacy corridor changes require a source candidate")
-        dependencies=(set(self.candidate.dependencies)
-                      | set(self.route.connection_dependencies)
-                      | set(self.route.action_route.dependencies))
+        dependencies = set(self.candidate.dependencies) | set(self.route.dependencies)
         self._invalidated.update(cell for cell in changed_cells if cell in dependencies)
 
     def update(self, progress_blocks: float) -> CorridorUpdate:
@@ -3155,13 +3211,15 @@ class ActiveRouteTracker:
         for first,second in zip(positions,positions[1:]):
             lengths.append(lengths[-1]+math.dist(first,second))
         final = self.route.action_route.actions[-1] if self.route.action_route is not None else None
-        if (type(final) is WalkSegment and final.traversal_plan is None
-                and len(lengths) >= 2):
+        terminal_length = (None if final is None else
+            ACTION_REGISTRY.for_type(type(final)).terminal_path_length_override(
+                final, self.route.fixed_route_length_blocks, self.route.connection_length_blocks))
+        if terminal_length is not None and len(lengths) >= 2:
             # The final graph interval includes the actual terminal tail.
             # A retained centre-then-target connection is longer than a direct
             # chord; substituting only the endpoint loses that distinction.
             lengths[-1] = max(lengths[-2],
-                self.route.fixed_route_length_blocks - self.route.connection_length_blocks)
+                terminal_length)
         start=0
         while start+1<len(lengths) and lengths[start+1]<=graph_progress+1e-9:
             start+=1
@@ -3181,16 +3239,7 @@ class ActiveRouteTracker:
         ))
         corridor=ExecutableCorridor(tuple(node.node_id for node in nodes),dependencies,
                                     remaining_connection+length,nodes[-1].node_id)
-        route=ActiveRoute(self.route.route_id,self.route.route_revision,
-                          self.route.source_request_id,self.route.goal_id,
-                          self.route.goal_revision,self.route.world_session,
-                          self.route.fixed_route,self.route.fixed_route_length_blocks,
-                          self.route.connection_length_blocks,
-                          self.route.connection_dependencies,corridor,
-                          self.route.action_route,self.route.goal_state,
-                          self.route.planning_generation,
-                          self.route.work_identity,
-                          self.route.validation_plan)
+        route = replace(self.route, corridor=corridor)
         self.route=route
         if self._invalidated.intersection(dependencies):
             return CorridorUpdate(CorridorStatus.BLOCKED_BY_CHANGE,route,

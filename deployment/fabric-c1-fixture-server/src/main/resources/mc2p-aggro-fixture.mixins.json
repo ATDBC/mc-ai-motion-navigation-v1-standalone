@@ -1,0 +1,13 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.mc2p.fixture.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "refmap": "mc2p-aggro-fixture.refmap.json",
+  "mixins": [
+    "AggroSendMixin", "AggroAttackMixin", "AggroDamageMixin", "AggroSamplerMixin",
+    "CreeperFuseAccessor", "TruthShieldMixin", "TruthPlayerDamageMixin", "TruthExplosionMixin", "TruthSwingMixin",
+    "TruthArrowImpactMixin"
+  ],
+  "injectors": {"defaultRequire": 1}
+}

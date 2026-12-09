@@ -12,7 +12,6 @@ from unittest.mock import patch
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds
 from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET
-from mc2p.motion_nav.prepared_motion import SnapshotLeaseStatus
 from mc2p.motion_nav.world_model import (
     BlockGeometry,
     ImmutableWorldSection,
@@ -20,7 +19,7 @@ from mc2p.motion_nav.world_model import (
     WorldKnowledge,
     WorldSessionId,
 )
-from mc2p.motion_nav.world_snapshot import DependencyStatus, seal_snapshot_version
+from mc2p.motion_nav.world_snapshot import DependencyStatus
 
 
 class SnapshotMaterializationTests(unittest.TestCase):
@@ -64,14 +63,6 @@ class SnapshotMaterializationTests(unittest.TestCase):
         old_geometry = self.world.view().geometry_revision
         old_versions = old_section.dependency_versions
         old_live_view = self.world.view()
-        sealed = seal_snapshot_version(old, JAVA_1_21_RULESET)
-        self.assertTrue(self.world.publish_sealed_snapshot(old, sealed))
-        self.assertIs(
-            self.world.acquire_published_snapshot(
-                self.bounds(0), ruleset=JAVA_1_21_RULESET,
-            ).status,
-            SnapshotLeaseStatus.READY,
-        )
 
         with patch.object(
             ImmutableWorldSection,
@@ -90,12 +81,6 @@ class SnapshotMaterializationTests(unittest.TestCase):
         self.assertIs(
             self.world.dependency_changes(old_section.dependency_versions).status,
             DependencyStatus.CHANGED,
-        )
-        self.assertIs(
-            self.world.acquire_published_snapshot(
-                self.bounds(0), ruleset=JAVA_1_21_RULESET,
-            ).status,
-            SnapshotLeaseStatus.NOT_READY,
         )
         with self.assertRaisesRegex(ContractViolation, "expired"):
             old_live_view.cell(position)

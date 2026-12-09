@@ -1,0 +1,27 @@
+{
+  "files": {
+    "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/DeploymentSession.java": "9a0084e9882d2fb87b483df1abff580cfc2607fcf83743ec759d32814770e642",
+    "mc2p/backends/client_behavior_payload.py": "e5e860a426f7e22ae791ce9bda887c6277c29de64236f762b03e2427a267d50b",
+    "mc2p/backends/fabric_behavior.py": "bcc7e5183ad4755a8263158e9c3666978468e5cd00305abcaf9642f9d0e48e5d",
+    "mc2p/backends/runtime_overlays/mc121_actions/ClientActionRequest.java": "aed049a2caa2342b5bfef532c6eb20dfe497daf94314a3443c76bef77eb055d4",
+    "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java": "faf924dd08f1ad38870ce1c779d23393fd24fca9c315deaa4c15b71680d76c7f",
+    "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorInput.java": "6095b720fe4fb93529bdd82ebfa28b5dc6206ace8afd9cd30a50c2920bb3ff4d",
+    "mc2p/backends/runtime_overlays/mc121_actions/ClientScheduledMovementStream.java": "90cef8f5c8087c6be5e4d390fc20a2c1e0b60dbc424a41d0ac31312dc68b04f6",
+    "mc2p/contracts/action_receipt.py": "978d9e34a800406517c1e3f1f88937be4dc5186e83f0eb001376b4cd43e42827",
+    "mc2p/contracts/action_v1.py": "62902a590ed8fb6ff14f5967bfda0b7cab7c962cb6722c24856be072f272d4f1",
+    "mc2p/contracts/motion_activation.py": "219cd5b6e7498ab6ae99c21296f54d1bcbef1bbf25b8ccb246dd57b12769bafd",
+    "mc2p/motion_nav/action_route_executor.py": "d12e168b368372cce977cc9b4bd3899345573ed76056951c503c34ae800481e6",
+    "mc2p/motion_nav/motion_candidate.py": "6effaa1e8f14f7fe03e9d0cfc1a921729d109cc546d330f7b60ecd5fe0423eda",
+    "mc2p/motion_nav/navigation_session.py": "a62326d049dd9ccd46fb893904af4884374be21a506bebdea085478400abe238",
+    "mc2p/motion_nav/online_motion.py": "3f3d13ffbfc073255d17bb68be7c3e985670062768f7bf4cdebfc5aee7586941",
+    "mc2p/runtime/backend_v1.py": "efee7fef0756f7ca99e172d1d168c16faefecabe479e38c93800f03cade10858",
+    "mc2p/runtime/player_runtime_v1.py": "2294cb0e6f7e26e99b5832eaba9cc019f64236f58e8736323956b6587721daba",
+    "mc2p/runtime/transport_lifecycle.py": "314673cbbbc525ddb4db2df7b86aadf9621f76d94da066aa3f0c9b1e131a93b1",
+    "mc2p/skills/navigation_session_driver.py": "6441f85246ad0648a56458705f281fca7debb7ddf4ac0b379d70a9c9d07ae8ca"
+  },
+  "normalization": "CRLF_TO_LF",
+  "previous_d133_current_record_sha256": "a6dce677ddab6e3d429123a839588f026283b1d9e9ecbaee0684bb6d5fecedf4",
+  "schema": "mc2p.public-production-semantic-hashes.v1",
+  "scope": "D134-1 fallback, D134-2 bounded v3 protocol, and D134-3 formal Runtime/ledger/executor chain",
+  "status": "current"
+}

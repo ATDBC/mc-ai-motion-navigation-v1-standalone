@@ -13,7 +13,12 @@ public final class DemoControlConnectionTest {
                     System.out.println(message); System.out.flush();
                 }
                 if (connection.isReady() && !sent) {
-                    if (!connection.submit(new DemoCommand("follow_status", null, null))) throw new AssertionError();
+                    try {
+                        connection.submit(new DemoCommand("fight_select", null, null, "flat"));
+                        throw new AssertionError("invalid fight accepted");
+                    } catch (IllegalArgumentException expected) {}
+                    if (!connection.submit(new DemoCommand("fight_select", null, null, "skeleton_shield")))
+                        throw new AssertionError();
                     sent = true;
                 }
                 if (connection.failure() != null) {

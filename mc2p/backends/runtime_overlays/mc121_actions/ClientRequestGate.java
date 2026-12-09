@@ -73,6 +73,11 @@ public final class ClientRequestGate {
         return ticksRemaining > 0 && now - leaseStart < leaseBudget;
     }
 
+    public long remainingWallBudgetNs(long now) {
+        requireOwnerThread();
+        return leaseBudget - (now - leaseStart);
+    }
+
     public boolean wallClockExpired(long now) {
         requireOwnerThread();
         // Logical exhaustion is intentionally separate: vanilla may still consume the last input edge.

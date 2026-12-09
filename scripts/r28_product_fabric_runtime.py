@@ -10,7 +10,7 @@ from dataclasses import asdict
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue
 from scripts.control_probe_core import append_jsonl
 from scripts.r25_planning_information_runtime import _task
 from tests.sim.runner import _goal
@@ -90,7 +90,8 @@ def run_r28_product_runtime(runtime, backend, episode, directory, deadline_ns, f
                                "forward": movement.forward, "strafe": movement.strafe, "jump": movement.jump}}
                     rows.append(row)
                     append_jsonl(directory / "r28-product-frames.jsonl", row)
-                    if result.report.failure is not None:
+                    if (result.report.failure is not None
+                            and not remote_rejection_can_continue(runtime, result)):
                         raise RuntimeError(result.report.failure)
                 frame = runtime.navigation_observation_adapter.latest_frame
                 trials.append({"id": name, "outcome": driver.state.value, "reason": driver.reason,
@@ -183,7 +184,8 @@ def run_batch5(runtime,backend,episode,directory,deadline_ns,fixture_writer,
                     state=driver.state.value,reason=driver.reason,prepare_ns=prepared-begun,
                     roundtrip_ns=elapsed,injection_requested=inject,actual_tick_offset=applied,
                     diagnostics=asdict(session.diagnostics),winning_activity=asdict(fd.movement_activity) if fd.movement_activity else None))
-                if result.report.failure is not None:raise RuntimeError(result.report.failure)
+                if (result.report.failure is not None
+                        and not remote_rejection_can_continue(runtime, result)):raise RuntimeError(result.report.failure)
             terminal_reason=driver.reason
             trials.append(dict(id=name,family=family,direction=direction,outcome=driver.state.value,reason=terminal_reason,
                 task_success=driver.state==RuntimeNavigationDriverState.SUCCESS,bounded_result=driver.state in {RuntimeNavigationDriverState.SUCCESS,RuntimeNavigationDriverState.FAILED,RuntimeNavigationDriverState.CANCELLED},

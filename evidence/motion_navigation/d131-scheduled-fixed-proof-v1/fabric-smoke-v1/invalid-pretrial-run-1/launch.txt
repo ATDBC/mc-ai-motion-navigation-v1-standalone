@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 2956, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 2715, in main
+    bound_java = validate_bound_environment(os.environ, repository_root=ROOT)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d128_repository_jdk.py", line 192, in validate_bound_environment
+    raise ExportViolation("D128 repository JDK environment identity differs")
+scripts.export_motion_navigation_standalone.ExportViolation: D128 repository JDK environment identity differs

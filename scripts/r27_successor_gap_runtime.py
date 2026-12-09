@@ -6,7 +6,7 @@ from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.motion_nav.world_model import Aabb, CellKnowledge
 from mc2p.motion_nav.navigation_session import NavigationSession
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue
 from mc2p.motion_nav.motion_worker import GapMotionSolveResult, _execute_job
 from mc2p.motion_nav.motion_solver import SolveResult, SolveStatus
 from scripts.control_probe_core import append_jsonl
@@ -71,7 +71,8 @@ def run_successor_gap_case(runtime, task, profile, profiles, directory, deadline
         for _ in range(60):
             result = driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 500_000_000))
             diagnostic()
-            if result.report.failure is not None:
+            if (result.report.failure is not None
+                    and not remote_rejection_can_continue(runtime, result)):
                 raise RuntimeError(f"R27 original control failed: {result.report.failure}")
             if worker.jobs:
                 break
@@ -98,7 +99,8 @@ def run_successor_gap_case(runtime, task, profile, profiles, directory, deadline
         for _ in range(60):
             result = driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 500_000_000))
             diagnostic()
-            if result.report.failure is not None:
+            if (result.report.failure is not None
+                    and not remote_rejection_can_continue(runtime, result)):
                 raise RuntimeError(f"R27 successor control failed: {result.report.failure}")
             if len(worker.jobs) > 1:
                 break
@@ -109,7 +111,8 @@ def run_successor_gap_case(runtime, task, profile, profiles, directory, deadline
             SolveResult(SolveStatus.INTERNAL_ERROR), 0, old.work_identity))
         result = driver.tick(profile, min(deadline_ns, time.perf_counter_ns() + 500_000_000))
         diagnostic()
-        if result.report.failure is not None or successor.report.terminal:
+        if ((result.report.failure is not None
+                and not remote_rejection_can_continue(runtime, result)) or successor.report.terminal):
             raise RuntimeError("R27 old failure changed the successor")
         worker.results.extend((_execute_job(new), _execute_job(old)))
         for tick in range(1, 81):
@@ -119,7 +122,8 @@ def run_successor_gap_case(runtime, task, profile, profiles, directory, deadline
                 "tick": tick, "observation": runtime.observation.sequence_id,
                 "report": asdict(successor.report),
                 "owners": [asdict(owner) for owner in successor.async_work_diagnostics]})
-            if result.report.failure is not None or driver.state in {RuntimeNavigationDriverState.SUCCESS, RuntimeNavigationDriverState.FAILED, RuntimeNavigationDriverState.CANCELLED}:
+            if ((result.report.failure is not None
+                    and not remote_rejection_can_continue(runtime, result)) or driver.state in {RuntimeNavigationDriverState.SUCCESS, RuntimeNavigationDriverState.FAILED, RuntimeNavigationDriverState.CANCELLED}):
                 break
         row = {"passed": driver.state == RuntimeNavigationDriverState.SUCCESS, "old": asdict(old.work_identity),
                "new": asdict(new.work_identity), "successor_report_reason": successor.diagnostics.reason,

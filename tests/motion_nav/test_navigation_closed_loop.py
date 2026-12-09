@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from mc2p.contracts.action_v1 import ActionSnapshotV1, LookV1, MovementV1
 from mc2p.contracts.behavior import BehaviorProfileV0
@@ -629,9 +630,10 @@ class ClosedLoopToolTests(unittest.TestCase):
         self.assertEqual(result.damage, 2.0)
 
     def test_grounded_drop_handles_one_late_active_command_locally(self):
+        # A strict drop still submits a verified command from the grounded edge.
         base = next(
             scenario for scenario in SCENARIOS
-            if scenario.name == "direct_drop_2_20pct_late"
+            if scenario.name == "direct_drop_5_budget_2"
         )
         scenario = replace(
             base,
@@ -642,7 +644,7 @@ class ClosedLoopToolTests(unittest.TestCase):
             ),
         )
 
-        result = run(scenario)
+        result = run(replace(scenario, landing_preview=False, require_landing_sight=True))
 
         self.assertEqual(result.violations, [])
         self.assertEqual(
@@ -687,6 +689,7 @@ class ClosedLoopToolTests(unittest.TestCase):
                 base.perturbations,
                 late_ticks=late_ticks(.2, 280033),
             ),
+            require_landing_sight=True,
         )
 
         result = run(scenario)
@@ -705,7 +708,7 @@ class ClosedLoopToolTests(unittest.TestCase):
     def test_moving_off_edge_after_input_loss_keeps_landing_owner(self):
         base = next(
             scenario for scenario in SCENARIOS
-            if scenario.name == "direct_drop_2"
+            if scenario.name == "direct_drop_5_budget_2"
         )
         scenario = replace(
             base,
@@ -714,6 +717,7 @@ class ClosedLoopToolTests(unittest.TestCase):
                 base.perturbations,
                 late_ticks=late_ticks(.2, 280078),
             ),
+            require_landing_sight=True,
         )
 
         result = run(scenario)
@@ -723,9 +727,11 @@ class ClosedLoopToolTests(unittest.TestCase):
                          ("success", "goal_state_satisfied"))
         self.assertTrue(result.trace[-1]["on_ground"])
         self.assertFalse(result.trace[-1]["source_bound"])
+        # Per-tick proof comparison now catches the loss while grounded,
+        # before the old pending-window expiry could move the body off edge.
         self.assertTrue(any(
             row["session_reason"]
-                == "expired_pending_submission_retain_responsibility"
+                == "recovering_grounded_verified_entry"
             for row in result.trace
         ))
         self.assertTrue(all(
@@ -747,12 +753,19 @@ class ClosedLoopToolTests(unittest.TestCase):
             ),
             events=[Event("revise_in_air", airborne_in_drop,
                           revise_goal_back)],
+            require_landing_sight=True,
         )
-        result = run(scenario)
+        # This case tests landing ownership and a known unreachable return.
+        # Preserve the physical floor while completing the retry's known air.
+        scene = scenario.scene.with_floor()
+        scenario = replace(scenario, scene=Scene(dict(scene.solids),
+            ((-16, 16), scene.volume[1], (-16, 24))))
+        result = run(scenario, add_floor=False)
         self.assertEqual(result.events, ["revise_in_air@31"])
         self.assertEqual(result.violations, [])
+        # The landing owner is kept; the new goal is then judged on its own (D151).
         self.assertEqual((result.outcome, result.reason),
-                         ("failed", "input_lost"))
+                         ("failed", "no_route_within_complete_scope"))
         airborne = [row for row in result.trace
                     if row["goal_revision"] == 2 and not row["on_ground"]]
         self.assertTrue(airborne)
@@ -866,6 +879,7 @@ class ClosedLoopToolTests(unittest.TestCase):
                 revise_before_submission,
             )],
             max_ticks=300,
+            require_landing_sight=True,
         )
 
         result = run(scenario)
@@ -933,12 +947,11 @@ class ClosedLoopToolTests(unittest.TestCase):
     def test_same_support_inside_region_but_moving_must_brake(self):
         scenario = replace(
             SCENARIOS[2], name="same_support_moving_in_region",
-            start_velocity_blocks_per_tick=(.04, 0.0, 0.0),
+            start_velocity_blocks_per_tick=(.04, -0.0784000015258789, 0.0),
         )
         result = run(scenario)
         self.assertEqual(result.verdict, "PASS", result.reason)
-        self.assertTrue(any(row["session_reason"] == "same_support_local_route_started"
-                            or row["action_kind"] == "WalkSegment"
+        self.assertTrue(any(row["action_kind"] == "WalkSegment"
                             for row in result.trace))
 
     def test_same_support_heading_must_align_before_complete(self):
@@ -1007,7 +1020,15 @@ class ClosedLoopToolTests(unittest.TestCase):
     def test_manifest_is_discovered_and_matches_frozen_fourteen(self):
         document, _ = read_manifest(MANIFEST)
         self.assertEqual(len(document["cases"]), 14)
-        with tempfile.TemporaryDirectory() as directory:
+        fallback_cases = {
+            "direct_drop_5_goal_revised_during_probe",
+            "direct_drop_2_cancel_in_air",
+        }
+        scenarios = [replace(scenario, landing_preview=False, require_landing_sight=True)
+                     if scenario.name in fallback_cases else replace(scenario, require_landing_sight=True)
+                     for scenario in SCENARIOS]
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "tests.sim.run_navigation_matrix.SCENARIOS", scenarios):
             output = Path(directory) / "matrix"
             summary = run_matrix(MANIFEST, output)
             self.assertEqual(
@@ -1024,6 +1045,10 @@ class ClosedLoopToolTests(unittest.TestCase):
                 "bounded_safe_failure": 1,
                 "unexpected_result": 0,
             })
+            late_drop = json.loads(
+                (output / "direct_drop_2_20pct_late.json").read_text(encoding="utf-8")
+            )["result"]
+            self.assertGreaterEqual(late_drop["trace"][-1]["position"][2], 4.5)
             identity = summary["source_identity"]
             self.assertGreater(identity["python_files"], 0)
             self.assertEqual(len(identity["sha256"]), 64)

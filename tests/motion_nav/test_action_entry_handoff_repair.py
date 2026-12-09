@@ -1,6 +1,8 @@
 """D092 RED checks for generic entry yaw and anticipated-work retirement."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import json
 import math
@@ -184,7 +186,10 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
             return ()
 
         import tests.sim.runner as runner
-        with patch.object(runner, "_goal", lambda *_args, **_kwargs: goal):
+        profiles = replace(runner.NavigationSessionProfiles.load(runner.CONFIG),
+                           ground_modes=None)
+        with patch.object(runner, "_goal", lambda *_args, **_kwargs: goal), \
+                patch.object(runner.NavigationSessionProfiles, "load", return_value=profiles):
             result = run(scenario, control_step=control)
 
         jumps = [row for row in result.trace if row["applied_movement"]["jump"]]
@@ -236,7 +241,13 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
             context.driver.tick(BehaviorProfileV0(), context.clock[0] + 500_000_000)
             return ()
 
-        result = run(scenario, control_step=control)
+        # T197 turned the corner release off by default. This case covers the
+        # yaw repair on the older braking approach, so keep the old 1.20 here.
+        from functools import partial
+        from mc2p.motion_nav.fixed_route import FixedRouteConfig
+        with patch("mc2p.motion_nav.actions.walk.FixedRouteConfig",
+                   partial(FixedRouteConfig, corner_speed_blocks_per_second=1.20)):
+            result = run(scenario, control_step=control)
         jumps = [row for row in result.trace if row["applied_movement"]["jump"]]
         self.assertTrue(jumps, "the formal route never entered JumpUp")
         jump = jumps[0]
@@ -286,7 +297,10 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
         external = _HoldExternalLook()
 
         import tests.sim.runner as runner
-        with patch.object(runner, "_goal", lambda *_args, **_kwargs: goal):
+        profiles = replace(runner.NavigationSessionProfiles.load(runner.CONFIG),
+                           ground_modes=None)
+        with patch.object(runner, "_goal", lambda *_args, **_kwargs: goal), \
+                patch.object(runner.NavigationSessionProfiles, "load", return_value=profiles):
             result = run(scenario, control_step=external)
 
         self.assertNotEqual(result.outcome, "success")
@@ -307,20 +321,8 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
         self.assertTrue(all(row["runtime_failure"] is None for row in result.trace))
 
     def test_repeated_stale_anticipated_results_keep_one_job_and_end_bounded(self):
-        case = next(
-            case for case in materialized_manifest()["support_region_cases"]
-            if case["id"] == "f2s/column_top/product/east/normal"
-        )
-        goal = replace(
-            goal_for(tuple(case["goal"]), case["target"]),
-            region=Aabb(*case["goal_box"]),
-        )
-        scenario = Scenario(
-            case["id"] + "/stale-loop",
-            scene_for(case), tuple(case["start"]), tuple(case["goal"]),
-            case["yaw_degrees"], max_ticks=case["max_ticks"],
-            expect="failed",
-        )
+        from tests.motion_nav.test_action_continuity_formal import _gap_case
+        scenario = replace(_gap_case(), name='gap/stale-loop', max_ticks=400, expect='failed')
         external = _HoldExternalLook()
         workers = []
         maximum_mailboxes = 0
@@ -338,7 +340,7 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
                 maximum_mailboxes,
                 len(context.session.active_motion_mailboxes),
             )
-            coordinator = context.session._supervisor.route
+            coordinator = context.session._coordinator
             if isinstance(coordinator, MotionRouteCoordinator):
                 maximum_failures = max(
                     maximum_failures,
@@ -346,13 +348,7 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
                 )
             return selected
 
-        import tests.sim.runner as runner
-        with patch.object(runner, "_goal", lambda *_args, **_kwargs: goal):
-            result = run(
-                scenario,
-                control_step=control,
-                motion_factory=factory,
-            )
+        result = run(scenario, control_step=control, motion_factory=factory)
 
         self.assertEqual(len(workers), 1)
         self.assertGreaterEqual(workers[0].submitted, 2,
@@ -495,10 +491,7 @@ class ActionEntryHandoffRepairTests(unittest.TestCase):
             ActionRoute("stale-anticipated", (first, second)),
             planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         retry = RetryLedger("motion-task")
         scope = AsyncComputationScope(route.world_session, retry.task_id, 1)
         with MotionSolverWorker(max_pending=1) as worker:

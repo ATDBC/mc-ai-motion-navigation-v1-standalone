@@ -1,0 +1,496 @@
+{
+  "schema_version": "mc2p.sound-profile.v1",
+  "subtitle_source": "Minecraft Java 1.21 asset index 1.21-17, minecraft/sounds.json (SHA-1 09eab141cce7550f9a74c65db0e9abbb342cf50f)",
+  "sounds": {
+    "entity.creeper.primed": {
+      "meaning": "creeper_ignition",
+      "species": "minecraft:creeper",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.creeper.primed"
+        ],
+        "trigger": "creeper_ignition",
+        "volume": "CreeperEntity.java:148–150; HostileEntity.java:37"
+      }
+    },
+    "entity.zombie.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:zombie",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.zombie.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.zombie.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:zombie",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.zombie.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.zombie.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:zombie",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.zombie.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.skeleton.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.skeleton.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.skeleton.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.skeleton.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.skeleton.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.skeleton.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.creeper.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:creeper",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.creeper.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.creeper.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:creeper",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.creeper.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.husk.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:husk",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.husk.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.husk.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:husk",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.husk.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.husk.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:husk",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.husk.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.drowned.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:drowned",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.drowned.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.drowned.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:drowned",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.drowned.hurt",
+          "entity.drowned.hurt_water"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.drowned.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:drowned",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.drowned.death",
+          "entity.drowned.death_water"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.stray.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:stray",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.stray.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.stray.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:stray",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.stray.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.stray.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:stray",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.stray.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.bogged.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:bogged",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.bogged.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.bogged.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:bogged",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.bogged.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.bogged.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:bogged",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.bogged.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.wither_skeleton.ambient": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:wither_skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.wither_skeleton.ambient"
+        ],
+        "trigger": "ambient",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.wither_skeleton.hurt": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:wither_skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.wither_skeleton.hurt"
+        ],
+        "trigger": "hurt",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.wither_skeleton.death": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:wither_skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.wither_skeleton.death"
+        ],
+        "trigger": "death",
+        "volume": "HostileEntity.java:37; LivingEntity.java:1339,2086"
+      }
+    },
+    "entity.drowned.ambient_water": {
+      "meaning": "hostile_presence",
+      "species": "minecraft:drowned",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.drowned.ambient_water"
+        ],
+        "trigger": "ambient_water",
+        "volume": "HostileEntity.java:37; LivingEntity.java:2086"
+      }
+    },
+    "entity.skeleton.shoot": {
+      "meaning": "ranged_shot",
+      "species": "minecraft:skeleton",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.skeleton.shoot"
+        ],
+        "trigger": "ranged_shot",
+        "volume": "AbstractSkeletonEntity.java:211"
+      }
+    },
+    "entity.drowned.shoot": {
+      "meaning": "ranged_shot",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.drowned.shoot"
+        ],
+        "trigger": "ranged_shot",
+        "volume": "DrownedEntity.attack"
+      }
+    },
+    "entity.arrow.hit": {
+      "meaning": "projectile_impact",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.arrow.hit"
+        ],
+        "trigger": "projectile_impact",
+        "volume": "PersistentProjectileEntity.java:438,484,504"
+      }
+    },
+    "block.piston.move": {
+      "meaning": "terrain_change",
+      "nominal_volume": 0.5,
+      "attenuation_radius": 8,
+      "source": {
+        "events": [
+          "block.piston.extend",
+          "block.piston.contract"
+        ],
+        "trigger": "terrain_change",
+        "volume": "PistonBlock.java:202,250"
+      }
+    },
+    "block.dispenser.dispense": {
+      "meaning": "terrain_change",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.dispenser.dispense",
+          "block.dispenser.launch"
+        ],
+        "trigger": "terrain_change",
+        "volume": "WorldRenderer.java:2572,2587"
+      }
+    },
+    "block.dispenser.fail": {
+      "meaning": "terrain_change",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.dispenser.fail"
+        ],
+        "trigger": "terrain_change",
+        "volume": "WorldRenderer.java:2575"
+      }
+    },
+    "block.door.toggle": {
+      "meaning": "terrain_change",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.wooden_door.open",
+          "block.wooden_door.close"
+        ],
+        "trigger": "terrain_change",
+        "volume": "DoorBlock.java:252 (wooden door)"
+      }
+    },
+    "block.button.click": {
+      "meaning": "terrain_change",
+      "nominal_volume": 0.3,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.stone_button.click_on",
+          "block.stone_button.click_off"
+        ],
+        "trigger": "terrain_change",
+        "volume": "ButtonBlock.java:139 (stone button)"
+      }
+    },
+    "block.pressure_plate.click": {
+      "meaning": "terrain_change",
+      "nominal_volume": 0.3,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.stone_pressure_plate.click_on",
+          "block.stone_pressure_plate.click_off"
+        ],
+        "trigger": "terrain_change",
+        "volume": "AbstractPressurePlateBlock.java:102,105 (stone pressure plate)"
+      }
+    },
+    "block.generic.break": {
+      "meaning": "terrain_change",
+      "nominal_volume": 1.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.stone.break"
+        ],
+        "trigger": "terrain_change",
+        "volume": "WorldRenderer.java:2644–2645 (stone; material-dependent)"
+      }
+    },
+    "entity.generic.explode": {
+      "meaning": "explosion",
+      "nominal_volume": 4.0,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "entity.generic.explode"
+        ],
+        "trigger": "explosion",
+        "volume": "World.java:543–555; ServerWorld.java:1085; Explosion.java:271"
+      }
+    },
+    "block.lava.ambient": {
+      "meaning": "lava",
+      "nominal_volume": 0.3,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.lava.ambient",
+          "block.lava.pop"
+        ],
+        "trigger": "lava",
+        "volume": "LavaFluid.java:51–62 (nominal midpoint of 0.2–0.4)"
+      }
+    },
+    "block.water.ambient": {
+      "meaning": "water",
+      "nominal_volume": 0.875,
+      "attenuation_radius": 16,
+      "source": {
+        "events": [
+          "block.water.ambient"
+        ],
+        "trigger": "water",
+        "volume": "WaterFluid.java:47–54 (nominal midpoint of 0.75–1)"
+      }
+    }
+  }
+}

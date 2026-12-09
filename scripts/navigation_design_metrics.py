@@ -29,34 +29,53 @@ COORDINATORS = ('navigation_session.py', 'motion_coordination.py',
 NON_IMPLEMENTATION_ENUMS = set('''
 ActionPreconditionStatus ActionPreconditionReason ActionRouteState
 ActiveRouteValidationDisposition ActiveRouteValidationReason AdmissionReason AdmissionStatus
-AirMotionState AsyncAdmissionDisposition AsyncWorkKind BodySelectionKind BodyControlPhase CalculationStatus
-CellKnowledge ComputationInvalidationCause DependencyOwnerKind ExternalMotionSource
+AsyncAdmissionDisposition AsyncWorkKind BodySelectionKind BodyControlPhase BodyStateKind CalculationStatus
+CellKind CellKnowledge ComputationInvalidationCause DependencyOwnerKind ExternalMotionSource LineDecision
 FieldStatusV0 FixedRouteState GapPreparationStatus GoalPlanningPolicy GoalReachPolicy
 GoalSupport GroundHandoffDisposition GroundTraversalStatus HandoffDestination HandoffDisposition
+HazardGrade
 InformationOutcome InputApplicationStatus InputResponsibilityDisposition InputResponsibilityStatus
-InteractionKind JumpUpState LandingEdgeProbeState LocalAttemptVerdict ModeReadiness
-MotionCandidateStatus MotionJobOperation MotionResidualStatus MotionTickPhase MovementMode
+InteractionKind LandingEdgeProbeState LocalAttemptVerdict ModeReadiness
+MiningState MotionCandidateStatus MotionEffect MotionJobOperation MotionResidualStatus MotionTickPhase MovementMode
 NavigationSessionEvent NavigationSessionState NavigationTransitionAction ObservedGoalStatus
-PlacementState PlanningAttemptPermitKind PlanningFactRequirementKind PlanningRetryTrigger
-PlanningStatus PlanningSubmissionStatus PlanningUpdateKind ProbeHandoffAction ProbeOutcomeKind
+PlacementPosture PlacementState PlanningAttemptPermitKind PlanningFactRequirementKind PlanningRetryTrigger
+PlanningSubmissionStatus PlanningUpdateKind ProbeHandoffAction ProbeOutcomeKind
 ProgressKind ProjectionStatus QueryStatus RecoveryBudgetKind RecoveryLimitStatus RecoveryRequestStatus
-ResourceStatus RetryCause RiskActionState RiskCommitKind RiskReleaseEvidence RiskReservationStatus
+ResourceStatus RetryCause RiskActionState RiskCommitKind RiskReleaseEvidence RiskReservationStatus RouteEntryKind
 RiskSubmissionStatus RolloutOutputMode SessionEventPolicy SnapshotBuildStatus SolveStatus StateBuildStatus
-StepState StopCause SurfacePlanningStatus SurfaceSearchNeed TaskDemandState TraitStatus
+StepState StopCause SurfacePlanningStatus SurfaceSearchNeed TaskDemandState TerrainInteractionHandoffStatus TraitStatus
 VerifiedMotionExecutorState WaitVerdict WalkValidationQueryKind WorkCheck _BasisChange
-RuntimeStateV1 RuntimeNavigationDriverState MovingMeleePhase MeleeStrikeOutcome KnownWorldFollowState
+RuntimeStateV1 RuntimeNavigationDriverState MovingMeleePhase MeleeStrikeOutcome KnownWorldFollowState ExplorationState
 AttackEvidenceGrade TargetPositionSource AttackAttemptOutcome RecoveryDirective KnownWorldFollowStatus
 AttackAttemptPhase ExternalMotionReentryStatus EngagementEventKind AttackTaskOutcome PlacementFailureKind
-_ReleaseResult _ApproachExit _ApproachHandoff
+AimBlock ExternalMotionOutcome GazeKind GroundStatus ReachStatus ReachUpdate StandStatus
+_ReleaseResult _ApproachExit _ApproachHandoff GoalMotionRefreshStatus
 '''.split())
 CLASSIFICATION_NOTES = {
+    'AimBlock': '弹道清线查询的几何与信息结果',
+    'ExternalMotionOutcome': '外力检测与恢复分流结果，不选择导航动作实现或控制器',
+    'GazeKind': '实体任务视线仲裁请求类别，不选择导航动作实现或控制器',
+    'GroundStatus': '实体目标脚下支撑面状态事实，不选择导航动作实现或控制器',
+    'ReachStatus': '实体任务前往部件的生命周期状态，不选择导航动作实现或控制器',
+    'ReachUpdate': '前往部件的目标提交结果：启动、修订、未变、节流、探索、等待或拒绝',
+    'StandStatus': '站位策略的选择结果：保持、新建、原地保持或不可用',
+    'GoalMotionRefreshStatus': '目标运动信息刷新结果：已应用、旧修订忽略或已过期，不选择动作实现或控制器',
+    'ExplorationState': '探索任务的进行与结束状态，不选择动作实现或控制器',
+    'HazardGrade': '危险后果等级，不选择动作实现或控制器',
+    'MotionEffect': '方块运动效果标签，不选择动作实现或控制器',
     'PlanningFrontierKind': '规划信息职责，不选择动作或求解实现',
     'ActionPriorityV0': '输入仲裁优先级，不选择运动控制器',
     'FixedMeleePhase': '战斗生命周期，不选择导航动作实现',
     'ComparisonOperatorV0': '成功条件运算符，不选择求解策略',
     'MovementMode': '通用地面模式与物理条件，不是控制器家族',
     'QueryStatus': '求解可行性、信息缺口与不支持结果',
+    'CellKind': '站立区域中的方块几何分类',
+    'LineDecision': '站立区域的线查询结果及精算回退条件',
     'BodyControlPhase': '通用身体责任状态',
+    'MiningState': '挖掘事务的执行与确认状态',
+    'PlacementPosture': '放置方块时的身体姿态要求',
+    'TerrainInteractionHandoffStatus': '导航与地形交互之间的身体交接状态',
+    'BodyStateKind': '身体接触与介质事实，不选择动作实现或控制器',
     'BodyCommitment': '通用身体承诺能力，单列capability',
     'mc2p.motion_nav.physics_types.JAVA_1_21_RULESET': '冻结物理规则协议身份',
     'math.pi': '标准数学数值常量',
@@ -76,6 +95,7 @@ TYPED_LIFECYCLE_CLASSIFICATIONS = {
     'ActivationStatus': 'Runtime 激活结果，不选择动作或控制器',
     'CommittedExecutionPhase': '同一执行器消费主后缀、尾段和释放见证的阶段，不选择动作或控制器',
     'DependencyStatus': '已绑定世界依赖的复核结果',
+    'MotionInboxRegistration': '运动收件箱注册的资源容量与身份结果，不选择动作或控制器',
     'PreparedAdmissionStatus': '准备结果的登记状态',
     'PreparedComputeStatus': '后台准备计算结果',
     'PreparedHandoffRejectReason': '动作交接拒绝原因',
@@ -107,6 +127,9 @@ NON_IMPLEMENTATION_ENUMS.update(TYPED_PROOF_CLASSIFICATIONS)
 CLASSIFICATION_NOTES.update(TYPED_PROOF_CLASSIFICATIONS)
 NEUTRAL_VALUE_SYMBOLS.add('errno.EPIPE')
 CLASSIFICATION_NOTES['errno.EPIPE'] = '操作系统管道关闭错误码，不选择运动实现'
+
+# 接入判定返回中性结果与几何事实；函数体仍逐项扫描。
+NEUTRAL_RESULT_FUNCTIONS = {'mc2p.motion_nav.route_docking.dock_route_entry'}
 
 
 def _symbols(node, aliases, declaration_nodes=()):
@@ -311,7 +334,7 @@ def _enum_references(node, aliases, local_enums, modules, import_roots):
         declared = enum_name in local_enums and member in local_enums[enum_name]
         # Known capability/neutral enums are explicit, never inferred by case.
         imported = enum_name in NON_IMPLEMENTATION_ENUMS or enum_name in {
-            'ControllerFamily', 'MotionSolveKind', 'BodyCommitment'}
+            'ControllerFamily', 'BodyCommitment'}
         resolved = (modules.resolve(name) if not declared and not imported
                     and name.split('.')[0] in import_roots else None)
         if declared or imported:
@@ -354,6 +377,15 @@ def _closed_attribute_references(node, aliases, imported_names, bound_names, cla
     return names, neutral_values
 
 
+def _derived_value_nodes(node, aliases):
+    yield node
+    if (isinstance(node, ast.Call)
+            and _qualified_name(node.func, aliases) in NEUTRAL_RESULT_FUNCTIONS):
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _derived_value_nodes(child, aliases)
+
+
 def _derived_sources(value, aliases, modules, unknown=None, roots=None):
     if value is None:
         return set()
@@ -361,7 +393,7 @@ def _derived_sources(value, aliases, modules, unknown=None, roots=None):
     sources = set()
     roots = {value.split('.')[0] for value in aliases.values()} if roots is None else roots
     parents = {id(child): parent for parent in ast.walk(value) for child in ast.iter_child_nodes(parent)}
-    for item in ast.walk(value):
+    for item in _derived_value_nodes(value, aliases):
         if isinstance(item, ast.Name) and item.id in unknown:
             sources.update(unknown[item.id])
         qualified = _qualified_name(item, aliases)
@@ -481,7 +513,12 @@ def measure(root: Path) -> dict:
     driver_writers, driver_flow_sites = {}, {}
     proxies, capabilities, declaration_checks, neutral_value_checks, derived_checks = [], [], [], [], []
     enum_modules = _EnumModules(root)
-    paths = sorted(package.rglob('*.py')) + sorted((root / 'mc2p/skills').glob('*driver.py'))
+    paths = (sorted(package.rglob('*.py'))
+             + sorted((root / 'mc2p/skills').glob('*driver.py'))
+             + [root / 'mc2p/skills' / name for name in (
+                 'entity_frame.py', 'gaze_arbiter.py', 'reach.py',
+                 'stand_policy.py', 'target_track.py')
+                if (root / 'mc2p/skills' / name).exists()])
     for path in paths:
         relative = (path.relative_to(package).as_posix() if path.is_relative_to(package)
                     else '../skills/' + path.name)
@@ -609,11 +646,9 @@ def measure(root: Path) -> dict:
                                           *(detail[0] for detail in imported_derived))
                     safe = all(identity in NON_IMPLEMENTATION_ENUMS or identity == 'BodyCommitment'
                                or identity in NEUTRAL_VALUE_SYMBOLS for identity in sources)
-                    unsafe_sources = sources - NON_IMPLEMENTATION_ENUMS - NEUTRAL_VALUE_SYMBOLS - {'BodyCommitment'}
                     constraint = (isinstance(node, ast.Compare) and all(isinstance(operation,
                         (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for operation in node.ops)
-                        and (safe or unsafe_sources == {'MotionSolveKind'}
-                             and any(isinstance(value, ast.Attribute) for value in node.comparators)))
+                        and safe)
                     enum_names.update(identity for identity in sources if identity in NON_IMPLEMENTATION_ENUMS
                                       or identity == 'BodyCommitment')
                     if safe:
@@ -631,7 +666,7 @@ def measure(root: Path) -> dict:
                     'classification': identity, 'source': _source_segment(source_lines, node)}
                     for identity in sorted(neutral_values))
                 for name in sorted(enum_names):
-                    known = name in {'ControllerFamily', 'MotionSolveKind', 'BodyCommitment'}
+                    known = name in {'ControllerFamily', 'BodyCommitment'}
                     suspicious = name not in NON_IMPLEMENTATION_ENUMS
                     if not known and not suspicious:
                         continue

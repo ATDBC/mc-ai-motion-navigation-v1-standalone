@@ -69,16 +69,11 @@
         1.0,
         0.9316480078496174
       ]
-    ],
-    "forward_release_progress_blocks": 0.62,
-    "maximum_takeoff_wait_ticks": 3,
-    "maximum_airborne_ticks": 14
+    ]
   },
   "landing": {
-    "horizontal_radius_blocks": 0.25,
     "level_tolerance_blocks": 0.1,
-    "maximum_exit_speed_blocks_per_second": 0.12,
-    "maximum_settle_ticks": 10
+    "maximum_exit_speed_blocks_per_second": 0.12
   },
   "cost_seconds": 0.75,
   "validation": {

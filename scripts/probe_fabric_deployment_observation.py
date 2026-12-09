@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import runpy
 import secrets
 import shutil
 import socket
@@ -36,7 +37,9 @@ from mc2p.runtime.async_trace import BoundedAsyncTraceWriter
 from mc2p.runtime.trace import JsonlTraceWriterV0, trace_projection
 from mc2p.skills.perception_needs import PerceptionConfig
 from scripts.control_probe_core import append_jsonl, write_json_atomic
+from scripts.combat_input_timing import summarize_input_application_timing
 from scripts.client_time_evidence import export_runtime_time_evidence
+from scripts.experiment_storage import drop_fabric_server_binaries
 from scripts.fabric_deployment_launch import export_launch, inspect_launch, verify_assets, _hash
 from scripts.build_fabric_deployment_probe import (
     select_probe_gradle_home, validate_probe_gradle_home,
@@ -60,6 +63,46 @@ PROXY_ARGS = ["-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=7897", "-Dhttps.pr
 _FULL_MATRIX_TRIAL_COUNT = 800
 _DEFAULT_PROBE_TIMEOUT_SECONDS = 240.0
 _DEFAULT_FULL_MATRIX_TIMEOUT_SECONDS = 1200.0
+_D165_MATERIAL_SCRIPT = "scripts/d165_material_trajectories.py"
+
+
+def finalize_combat_input_timing(
+    directory: Path, stages: dict, checks: list[dict], prefix: str,
+) -> None:
+    """Replace the pending gate only after Runtime has sealed its trace."""
+    filenames = {
+        "c1b": "c1-moving-melee-summary.json",
+        "c1c": "c1-external-motion-summary.json",
+        "b12b": "b12b-partial-combat-runtime.json",
+    }
+    fixture_waits = []
+    waits_filenames = {
+        "c1b": "c1-moving-melee-fixture-waits.jsonl",
+        "c1c": "c1-external-motion-fixture-waits.jsonl",
+        "b12b": "b12b-fixture-waits.jsonl",
+    }
+    if prefix in waits_filenames:
+        waits_path = directory / waits_filenames[prefix]
+        if waits_path.is_file():
+            fixture_waits = [json.loads(line) for line in waits_path.read_text("utf-8").splitlines()]
+    options = {"fixture_waits": fixture_waits}
+    if prefix in {"c1b", "c1c", "b12b"}:
+        options["trial_windows"] = [
+            row.get("input_timing_window") for row in stages.get("trials", ())
+            if row.get("fixture_valid") is not False
+            and row.get("terminal_state") != "fixture_rejected"
+        ]
+    timing = summarize_input_application_timing(directory / "runtime-trace/trace", **options)
+    summary = stages if prefix == "b12b" else stages["summary"]
+    summary["input_application_timing"] = timing
+    check = {"name": prefix + "_input_application_timing", "passed": timing["passed"] is True}
+    for index, previous in enumerate(checks):
+        if previous["name"] == check["name"]:
+            checks[index] = check
+            break
+    else:
+        checks.append(check)
+    write_json_atomic(directory / filenames[prefix], summary)
 
 
 def minimum_full_matrix_timeout_seconds(shard_count: int) -> int:
@@ -106,18 +149,11 @@ B04_SOURCES = (
     "mc2p/motion_nav/known_map_planner.py",
     "mc2p/motion_nav/planner_worker.py",
     "mc2p/motion_nav/route_admission.py",
-    "scripts/known_map_navigation_runtime.py",
 )
 B05_CALIBRATION_SOURCES = (
     "scripts/jump_up_calibration_runtime.py",
     "mc2p/motion_nav/jump_up.py",
     "config/motion-navigation/jump-up-v1.json",
-)
-B05_ROUTE_SOURCES = (
-    "mc2p/motion_nav/action_route.py",
-    "mc2p/motion_nav/action_route_executor.py",
-    "scripts/jump_up_navigation_runtime.py",
-    "scripts/jump_up_acceptance_runtime.py",
 )
 B06_MATERIAL_SOURCES = (
     "scripts/b06_ordinary_material_runtime.py",
@@ -125,7 +161,7 @@ B06_MATERIAL_SOURCES = (
     "mc2p/motion_nav/environment_identity.py",
     "mc2p/motion_nav/movement_transition.py",
     "config/motion-navigation/environment-v1.json",
-    "config/motion-navigation/block-motion-traits-v1.json",
+    "config/motion-navigation/block-motion-facts-1_21.json",
     "config/motion-navigation/vanilla-block-registry-1_21.json",
     "config/motion-navigation/ordinary-ground-b06-v1.json",
     "config/motion-navigation/jump-up-b06-v1.json",
@@ -142,69 +178,16 @@ B08_GROUND_MODE_SOURCES = (
     "config/motion-navigation/ground-modes-b08-v1.json",
 )
 B09_AIR_MOTION_SOURCES = (
-    "scripts/air_motion_runtime.py",
     "mc2p/motion_nav/air_motion.py",
     "mc2p/motion_nav/jump_gap.py",
     "mc2p/motion_nav/controlled_drop.py",
     "config/motion-navigation/air-motions-b09-v1.json",
 )
-D118_MOMENTUM_CALIBRATION_SOURCES = (
-    "scripts/d118_momentum_calibration.py",
-    "scripts/d118_momentum_calibration_runtime.py",
-    "scripts/b10_gap_solver_runtime.py",
-    "mc2p/runtime/player_runtime_v1.py",
-    "mc2p/backends/fabric_behavior.py",
-    "mc2p/contracts/action_v1.py",
-    "mc2p/motion_nav/physics_1_21.py",
-    "mc2p/motion_nav/physics_adapter.py",
-    "mc2p/motion_nav/physics_types.py",
-    "config/motion-navigation/air-motions-b09-v1.json",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
-    "mc2p/backends/runtime_overlays/mc121_structured/BehaviorPlayerMixin.java",
-    "mc2p/backends/runtime_overlays/mc121_diagnostics/ClientPhysicsTickDiagnostics.java",
-    "mc2p/backends/runtime_overlays/mc121_diagnostics/ClientFtickDiagnostics.java",
-)
-D122_CLIENT_TIMING_SOURCES = (
-    *D118_MOMENTUM_CALIBRATION_SOURCES,
-    "scripts/d122_fabric_timing.py",
-    "scripts/d122_formal_timing_probe.py",
-    "scripts/d121_handoff_execution_probe.py",
-    "mc2p/motion_nav/action_route_executor.py",
-    "mc2p/motion_nav/execution_supervisor.py",
-    "mc2p/motion_nav/motion_candidate.py",
-    "mc2p/motion_nav/navigation_session.py",
-    "mc2p/motion_nav/online_motion.py",
-    "mc2p/skills/navigation_session_driver.py",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientActionRequest.java",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorInput.java",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientTimingAdmission.java",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientTimingSchedule.java",
-)
-D123_TRANSPORT_SOURCES = (
-    *D122_CLIENT_TIMING_SOURCES,
-    "scripts/d123_fabric_transport.py",
-    "scripts/d123_transport_preflight.py",
-    "scripts/d128_repository_jdk.py",
-    "scripts/probe_fabric_deployment_observation.py",
-    "mc2p/runtime/transport_lifecycle.py",
-    "mc2p/backends/runtime_overlays/mc121_actions/ClientRequestGate.java",
-    "mc2p/contracts/action_receipt.py",
-    "mc2p/contracts/motion_activation.py",
-    "mc2p/motion_nav/geometry.py",
-    "mc2p/motion_nav/motion_chain.py",
-    "mc2p/motion_nav/motion_coordination.py",
-    "mc2p/motion_nav/motion_solver.py",
-    "mc2p/motion_nav/motion_worker.py",
-    "mc2p/motion_nav/prepared_motion.py",
-    "mc2p/motion_nav/prepared_motion_proof.py",
-    "mc2p/motion_nav/route_body_controller.py",
-    "mc2p/motion_nav/safe_ground_control.py",
-    "mc2p/runtime/arbiter_v1.py",
-    "mc2p/runtime/backend_v1.py",
-)
 NAVIGATION_SESSION_SOURCES = (
     "mc2p/motion_nav/navigation_session.py",
+    "mc2p/motion_nav/execution_supervisor.py",
+    "mc2p/motion_nav/navigation_handoff.py",
+    "mc2p/motion_nav/goal_motion.py",
     "mc2p/motion_nav/planning_coordinator.py",
     "mc2p/motion_nav/navigation_owners.py",
     "mc2p/skills/navigation_session_driver.py",
@@ -225,7 +208,7 @@ NAVIGATION_SESSION_SOURCES = (
     "mc2p/motion_nav/movement_transition.py",
     "mc2p/motion_nav/physics_adapter.py",
     "config/motion-navigation/environment-v1.json",
-    "config/motion-navigation/block-motion-traits-v1.json",
+    "config/motion-navigation/block-motion-facts-1_21.json",
     "config/motion-navigation/vanilla-block-registry-1_21.json",
     "config/motion-navigation/ordinary-ground-b07-v1.json",
     "config/motion-navigation/jump-up-b06-v1.json",
@@ -282,11 +265,10 @@ DAMAGE_SOURCE_SOURCES = (
     "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/mixin/ClientDamagePacketMixin.java",
     "deployment/fabric-observation-probe/src/main/resources/mc2p-deployment.mixins.json",
 )
-C1_FIXED_MELEE_SOURCES = (
+C1_MELEE_CORE_SOURCES = (
     *NAVIGATION_SESSION_SOURCES,
     *DAMAGE_SOURCE_SOURCES,
     "mc2p/skills/fixed_melee.py",
-    "mc2p/skills/fixed_melee_driver.py",
     "mc2p/skills/melee_strike_driver.py",
     "mc2p/skills/attack_evidence.py",
     "mc2p/skills/attack_evidence_replay.py",
@@ -296,26 +278,46 @@ C1_FIXED_MELEE_SOURCES = (
     "mc2p/contracts/observation_v2.py",
     "mc2p/runtime/async_trace.py",
     "scripts/c1_melee_evidence.py",
-    "scripts/c1_fixed_melee_runtime.py",
     "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
     "mc2p/backends/runtime_overlays/mc121_observation/ClientEntityIndex.java",
     "config/motion-navigation/c1-control-capability-v1.json",
 )
 C1_MOVING_MELEE_SOURCES = (
-    *C1_FIXED_MELEE_SOURCES,
+    *C1_MELEE_CORE_SOURCES,
     "mc2p/contracts/observation_request_v3.py",
     "mc2p/contracts/observation_v3.py",
     "mc2p/backends/client_observation_payload_v3.py",
     "mc2p/backends/fabric_behavior.py",
     "mc2p/skills/engagement_memory.py",
-    "mc2p/skills/moving_target.py",
+    "mc2p/skills/combat_aim.py",
+    "mc2p/skills/entity_frame.py",
+    "mc2p/skills/gaze_arbiter.py",
+    "mc2p/skills/reach.py",
+    "mc2p/skills/stand_policy.py",
+    "mc2p/skills/target_track.py",
+    "mc2p/skills/exploration_decisions.py",
+    "mc2p/skills/exploration_step.py",
+    "mc2p/skills/follow_trail.py",
+    "mc2p/skills/follow_tracking.py",
+    "mc2p/skills/gaze_controller.py",
+    "mc2p/skills/interaction_selection.py",
+    "mc2p/skills/navigation_memory.py",
+    "mc2p/skills/navigation_views.py",
+    "mc2p/skills/standoff.py",
     "mc2p/skills/melee_strike_driver.py",
     "mc2p/skills/moving_melee.py",
     "mc2p/skills/moving_melee_driver.py",
     "scripts/c1_moving_melee_runtime.py",
+    "mc2p/runtime/gc_policy.py",
     "scripts/c1_moving_melee_evidence.py",
+    "scripts/combat_input_timing.py",
     "scripts/build_fabric_c1_fixture.py",
     "deployment/fabric-c1-fixture-server/src/main/java/com/mc2p/fixture/C1FixtureServer.java",
+)
+C1_MELEE_JUMP_SOURCES = (
+    *C1_MOVING_MELEE_SOURCES,
+    "scripts/c1_melee_jump_runtime.py",
+    "scripts/d122_fabric_timing.py",
 )
 C1_EXTERNAL_MOTION_SOURCES = (
     *C1_MOVING_MELEE_SOURCES,
@@ -328,7 +330,7 @@ C1_EXTERNAL_MOTION_SOURCES = (
     "scripts/c1_external_motion_evidence.py",
 )
 C1R_CONTROL_FRAME_SOURCES = (
-    *C1_FIXED_MELEE_SOURCES,
+    *C1_MELEE_CORE_SOURCES,
     "mc2p/contracts/intent_source.py",
     "mc2p/contracts/observation_request_v3.py",
     "mc2p/runtime/arbiter_v1.py",
@@ -342,7 +344,7 @@ C1R_CONTROL_FRAME_SOURCES = (
     "scripts/c1r_control_frame_runtime.py",
 )
 B12A_ATTACK_EVIDENCE_SOURCES = (
-    *C1_FIXED_MELEE_SOURCES,
+    *C1_MELEE_CORE_SOURCES,
     "scripts/b12_attack_evidence_runtime.py",
     "scripts/b12a_fabric_runtime.py",
 )
@@ -361,51 +363,36 @@ B12B_PARTIAL_COMBAT_SOURCES = (
 
 def frozen_deployment_sources(*, b03_fixed_route_probe: bool,
                               b03_shape_probe: bool = False,
-                              b04_known_map_probe: bool = False,
                               r25_planning_information_probe: bool = False,
                               b05_jump_calibration_probe: bool = False,
-                              b05_jump_route_probe: bool = False,
-                              b05_jump_acceptance_probe: bool = False,
-                              b06_ordinary_material_probe: bool = False,
                               b07_step_probe: bool = False,
                               b08_ground_modes_probe: bool = False,
-                              b09_air_motion_probe: bool = False,
-                              d118_motion_calibration_probe: bool = False,
-                              d120_motion_calibration_probe: bool = False,
-                              d122_client_timing_probe: bool = False,
-                              d123_transport_probe: bool = False,
+                              d165_material_physics_probe: bool = False,
                               b10_gap_solver_probe: bool = False,
                               continuous_height_probe: bool = False,
                               b11_world_change_probe: bool = False,
                               input_buffer_idle_probe: bool = False,
-                              c1_fixed_melee_probe: bool = False,
                               c1_moving_melee_probe: bool = False,
+                              c1_melee_jump_probe: bool = False,
                               c1_external_motion_probe: bool = False,
                               c1r_control_frame_probe: bool = False,
                               b12a_attack_evidence_probe: bool = False,
-                              b12b_partial_combat_probe: bool = False) -> dict[str, str]:
+                              b12b_partial_combat_probe: bool = False,
+                              t263_corridor_probe: bool = False,
+                              shield_hold_probe: bool = False,
+                              sound_probe: bool = False,
+                              ranged_weapon_probe: bool = False) -> dict[str, str]:
     sources = {name: _hash(ROOT / name) for name in DEPLOYMENT_BASE_SOURCES}
     if b03_fixed_route_probe or b03_shape_probe:
         sources.update({name: _hash(ROOT / name) for name in B03_SOURCES})
     if b03_shape_probe:
         sources.update({name: _hash(ROOT / name) for name in B03_SHAPE_SOURCES})
-    if b04_known_map_probe:
-        sources.update({name: _hash(ROOT / name) for name in (*B03_SOURCES, *B04_SOURCES)})
     if r25_planning_information_probe:
         sources.update({name: _hash(ROOT / name) for name in (
             *B03_SOURCES, *B04_SOURCES, *R25_PLANNING_INFORMATION_SOURCES,
         )})
     if b05_jump_calibration_probe:
         sources.update({name: _hash(ROOT / name) for name in (*B03_SOURCES, *B05_CALIBRATION_SOURCES)})
-    if b05_jump_route_probe or b05_jump_acceptance_probe:
-        sources.update({name: _hash(ROOT / name) for name in (
-            *B03_SOURCES, *B04_SOURCES, *B05_CALIBRATION_SOURCES, *B05_ROUTE_SOURCES,
-        )})
-    if b06_ordinary_material_probe:
-        sources.update({name: _hash(ROOT / name) for name in (
-            *B03_SOURCES, *B05_CALIBRATION_SOURCES, *B05_ROUTE_SOURCES,
-            *B06_MATERIAL_SOURCES,
-        )})
     if b07_step_probe:
         sources.update({name: _hash(ROOT / name) for name in (
             *B03_SOURCES, *B06_MATERIAL_SOURCES, *B07_STEP_SOURCES,
@@ -414,27 +401,11 @@ def frozen_deployment_sources(*, b03_fixed_route_probe: bool,
         sources.update({name: _hash(ROOT / name) for name in (
             *B03_SOURCES, *B06_MATERIAL_SOURCES, *B08_GROUND_MODE_SOURCES,
         )})
-    if b09_air_motion_probe:
+    if d165_material_physics_probe:
         sources.update({name: _hash(ROOT / name) for name in (
-            *B03_SOURCES, *B04_SOURCES, *B05_CALIBRATION_SOURCES,
-            *B05_ROUTE_SOURCES, *B06_MATERIAL_SOURCES, *B07_STEP_SOURCES,
-            *B09_AIR_MOTION_SOURCES,
+            _D165_MATERIAL_SCRIPT,
+            "mc2p/backends/runtime_overlays/mc121_diagnostics/ClientPhysicsTickDiagnostics.java",
         )})
-    if d118_motion_calibration_probe:
-        sources.update({name: _hash(ROOT / name) for name in (
-            *B03_SOURCES, *D118_MOMENTUM_CALIBRATION_SOURCES,
-        )})
-    if d120_motion_calibration_probe:
-        sources.update({name: _hash(ROOT / name) for name in (
-            "scripts/d120_momentum_calibration.py",
-            "scripts/d120_momentum_entry_calibration.py",
-        )})
-    if d122_client_timing_probe:
-        sources.update({name: _hash(ROOT / name)
-                        for name in D122_CLIENT_TIMING_SOURCES})
-    if d123_transport_probe:
-        sources.update({name: _hash(ROOT / name)
-                        for name in D123_TRANSPORT_SOURCES})
     if b10_gap_solver_probe:
         sources.update({name: _hash(ROOT / name) for name in (
             *B03_SOURCES, *B09_AIR_MOTION_SOURCES, *B10_GAP_SOLVER_SOURCES,
@@ -450,25 +421,73 @@ def frozen_deployment_sources(*, b03_fixed_route_probe: bool,
         )})
     if input_buffer_idle_probe:
         sources.update({name: _hash(ROOT / name) for name in INPUT_BUFFER_IDLE_SOURCES})
-    if c1_fixed_melee_probe:
-        sources.update({name: _hash(ROOT / name) for name in C1_FIXED_MELEE_SOURCES})
     if c1_moving_melee_probe:
         sources.update({name: _hash(ROOT / name) for name in C1_MOVING_MELEE_SOURCES})
+    if c1_melee_jump_probe:
+        sources.update({name: _hash(ROOT / name) for name in C1_MELEE_JUMP_SOURCES})
     if c1_external_motion_probe:
         sources.update({name: _hash(ROOT / name) for name in C1_EXTERNAL_MOTION_SOURCES})
+    if t263_corridor_probe:
+        sources.update({name: _hash(ROOT / name) for name in (
+            *C1_EXTERNAL_MOTION_SOURCES, "scripts/t263_knockback_corridor_runtime.py",
+            "scripts/t263_summarize.py", "scripts/continuous_height_runtime.py",
+        )})
     if c1r_control_frame_probe:
         sources.update({name: _hash(ROOT / name) for name in C1R_CONTROL_FRAME_SOURCES})
     if b12a_attack_evidence_probe:
         sources.update({name: _hash(ROOT / name) for name in B12A_ATTACK_EVIDENCE_SOURCES})
     if b12b_partial_combat_probe:
         sources.update({name: _hash(ROOT / name) for name in B12B_PARTIAL_COMBAT_SOURCES})
+    if shield_hold_probe:
+        sources.update({name: _hash(ROOT / name) for name in (
+            "config/combat/weapons-v1.json",
+            "mc2p/contracts/action_v1.py",
+            "mc2p/motion_nav/hand.py",
+            "mc2p/motion_nav/physics_1_21.py",
+            "mc2p/motion_nav/evidence/physics_validation.py",
+            "config/motion-navigation/block-motion-facts-1_21.json",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientActionRequest.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientRequestGate.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientUseLease.java",
+            "scripts/c1_external_motion_runtime.py",
+            "scripts/build_fabric_c1_fixture.py",
+            "deployment/fabric-c1-fixture-server/src/main/java/com/mc2p/fixture/C1FixtureServer.java",
+        )})
+    if ranged_weapon_probe:
+        sources.update({name: _hash(ROOT / name) for name in (
+            "scripts/ranged_weapon_probe.py",
+            "scripts/build_fabric_c1_fixture.py",
+            "deployment/fabric-c1-fixture-server/src/main/java/com/mc2p/fixture/EntityTruthFixture.java",
+            "mc2p/motion_nav/hand.py",
+            "mc2p/contracts/observation_v2.py",
+            "mc2p/backends/client_observation_payload.py",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
+            "mc2p/backends/runtime_overlays/mc121_actions/ClientUseLease.java",
+            "mc2p/backends/runtime_overlays/mc121_observation/ClientObservationCollector.java",
+        )})
+    if sound_probe:
+        sources.update({path.relative_to(ROOT).as_posix(): _hash(path) for path in (
+            ROOT / "config/perception/sounds-v1.json",
+            ROOT / "mc2p/perception/sound_profile.py",
+            ROOT / "scripts/build_fabric_c1_fixture.py",
+            ROOT / "mc2p/contracts/observation_v3.py",
+            ROOT / "mc2p/backends/client_observation_payload_v3.py",
+            *sorted((ROOT / "mc2p/backends/runtime_overlays/mc121_observation").glob("*Sound*.java")),
+            *sorted((ROOT / "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/mixin").glob("*Sound*.java")),
+        )})
     return sources
 
 
-def create_deployment_backend(transport, identity, token: str, server_port: int):
-    """Freeze the formal standalone probe on V3 at its construction boundary."""
+def create_deployment_backend(transport, identity, token: str, server_port: int, *,
+                              d138_continuity: bool = False,
+                              melee_navigation: bool = False):
+    """D138 and melee navigation need action windows and preinstalled tails."""
+    action_options = ({"requested_action_schema": "mc2p.client_action.v3"}
+                      if d138_continuity or melee_navigation else {})
     return FabricBehaviorBackendV1(transport=transport, client_identity=identity, token=token,
-                                   server_port=server_port, observation_schema_version=OBSERVATION_V3)
+                                   server_port=server_port, observation_schema_version=OBSERVATION_V3,
+                                   **action_options)
 
 
 def port_free(port: int) -> bool:
@@ -612,6 +631,11 @@ def _connection_proof(server, client, peer, server_port):
         server_game_connection=dict(local=list(incoming[0].laddr), remote=list(incoming[0].raddr)))
 
 
+def _exception_details(error: BaseException) -> dict:
+    return dict(type=type(error).__name__, message=str(error),
+                traceback=''.join(traceback.format_exception(error)))
+
+
 def _stop(process, identity, *, server: bool = False) -> dict:
     graceful = False
     errors = []
@@ -627,13 +651,13 @@ def _stop(process, identity, *, server: bool = False) -> dict:
                 process.terminate()
             process.wait(timeout=5)
         except BaseException as error:
-            errors.append(dict(stage="owned_handle_termination", type=type(error).__name__))
+            errors.append(dict(stage="owned_handle_termination", **_exception_details(error)))
         finally:
             if process.stdin is not None:
                 try:
                     process.stdin.close()
                 except BaseException as error:
-                    errors.append(dict(stage="stdin_close", type=type(error).__name__))
+                    errors.append(dict(stage="stdin_close", **_exception_details(error)))
         return dict(graceful=False, return_code=process.poll(), cleanup=None, errors=errors, passed=False)
     try:
         if process.poll() is None:
@@ -649,18 +673,18 @@ def _stop(process, identity, *, server: bool = False) -> dict:
         else:
             graceful = True
     except BaseException as error:
-        errors.append(dict(stage="graceful_stop", type=type(error).__name__))
+        errors.append(dict(stage="graceful_stop", **_exception_details(error)))
     registered = ProcessIdentityV0(identity.pid, identity.create_time)
     try:
         cleanup = terminate_registered_tree(registered, (registered,), grace_seconds=2)
     except BaseException as error:
-        errors.append(dict(stage="registered_termination", type=type(error).__name__))
+        errors.append(dict(stage="registered_termination", **_exception_details(error)))
     finally:
         if process.stdin is not None:
             try:
                 process.stdin.close()
             except BaseException as error:
-                errors.append(dict(stage="stdin_close", type=type(error).__name__))
+                errors.append(dict(stage="stdin_close", **_exception_details(error)))
     return dict(graceful=graceful, return_code=process.poll(), cleanup=trace_projection(cleanup),
                 errors=errors, passed=not errors and cleanup is not None
                 and not cleanup.surviving and not cleanup.errors and process.poll() == 0)
@@ -676,14 +700,14 @@ def _close_client(
         try:
             runtime.close()
         except BaseException as error:
-            failures.append(dict(stage="runtime_close", type=type(error).__name__))
+            failures.append(dict(stage="runtime_close", **_exception_details(error)))
         runtime_state_after_close = getattr(
             getattr(runtime, "state", None), "value", None,
         )
         try:
             failures.extend(trace_projection(runtime.cleanup_failures))
         except BaseException as error:
-            failures.append(dict(stage="runtime_cleanup_report", type=type(error).__name__))
+            failures.append(dict(stage="runtime_cleanup_report", **_exception_details(error)))
     if b10_lifecycle:
         try:
             from scripts.b10_gap_solver_runtime import finalize_b10_source_release
@@ -696,21 +720,22 @@ def _close_client(
                 "stage": "ordered_source_lifecycle_finalize",
                 "type": type(error).__name__,
                 "message": str(error),
+                "traceback": ''.join(traceback.format_exception(error)),
             })
     if backend is not None:
         try:
             backend.close()
         except BaseException as error:
-            failures.append(dict(stage="backend_close", type=type(error).__name__))
+            failures.append(dict(stage="backend_close", **_exception_details(error)))
     try:
         transport.close()
     except BaseException as error:
-        failures.append(dict(stage="transport_close", type=type(error).__name__))
+        failures.append(dict(stage="transport_close", **_exception_details(error)))
     if process is not None:
         try:
             cleanup = _stop(process, identity)
         except BaseException as error:
-            failures.append(dict(stage="client_stop", type=type(error).__name__))
+            failures.append(dict(stage="client_stop", **_exception_details(error)))
     return cleanup, failures
 
 
@@ -1003,6 +1028,479 @@ def _scenario(runtime, backend, episode, directory, deadline, previous_gui=None)
     return stages, rows, old_gui
 
 
+def _run_shield_hold_probe(backend, initial, directory, fixture_events, write_commands,
+                           deadline, seed, repeats):
+    """Drive the real action transport against the C1 fixture's controlled zombie attack."""
+    from mc2p.contracts.action_v1 import ActionSnapshotV1, AttackEntityV1
+    from mc2p.motion_nav import hand
+    from scripts.c1_external_motion_runtime import _await_controlled_attack
+
+    observation = initial
+    state = hand.use_state(observation)
+    track = None
+    trials, rows, checks = [], [], []
+    main_item, off_item = hand.shield_probe_equipment()
+    hold = hand.hold_use("off_hand")
+    write_commands((
+        "difficulty normal", "time set midnight", "gamerule doDaylightCycle false",
+        "gamerule doMobSpawning false", "gamerule naturalRegeneration false",
+        "fill -5 99 -6 5 99 5 minecraft:stone replace",
+        "fill -5 100 -6 5 103 5 minecraft:air replace",
+        "attribute MC2PProbe minecraft:generic.knockback_resistance base set 1",
+    ))
+
+    def step(label, operation=None, *, movement=None, look=None, ticks=1, cancel=None):
+        nonlocal observation, state
+        limit = min(deadline, time.perf_counter_ns() + 2_000_000_000)
+        identity = dict(request_sequence_id=observation.sequence_id + 1,
+                        observation_sequence_id=observation.sequence_id,
+                        deadline_monotonic_ns=limit)
+        action = (hand.cancel_use(cancel, **identity) if cancel is not None else
+                  ActionSnapshotV1(observation.episode_id, **identity,
+                                   movement=MovementV1() if movement is None else movement,
+                                   look=LookV1() if look is None else look,
+                                   operation=operation, valid_for_ticks=ticks))
+        result = backend.step(action, limit, observation_request=ObservationRequestV3(
+            "interaction_v1", entity_track_id=track,
+        ))
+        observation = result.observation
+        state = hand.use_state(observation, state)
+        if state is None or observation.health_points.value is None:
+            raise RuntimeError(f"{trial_id}: own use or health observation missing in {label}")
+        tracked = observation.tracked_entity.value
+        row = dict(trial=trial_id, phase=label, action=asdict(action),
+                   use=asdict(state), health=observation.health_points.value,
+                   position=asdict(observation.position.value),
+                   yaw=observation.yaw_degrees.value,
+                   target_health=None if tracked is None else tracked.health_points,
+                   receipt_status=result.receipt.status, receipt_reason=result.receipt.reason,
+                   diagnostics=backend.last_diagnostics,
+                   damage_events=[asdict(event) for event in observation.damage_events],
+                   block_events=(
+                       None if not hasattr(observation, "self_block_events") else
+                       [asdict(event) for event in observation.self_block_events]
+                   ))
+        rows.append(row)
+        append_jsonl(directory / "shield-hold-frames.jsonl", row)
+        return action, result.receipt
+
+    def check(label, passed):
+        checks.append(dict(name=f"{trial_id}:{label}", passed=bool(passed)))
+
+    for index in range(repeats):
+        trial_id = f"shield-hold-{index + 1}"
+        first_row = len(rows)
+        track = None
+        zombie = f"@e[tag=mc2p-c1-fixture-{trial_id},limit=1]"
+        write_commands((
+            "effect give MC2PProbe minecraft:instant_health 1 5 true",
+            "tp MC2PProbe 0.5 100 -2 0 8",
+            f"item replace entity MC2PProbe weapon.mainhand with {main_item}",
+            f"item replace entity MC2PProbe weapon.offhand with {off_item}",
+            f"mc2p_c1_spawn {trial_id} {seed + index} 0.5 100 0 real",
+            f"data merge entity {zombie} {{NoAI:1b,Silent:1b}}",
+            f"attribute {zombie} minecraft:generic.knockback_resistance base set 1",
+        ))
+        for _ in range(40):
+            step("setup")
+            target = observation.targeting.value
+            inventory = observation.inventory.value
+            health = observation.self_state.value
+            if (target is not None and target.hit_kind == "entity"
+                    and inventory is not None and inventory.main_hand.item_id == main_item
+                    and inventory.offhand.item_id == off_item and health is not None
+                    and health.is_on_ground and not state.is_using_item
+                    and health.health_points == health.max_health_points
+                    and health.hurt_animation_ticks in (None, 0)
+                    and health.attack_cooldown >= 1.0):
+                track = target.entity_ref
+                step("bind_zombie")
+                tracked = observation.tracked_entity.value
+                if tracked is not None and tracked.entity_type == "minecraft:zombie":
+                    break
+                track = None
+        else:
+            raise RuntimeError(f"{trial_id}: equipped stationary fixture did not become ready")
+
+        stationary = observation.position.value
+        hp = observation.health_points.value
+        step("raise", hold, ticks=20)
+        for tick in range(12):
+            if hand.blocking_effective(observation, state):
+                break
+            step("warmup", hold if tick == 3 else None, ticks=20 if tick == 3 else 1)
+        check("warmup", hand.blocking_effective(observation, state))
+        _, receipt = step("guard_other_hand", hand.hold_use("main_hand"))
+        check("hand_conflict", receipt.reason == "item_use_hand_conflict"
+              and hand.blocking_effective(observation, state))
+        _, receipt = step("guard_attack_while_held", AttackEntityV1(track))
+        check("held_attack_rejected", receipt.reason == "item_use_in_progress" and state.is_using_item)
+        step("renew", hold, ticks=20)
+        check("renewal_preserves_warmup", hand.blocking_effective(observation, state))
+        check("stationary", all(
+            math.hypot(row["position"]["x"] - stationary.x, row["position"]["z"] - stationary.z) < .05
+            for row in rows[first_row:] if row["phase"] not in {"setup", "bind_zombie"}
+        ))
+        for yaw_delta in (30, -30):
+            yaw_before = observation.yaw_degrees.value
+            action, receipt = step(
+                "held_move_and_look", hold, movement=MovementV1(forward=1),
+                look=LookV1(yaw_delta, 0), ticks=20,
+            )
+            yaw_change = (observation.yaw_degrees.value - yaw_before + 180) % 360 - 180
+            check(f"held_move_and_look_{yaw_delta:+d}",
+                  receipt.status == "pending_confirmation" and receipt.reason == "item_use_held"
+                  and math.isclose(yaw_change, yaw_delta, abs_tol=.01)
+                  and any(sample.request_sequence_id == action.request_sequence_id
+                          and sample.forward == 1 for sample in receipt.input_applications)
+                  and hand.blocking_effective(observation, state))
+        short_renewal = []
+        for frame in range(15):
+            # Finish the sequence facing the zombie and stay within its reach.
+            yaw_delta = (6, -6, -6, -6, 12)[frame % 5]
+            yaw_before = observation.yaw_degrees.value
+            remaining_before = state.item_use_ticks_remaining
+            action, receipt = step(
+                "renew_one_tick_with_controls", hold, movement=MovementV1(forward=1),
+                look=LookV1(yaw_delta, 0), ticks=1,
+            )
+            yaw_change = (observation.yaw_degrees.value - yaw_before + 180) % 360 - 180
+            short_renewal.append(
+                receipt.status == "pending_confirmation" and receipt.reason == "item_use_held"
+                and math.isclose(yaw_change, yaw_delta, abs_tol=.01)
+                and any(sample.request_sequence_id == action.request_sequence_id
+                        and sample.forward == 1 for sample in receipt.input_applications)
+                and state.item_use_ticks_remaining == remaining_before - 1
+                and hand.blocking_effective(observation, state)
+            )
+        check("fifteen_one_tick_renewals_count_down", all(short_renewal))
+        # Keep the same vanilla use while the server harness schedules the hit.
+        step("stop_moving_before_hit", hold, ticks=20)
+        write_commands((f"mc2p_c1_strike {trial_id} held",))
+        blocked_attempt = _await_controlled_attack(fixture_events, trial_id, 1, deadline)
+        before_block_results = len(rows)
+        for _ in range(4):
+            step("frontal_hit")
+        blocked_rows = rows[before_block_results:]
+        check("frontal_hit_zero_damage", blocked_attempt is not None
+              and all(row["health"] == hp and row["use"]["is_using_item"]
+                      and not any(event["target_is_self"] for event in row["damage_events"])
+                      for row in blocked_rows))
+        block_event_check = "not verified"
+        if blocked_rows[0]["block_events"] is not None:
+            block_event_seen = any(row["block_events"] for row in blocked_rows)
+            check("own_block_event", block_event_seen)
+            block_event_check = "passed" if block_event_seen else "failed"
+
+        step("release", hand.release_use())
+        check("explicit_release", not state.is_using_item)
+        target_hp = observation.tracked_entity.value.health_points
+        hit_start = len(rows)
+        _, receipt = step("attack_after_release", AttackEntityV1(track))
+        for _ in range(5):
+            step("confirm_player_hit")
+        hit_rows = rows[hit_start:]
+        check("attack_after_release", receipt.reason == "entity_attack_dispatched"
+              and any(row["target_health"] is not None and row["target_health"] < target_hp
+                      for row in hit_rows)
+              and any(event["source_is_self"] and event["target_entity_ref"] == track
+                      for row in hit_rows for event in row["damage_events"]))
+
+        write_commands((f"mc2p_c1_strike {trial_id} released",))
+        open_attempt = _await_controlled_attack(fixture_events, trial_id, 2, deadline)
+        hurt_start = len(rows)
+        for _ in range(4):
+            step("unblocked_hit")
+        hurt_rows = rows[hurt_start:]
+        check("unblocked_positive_control", open_attempt is not None and open_attempt["success"]
+              and any(row["health"] < hp for row in hurt_rows)
+              and any(event["target_is_self"] and event["damage_type"] == "minecraft:mob_attack"
+                      for row in hurt_rows for event in row["damage_events"]))
+
+        owner, _ = step("raise_for_cancel", hold, ticks=20)
+        step("before_cancel")
+        was_using = state.is_using_item
+        _, receipt = step("cancel", cancel=owner)
+        check("cancel_release", was_using and receipt.status == "cancelled" and not state.is_using_item)
+        step("raise_for_expiry", hold, ticks=3)
+        was_using = state.is_using_item
+        # Java ClientUseLease holds RENEWAL_GRACE_TICKS (3) past the requested ticks.
+        for _ in range(3 + 3 + 1):
+            step("await_expiry")
+        check("lease_expiry", was_using and not state.is_using_item)
+        trials.append(dict(trial=trial_id, block_event_check=block_event_check,
+                           frontal_attack=blocked_attempt, unblocked_attack=open_attempt))
+        write_commands((f"mc2p_c1_remove {trial_id}",))
+    trial_id, track = "shield-walk", None
+    write_commands(("tp MC2PProbe -2.5 100 -3.5 0 0",))
+    for _ in range(40):
+        step("walk_setup")
+        own = observation.self_state.value
+        if (own.is_on_ground and not state.is_using_item
+                and math.dist((own.position.x, own.position.y, own.position.z),
+                              (-2.5, 100., -3.5)) < .01
+                and abs(own.velocity.x) + abs(own.velocity.z) < .001):
+            break
+    else:
+        raise RuntimeError("shield walking fixture did not settle at its start")
+    step("walking_raise", hold, ticks=20)
+    for _ in range(12):
+        if hand.blocking_effective(observation, state):
+            break
+        step("walking_warmup")
+    check("warmup", hand.blocking_effective(observation, state))
+
+    phases = {}
+    for phase, movement in (
+            ("forward", MovementV1(forward=1)),
+            ("sideways", MovementV1(strafe=1)),
+            ("diagonal", MovementV1(forward=1, strafe=1)),
+            ("sprint_attempt", MovementV1(forward=1, sprint=True)),
+            ("released_forward", MovementV1(forward=1))):
+        held = phase != "released_forward"
+        if not held:
+            release, _ = step("walking_release", hand.release_use())
+            check("explicit_release", not state.is_using_item)
+        requested = []
+        use_matches = []
+        for tick in range(20):
+            # Keep a separate renewal sample in the walking physics trace.
+            if held and tick % 5 == 0:
+                step("walking_renew", hold, ticks=20)
+                use_matches.append(hand.blocking_effective(observation, state))
+            action, _ = step(f"walking_{phase}", movement=movement)
+            requested.append(action.request_sequence_id)
+            use_matches.append(hand.blocking_effective(observation, state)
+                               if held else not state.is_using_item)
+        phases[phase] = dict(requests=requested, movement=asdict(movement))
+        check(f"{phase}_observed_use_state", all(use_matches))
+    return {"trials": trials, "walking": {"phases": phases,
+            "release_request": release.request_sequence_id}}, rows, checks, observation
+
+
+def _seal_shield_walk(directory, walking, checks):
+    from mc2p.motion_nav.evidence.physics_validation import (
+        input_from_tick_evidence, ordinary_flat_validation_world, state_from_tick_evidence,
+    )
+    from mc2p.motion_nav.physics_1_21 import step
+    from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET
+    from mc2p.runtime.segmented_trace import iter_segmented_jsonl
+
+    tolerance = 1.e-6  # D165 movement parity, per component.
+    phases = walking["phases"]
+    movement_requests = {request: name for name, phase in phases.items()
+                         for request in phase["requests"]}
+    release_request = walking["release_request"]
+    recorded = tuple(iter_segmented_jsonl(directory / "physics-tick-events"))
+    indexes = [index for index, row in enumerate(recorded)
+               if row["request_sequence_id"] in movement_requests]
+    release_indexes = [index for index, row in enumerate(recorded)
+                       if row["request_sequence_id"] == release_request]
+    release_index = release_indexes[0] if release_indexes else None
+    window = recorded[indexes[0]:indexes[-1] + 1] if indexes else ()
+    tick_ids = [row["movement_tick_id"] for row in window]
+
+    def check(label, passed):
+        checks.append(dict(name=f"shield-walk:{label}", passed=bool(passed)))
+
+    contiguous = bool(tick_ids) and tick_ids == list(range(tick_ids[0], tick_ids[-1] + 1))
+    release_in_window = bool(indexes) and release_index is not None and indexes[0] < release_index < indexes[-1]
+    check("tick_window_contiguous", contiguous)
+    check("release_sample_in_window", release_in_window)
+    if not (contiguous and release_in_window):
+        return
+    release_tick = recorded[release_index]["movement_tick_id"]
+    world = ordinary_flat_validation_world(window, JAVA_1_21_RULESET)
+    state = state_from_tick_evidence(window[0], world, JAVA_1_21_RULESET)
+    by_phase = {name: [] for name in phases}
+    replay_errors = []
+    held_sprinting = []
+    release_parity = False
+    for row in window:
+        tick = row["movement_tick_id"]
+        request = row["request_sequence_id"]
+        phase = movement_requests.get(request, "release" if tick == release_tick else "between_inputs")
+        command = input_from_tick_evidence(row)
+        after = row["post_state"]
+        held = tick < release_tick
+        result = step(replace(state, is_using_item=held), command, world, JAVA_1_21_RULESET)
+        if result.status is not CalculationStatus.OK:
+            replay_errors.append(dict(tick=tick, status=result.status.value,
+                                      reasons=result.unsupported_reasons,
+                                      missing_cells=result.missing_cells))
+            break
+        state = result.next_state
+        position = tuple(after["position"][axis] for axis in "xyz")
+        velocity = tuple(after["velocity"][axis] for axis in "xyz")
+        position_error = max(abs(a - b) for a, b in zip(position, state.position))
+        velocity_error = max(abs(a - b) for a, b in zip(velocity, state.velocity_blocks_per_tick))
+        sprint_matches = state.sprinting == after["actual_sprinting"]
+        if held:
+            held_sprinting.append(after["actual_sprinting"])
+        evidence = dict(tick=tick, phase=phase, request=request, using_item=held, input=asdict(command),
+                        position=position, velocity=velocity, predicted_position=state.position,
+                        predicted_velocity=state.velocity_blocks_per_tick,
+                        position_error=position_error, velocity_error=velocity_error,
+                        sprinting=after["actual_sprinting"], predicted_sprinting=state.sprinting)
+        append_jsonl(directory / "shield-walk-physics.jsonl", evidence)
+        if phase in by_phase:
+            by_phase[phase].append((evidence, sprint_matches))
+        elif phase == "release":
+            release_parity = max(position_error, velocity_error) <= tolerance and sprint_matches
+
+    walking["replay_errors"] = replay_errors
+    check("physics_replay_completed", not replay_errors)
+    check("release_tick_physics_parity", release_parity)
+    check("held_never_sprints", bool(held_sprinting) and not any(held_sprinting))
+    for name, phase in phases.items():
+        evidence = by_phase[name]
+        input_matches = [item["request"] for item, _ in evidence
+                         if all(item["input"][key] == value for key, value in phase["movement"].items())]
+        complete = len(evidence) == len(input_matches) == 20 and input_matches == phase["requests"]
+        position_error = max((item["position_error"] for item, _ in evidence), default=None)
+        velocity_error = max((item["velocity_error"] for item, _ in evidence), default=None)
+        phase.update(sampled_ticks=len(evidence), position_error_max=position_error,
+                     velocity_error_max=velocity_error)
+        check(f"{name}_20_sampled_ticks", complete)
+        check(f"{name}_physics_parity", complete and max(position_error, velocity_error) <= tolerance
+              and all(matches for _, matches in evidence))
+    held_forward = by_phase["sprint_attempt"]
+    released_forward = by_phase["released_forward"]
+    check("release_resumes_walking", bool(held_forward and released_forward)
+          and math.hypot(*released_forward[0][0]["velocity"][::2])
+              > math.hypot(*held_forward[-1][0]["velocity"][::2])
+          and all(not item["using_item"] and not item["sprinting"] for item, _ in released_forward))
+
+
+def _run_sound_probe(backend, initial, directory, truth_path, write_commands, deadline):
+    """Exercise the ordinary world-sound path with a muted, stationary listener."""
+    from mc2p.contracts.action_v1 import ActionSnapshotV1
+    from mc2p.perception.sound_profile import SOUND_PROFILES
+
+    observation = initial
+    rows, checks, phases = [], [], {}
+    ignition = next(sound for sound in SOUND_PROFILES.values() if sound.meaning == "creeper_ignition")
+    primed = ignition.subtitle_key
+    ignition_event, = ignition.source_events
+    listener = (0.5, 100.0, 0.5)
+
+    def step(phase, *, jump=False):
+        nonlocal observation
+        limit = min(deadline, time.perf_counter_ns() + 2_000_000_000)
+        action = ActionSnapshotV1(
+            observation.episode_id, observation.sequence_id + 1, observation.sequence_id,
+            limit, movement=MovementV1(jump=jump),
+        )
+        result = backend.step(action, limit, observation_request=ObservationRequestV3("navigation_v1"))
+        observation = result.observation
+        state = observation.self_state.value
+        row = dict(
+            phase=phase, movement_tick=state.movement_tick_id, world_tick=observation.world_time_ticks.value,
+            position=(state.position.x, state.position.y, state.position.z), yaw=state.yaw_degrees,
+            on_ground=state.is_on_ground, jump_requested=jump, receipt_status=result.receipt.status,
+            heard_sounds=[asdict(event) for event in observation.heard_sounds],
+            heard_sounds_dropped=observation.heard_sounds_dropped,
+        )
+        rows.append(row)
+        append_jsonl(directory / "sound-frames.jsonl", row)
+        return row
+
+    def phase(label, command=None, *, jump=False, key=primed):
+        if command is not None:
+            write_commands((command,))
+        observations = [step(label, jump=jump)]
+        observations.extend(step(label) for _ in range(15))
+        hits = [dict(event, observation_world_tick=row["world_tick"],
+                     observation_movement_tick=row["movement_tick"])
+                for row in observations for event in row["heard_sounds"]
+                if event["subtitle_key"] == key]
+        phases[label] = hits
+        return observations, hits
+
+    def check(name, passed, **details):
+        checks.append(dict(name=name, passed=bool(passed), **details))
+
+    def one(hits, direction, loudness):
+        return len(hits) == 1 and (
+            hits[0]["direction"], hits[0]["loudness"], hits[0]["count"]
+        ) == (direction, loudness, 1)
+
+    def play(sound, dx, dz):
+        x, y, z = listener
+        return f"playsound minecraft:{sound} hostile MC2PProbe {x + dx} {y + 1.625} {z + dz} 1 1 0"
+
+    write_commands((
+        "gamerule doMobSpawning false", "gamerule mobGriefing false", "difficulty normal",
+        "fill -24 99 -24 24 99 24 minecraft:stone replace",
+        "fill -24 100 -24 24 104 24 minecraft:air replace",
+        "tp MC2PProbe 0.5 100 0.5 0 0",
+    ))
+    for _ in range(40):
+        row = step("settle")
+        if row["on_ground"] and math.dist(row["position"], listener) < .01 and row["yaw"] == 0:
+            break
+    else:
+        raise RuntimeError("sound fixture did not settle at the declared pose")
+
+    for label, dx, dz, direction, loudness in (
+        ("front_4", 0, 4, "front", "loud"),
+        ("left_8", 8, 0, "left", "medium"),
+        ("right_12", -12, 0, "right", "faint"),
+        ("behind_6", 0, -6, "front", "medium"),
+    ):
+        _, hits = phase(label, play(ignition_event, dx, dz))
+        check(label, one(hits, direction, loudness), direction=direction, loudness=loudness)
+    _, hits = phase("front_20", play(ignition_event, 0, 20))
+    check("front_20_out_of_range", not hits)
+
+    # Vanilla's command sends no packet at 20. The piston at 12 is within
+    # packet range (16) and outside its client-side sample radius (8).
+    piston = next(sound.subtitle_key for sound in SOUND_PROFILES.values()
+                  if "block.piston.extend" in sound.source_events)
+    _, hits = phase("piston_4", play("block.piston.extend", 0, 4), key=piston)
+    check("piston_4_control", one(hits, "front", "medium"))
+    _, hits = phase("piston_12", play("block.piston.extend", 0, 12), key=piston)
+    check("piston_12_client_range", not hits)
+
+    before_ignition = rows[-1]["movement_tick"]
+    _, hits = phase("creeper_ignition", 'summon minecraft:creeper 0.5 100 -2 '
+                    '{NoAI:1b,ignited:1b,Fuse:100s,PersistenceRequired:1b,Tags:["mc2p-sound-probe"]}')
+    write_commands(("kill @e[tag=mc2p-sound-probe]",))
+    check("creeper_ignition", one(hits, "front", "loud"))
+    truth = [json.loads(line) for line in truth_path.read_text(encoding="utf-8").splitlines()
+             if line.endswith("}")] if truth_path.is_file() else []
+    ignition_tick = next((row["world_tick"] for row in truth
+                          if any(mob["fuse_progress"] == 1 for mob in row["creepers"])), None)
+    if ignition_tick is not None:
+        check("creeper_ignition_not_early", bool(hits) and all(
+            sound["observation_world_tick"] >= ignition_tick
+            and before_ignition <= sound["heard_movement_tick"] <= sound["observation_movement_tick"]
+            for sound in hits), truth_world_tick=ignition_tick, previous_movement_tick=before_ignition)
+    else:
+        check("creeper_ignition_not_early", True, status="unavailable")
+
+    phase("creeper_cleanup")
+    jump_rows, _ = phase("jump", jump=True)
+    check("jump_applied_and_landed", any(not row["on_ground"] for row in jump_rows)
+          and jump_rows[-1]["on_ground"])
+    check("own_jump_sounds_ignored", all(not row["heard_sounds"] for row in jump_rows))
+    _, hits = phase("centered_sound", play(primed, 0, 0))
+    check("centered_sound_ignored", not hits)
+    check("no_extra_creeper_primed_playbacks", sum(
+        event["count"] for row in rows for event in row["heard_sounds"]
+        if event["subtitle_key"] == primed) == 5)
+    check("listener_stationary_facing_positive_z", all(
+        math.hypot(row["position"][0] - listener[0], row["position"][2] - listener[2]) < .01
+        and row["yaw"] == 0 for row in rows if row["phase"] != "settle"))
+    check("no_sound_overflow", all(row["heard_sounds_dropped"] == 0 for row in rows))
+    master_zero = "soundCategory_master:0.0" in (directory / "options.txt").read_text(
+        encoding="utf-8").splitlines()
+    audible_phases = {"front_4", "left_8", "right_12", "behind_6", "creeper_ignition"}
+    check("headless_master_volume_zero", master_zero and all(
+        check["passed"] for check in checks if check["name"] in audible_phases))
+    return dict(phases=phases, truth_ignition_world_tick=ignition_tick), rows, checks, observation
+
+
 def prepare_scenario(run_dir: Path, *, seed: int, port: int, container_probe: bool,
                      visibility_probe: bool = False, c1_fixture=None,
                      gradle_home: Path | None = None) -> dict:
@@ -1034,17 +1532,16 @@ def collect_time_evidence(directory: Path, *, enabled: bool) -> tuple[dict, dict
     except BaseException as error:
         # This is called from the owner finally; even report-write failures must
         # leave the original exception intact while making the probe fail.
-        return dict(name=name, passed=False), dict(stage="time_evidence_export",
-            type=type(error).__name__, message=str(error))
+        return dict(name=name, passed=False), dict(stage="time_evidence_export", **_exception_details(error))
 
 
 _SINGLE_CLIENT_SESSION_PROBES = frozenset({
-    "b03_shape", "b04_known_map", "r25_planning_information",
-    "b05_jump_calibration", "b05_jump_route", "b05_jump_acceptance",
-    "b06_ordinary_material", "b07_step", "b08_ground_modes",
-    "b09_air_motion", "d118_motion_calibration", "b10_gap_solver",
+    "b03_shape",  "r25_planning_information",
+    "b05_jump_calibration",
+     "b07_step", "b08_ground_modes", "d165_material_physics",
+     "b10_gap_solver",
     "continuous_height", "b11_world_change", "input_buffer_idle",
-    "c1", "surface_cost", "d122_client_timing", "d123_transport",
+    "c1", "surface_cost", "server_aggro", "shield_hold", "sound", "ranged_weapon",
 })
 
 
@@ -1063,41 +1560,18 @@ def _captures_close_diagnostics(
     if active_probes & {"visibility", "surface_cost"}:
         return True
     return time_diagnostics and bool(active_probes & {
-        "b11_world_change", "b10_gap_solver", "continuous_height",
-        "d118_motion_calibration", "d122_client_timing", "d123_transport",
+        "b11_world_change", "b10_gap_solver", "continuous_height", "d165_material_physics",
     })
-
-
-def _d128_child_environment(environment: dict[str, str]) -> dict[str, str]:
-    from scripts.d128_repository_jdk import ENV_PREFIX, validate_bound_environment
-    canonical_java = validate_bound_environment(environment, repository_root=ROOT)
-    if canonical_java != JAVA.resolve():
-        raise ValueError("D128 canonical server/client Java identity differs")
-    return {
-        "JAVA_HOME": environment["JAVA_HOME"],
-        "PATH": environment["PATH"],
-        **{
-            name: value for name, value in environment.items()
-            if name.startswith(ENV_PREFIX)
-        },
-    }
 
 
 def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_port: int, timeout: float,
                container_probe: bool = False, time_diagnostics: bool = False, mining_probe: bool = False,
                visibility_probe: bool = False, block_parity: bool = False, b02_air_probe: bool = False,
                b03_fixed_route_probe: bool = False, b03_shape_probe: bool = False,
-               b04_known_map_probe: bool = False,
                r25_planning_information_probe: bool = False,
                b05_jump_calibration_probe: bool = False,
-               b05_jump_route_probe: bool = False,
-               b05_jump_acceptance_probe: bool = False,
-               b06_ordinary_material_probe: bool = False,
                b07_step_probe: bool = False,
                b08_ground_modes_probe: bool = False,
-               b09_air_motion_probe: bool = False,
-               d118_motion_calibration_probe: bool = False,
-               d118_full_matrix: bool = False,
                b10_gap_solver_probe: bool = False,
                continuous_height_probe: bool = False,
                continuous_height_full_matrix: bool = False,
@@ -1106,7 +1580,6 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                navigation_review20_probe: bool = False,
                b11_world_change_probe: bool = False,
                input_buffer_idle_probe: bool = False,
-               c1_fixed_melee_probe: bool = False,
                c1_moving_melee_probe: bool = False,
                c1_external_motion_probe: bool = False,
                c1r_control_frame_probe: bool = False,
@@ -1116,47 +1589,50 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                physics_tick_diagnostics: bool = False,
                ftick_diagnostics: bool = False,
                b10_targeted_probe: str | None = None,
-               d120_motion_calibration_probe: bool = False,
-               d120_full_matrix: bool = False,
-               d122_client_timing_probe: bool = False,
-               d122_full_matrix: bool = False,
-               d123_transport_probe: bool = False,
-               d123_full_matrix: bool = False,
-               gradle_home: Path | None = None) -> int:
+               gradle_home: Path | None = None,
+               c1_melee_jump_probe: bool = False,
+               server_aggro_probe: bool = False,
+               server_aggro_record_paths: bool = False,
+               t263_variant: str | None = None,
+               t263_seeds: tuple[int, ...] = (26301, 26302, 26303, 26304, 26305),
+               runtime_probe=None, *, d165_material_physics_probe: bool = False,
+               shield_hold_probe: bool = False, shield_hold_repeats: int = 5,
+               sound_probe: bool = False, ranged_weapon_probe: bool = False) -> int:
     if gradle_home is None:
         raise ValueError("worker requires an explicitly selected Gradle home")
     gradle_home = validate_probe_gradle_home(gradle_home)
-    if d120_motion_calibration_probe:
-        if d118_motion_calibration_probe:
-            raise ValueError("D118 and D120 calibration modes are mutually exclusive")
-        d118_motion_calibration_probe = True
-        d118_full_matrix = d120_full_matrix
     if b10_targeted_probe is not None:
         from scripts.b10_gap_solver_runtime import _selected_b10_coordinator_scenarios
         _selected_b10_coordinator_scenarios(b10_targeted_probe)
         if not b10_gap_solver_probe:
             raise ValueError("targeted B10 probe requires B10 mode")
-    c1_probe = (c1_fixed_melee_probe or c1_moving_melee_probe
+    t263_probe = t263_variant is not None
+    direct_probe = shield_hold_probe or sound_probe or ranged_weapon_probe
+    if shield_hold_probe:
+        time_diagnostics = physics_tick_diagnostics = True
+    c1_probe = (t263_probe or c1_moving_melee_probe
+                or c1_melee_jump_probe
                 or c1_external_motion_probe or c1r_control_frame_probe
                 or b12a_attack_evidence_probe or b12b_partial_combat_probe)
     if sum((container_probe,mining_probe,visibility_probe,b02_air_probe,
-            b03_fixed_route_probe,b03_shape_probe,b04_known_map_probe,
+            b03_fixed_route_probe,b03_shape_probe,
             r25_planning_information_probe,
-            b05_jump_calibration_probe,b05_jump_route_probe,
-            b05_jump_acceptance_probe,b06_ordinary_material_probe,
-            b07_step_probe,b08_ground_modes_probe,b09_air_motion_probe,
-            d118_motion_calibration_probe,b10_gap_solver_probe,continuous_height_probe,
+            b05_jump_calibration_probe,
+            b07_step_probe,b08_ground_modes_probe,d165_material_physics_probe,
+            b10_gap_solver_probe,continuous_height_probe,
             navigation_review20_probe,b11_world_change_probe,
-            input_buffer_idle_probe,c1_fixed_melee_probe,
-            c1_moving_melee_probe,c1_external_motion_probe,
+            input_buffer_idle_probe,
+            c1_moving_melee_probe,c1_melee_jump_probe,c1_external_motion_probe,
             c1r_control_frame_probe,b12a_attack_evidence_probe,
-            b12b_partial_combat_probe,surface_cost_probe,
-            d122_client_timing_probe,d123_transport_probe))>1:
+            b12b_partial_combat_probe,surface_cost_probe,server_aggro_probe,t263_probe,
+            shield_hold_probe,sound_probe,ranged_weapon_probe))>1:
         raise ValueError('probe scenarios are mutually exclusive')
     if block_parity:
         raise ValueError('first-hit block parity was retired with sensor profile 3')
     if (c1r_control_frame_probe or b12b_partial_combat_probe or surface_cost_probe) and not time_diagnostics:
         raise ValueError('selected probe requires --time-diagnostics')
+    if d165_material_physics_probe and not (time_diagnostics and physics_tick_diagnostics):
+        raise ValueError('D165 material physics requires --time-diagnostics --physics-tick-diagnostics')
     review20_only = navigation_review20_probe
     continuous_height_probe = (
         continuous_height_probe or navigation_review20_probe
@@ -1169,72 +1645,65 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
             ("b02_air", b02_air_probe),
             ("b03_fixed_route", b03_fixed_route_probe),
             ("b03_shape", b03_shape_probe),
-            ("b04_known_map", b04_known_map_probe),
             ("r25_planning_information", r25_planning_information_probe),
             ("b05_jump_calibration", b05_jump_calibration_probe),
-            ("b05_jump_route", b05_jump_route_probe),
-            ("b05_jump_acceptance", b05_jump_acceptance_probe),
-            ("b06_ordinary_material", b06_ordinary_material_probe),
             ("b07_step", b07_step_probe),
             ("b08_ground_modes", b08_ground_modes_probe),
-            ("b09_air_motion", b09_air_motion_probe),
-            ("d118_motion_calibration", d118_motion_calibration_probe),
-            ("d122_client_timing", d122_client_timing_probe),
-            ("d123_transport", d123_transport_probe),
+            ("d165_material_physics", d165_material_physics_probe),
             ("b10_gap_solver", b10_gap_solver_probe),
             ("continuous_height", continuous_height_probe),
             ("b11_world_change", b11_world_change_probe),
             ("input_buffer_idle", input_buffer_idle_probe),
             ("c1", c1_probe),
             ("surface_cost", surface_cost_probe),
+            ("server_aggro", server_aggro_probe),
+            ("shield_hold", shield_hold_probe),
+            ("sound", sound_probe),
+            ("ranged_weapon", ranged_weapon_probe),
         ) if enabled
     }
-    d128_child_environment = (
-        _d128_child_environment(dict(os.environ))
-        if d123_transport_probe else {}
-    )
     single_client_session = _uses_single_client_session(active_probes)
     source_before = frozen_deployment_sources(
         b03_fixed_route_probe=b03_fixed_route_probe,
         b03_shape_probe=b03_shape_probe,
-        b04_known_map_probe=b04_known_map_probe,
         r25_planning_information_probe=r25_planning_information_probe,
         b05_jump_calibration_probe=b05_jump_calibration_probe,
-        b05_jump_route_probe=b05_jump_route_probe,
-        b05_jump_acceptance_probe=b05_jump_acceptance_probe,
-        b06_ordinary_material_probe=b06_ordinary_material_probe,
         b07_step_probe=b07_step_probe,
         b08_ground_modes_probe=b08_ground_modes_probe,
-        b09_air_motion_probe=b09_air_motion_probe,
-        d118_motion_calibration_probe=d118_motion_calibration_probe,
-        d120_motion_calibration_probe=d120_motion_calibration_probe,
-        d122_client_timing_probe=d122_client_timing_probe,
-        d123_transport_probe=d123_transport_probe,
+        d165_material_physics_probe=d165_material_physics_probe,
         b10_gap_solver_probe=b10_gap_solver_probe,
         continuous_height_probe=continuous_height_probe,
         b11_world_change_probe=b11_world_change_probe,
         input_buffer_idle_probe=input_buffer_idle_probe,
-        c1_fixed_melee_probe=c1_fixed_melee_probe,
         c1_moving_melee_probe=c1_moving_melee_probe,
+        c1_melee_jump_probe=c1_melee_jump_probe,
         c1_external_motion_probe=c1_external_motion_probe,
         c1r_control_frame_probe=c1r_control_frame_probe,
         b12a_attack_evidence_probe=b12a_attack_evidence_probe,
         b12b_partial_combat_probe=b12b_partial_combat_probe,
+        t263_corridor_probe=t263_probe,
+        shield_hold_probe=shield_hold_probe,
+        sound_probe=sound_probe,
+        ranged_weapon_probe=ranged_weapon_probe,
     )
+    if server_aggro_probe:
+        from scripts.server_aggro_probe_runtime import source_hashes as aggro_source_hashes
+        source_before.update(aggro_source_hashes())
     deadline = time.perf_counter_ns() + round((timeout - 25) * 1e9)
     failure, cleanup_failures, checks, sessions = None, [], [], []
     b10_lifecycles = []
     diagnostic_failures = []
     session_records = []
     server = server_identity = None
+    aggro_helper = None
     server_log = None
     provenance = {}
     try:
         provenance["launch"] = inspect_launch(launch, gradle_home=gradle_home)
         provenance["assets"] = verify_assets(gradle_home=gradle_home)
         c1_artifact = None
-        if (c1_moving_melee_probe or c1_external_motion_probe
-                or b12b_partial_combat_probe):
+        if (t263_probe or c1_moving_melee_probe or c1_melee_jump_probe or c1_external_motion_probe
+                or b12b_partial_combat_probe or server_aggro_probe or direct_probe):
             from scripts.build_fabric_c1_fixture import build_fixture
             c1_artifact = build_fixture()
         provenance.update(prepare_scenario(
@@ -1242,11 +1711,15 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
             visibility_probe=visibility_probe, c1_fixture=c1_artifact,
             gradle_home=gradle_home,
         ))
+        aggro_artifacts = None
+        if server_aggro_probe:
+            from scripts.server_aggro_probe_runtime import prepare_aggro_artifacts
+            aggro_artifacts = prepare_aggro_artifacts(run_dir / "server", record_paths=server_aggro_record_paths)
+            provenance["server_aggro_artifacts"] = aggro_artifacts
         server_log = (run_dir / "server-console.log").open("xb")
         server_env = client_environment(dict(os.environ), token="0" * 64, server_port=server_port, ipc_port=ipc_port)
         for key in tuple(server_env):
             if key.startswith("MC2P_"): del server_env[key]
-        server_env.update(d128_child_environment)
         if c1_artifact is None:
             server_command = [str(JAVA), "-Xms256M", "-Xmx1G", *PROXY_ARGS,
                               "-jar", str(run_dir / "server/server.jar"), "nogui"]
@@ -1256,6 +1729,11 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                 os.pathsep.join(str(ROOT / item["path"])
                                 for item in c1_artifact.launch["classpath"]),
                 c1_artifact.launch["main_class"], *c1_artifact.launch["game_args"]]
+        if server_aggro_probe:
+            from scripts.server_aggro_probe_runtime import server_aggro_jvm_args
+            server_command[1:1] = server_aggro_jvm_args(aggro_artifacts)
+        if sound_probe or ranged_weapon_probe:
+            server_command.insert(1, "-Dmc2p.fixtureTruth.player=MC2PProbe")
         write_json_atomic(run_dir / "server-command.json", server_command)
         server = subprocess.Popen(server_command, cwd=run_dir / "server", env=server_env, stdin=subprocess.PIPE,
             stdout=server_log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -1269,25 +1747,17 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
             if time.perf_counter_ns() >= ready_deadline:
                 raise TimeoutError("independent server startup deadline exceeded")
             time.sleep(.05)
+        if server_aggro_probe:
+            from scripts.server_aggro_probe_runtime import start_helper_client
+            aggro_helper = start_helper_client(launch, run_dir, aggro_artifacts,
+                server_port=server_port, ipc_port=ipc_port, timeout=timeout, deadline_ns=deadline)
         previous_gui = None
-        client_count = (12 if d123_full_matrix else 1) if d123_transport_probe else (
-            (12 if d122_full_matrix else 1) if d122_client_timing_probe else (
-            1 if single_client_session else 2
-        ))
+        client_count = 1 if single_client_session else 2
         for number in range(client_count):
             directory = run_dir / f"client-{number}"
             directory.mkdir(exist_ok=False)
             options = "pauseOnLostFocus:false\nrenderDistance:2\nsimulationDistance:5\nmaxFps:60\nenableVsync:false\ntutorialStep:none\njoinedFirstServer:true\nskipMultiplayerWarning:true\nsoundCategory_master:0.0\n"
-            if (r25_planning_information_probe
-                    or b05_jump_calibration_probe or b05_jump_route_probe
-                    or b05_jump_acceptance_probe or b06_ordinary_material_probe
-                    or b07_step_probe or b08_ground_modes_probe
-                    or b09_air_motion_probe or d118_motion_calibration_probe
-                    or d122_client_timing_probe or d123_transport_probe
-                    or b10_gap_solver_probe
-                    or continuous_height_probe
-                    or b11_world_change_probe
-                    or input_buffer_idle_probe or c1_probe):
+            if (r25_planning_information_probe or b05_jump_calibration_probe or b07_step_probe or b08_ground_modes_probe or d165_material_physics_probe or b10_gap_solver_probe or continuous_height_probe or b11_world_change_probe or input_buffer_idle_probe or c1_probe or direct_probe):
                 options += "autoJump:false\n"
             (directory / "options.txt").write_text(options, encoding="utf-8")
             token = secrets.token_hex(32)
@@ -1299,9 +1769,19 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                 control_diagnostics=(
                     c1r_control_frame_probe or b12b_partial_combat_probe
                 ))
-            environment.update(d128_child_environment)
             player_uuid = str(uuid.UUID(bytes=hashlib.md5(b"OfflinePlayer:MC2PProbe").digest(), version=3))
-            arguments = ["-Xms256M", "-Xmx2G", *PROXY_ARGS, "-Djava.net.preferIPv4Stack=true", *launch["jvm_args"],
+            aggro_client_args = []
+            if server_aggro_probe:
+                from scripts.server_aggro_probe_runtime import client_aggro_jvm_args
+                aggro_client_args = client_aggro_jvm_args(aggro_artifacts)
+            exploration_jvm_args = []
+            if os.environ.get('MC2P_EXPLORATION_PROBE') == '1':
+                environment['MC2P_EXPLORATION_PROBE'] = '1'
+                exploration_jvm_args = json.loads(os.environ.get('MC2P_EXPLORATION_JVM_ARGS', '[]'))
+                if exploration_jvm_args not in ([], ['-Dmc2p.surface.fullViewAir=true'],
+                                                ['-Dmc2p.surface.fullViewAir=false']):
+                    raise ValueError('invalid exploration JVM arguments')
+            arguments = ["-Xms256M", "-Xmx2G", *aggro_client_args, *PROXY_ARGS, "-Djava.net.preferIPv4Stack=true", *launch["jvm_args"], *exploration_jvm_args,
                 "-cp", os.pathsep.join(str(ROOT / item["path"]) for item in launch["classpath"]), launch["main_class"],
                 "--username", "MC2PProbe", "--uuid", player_uuid, "--accessToken", "0", "--version", "1.21",
                 "--gameDir", str(directory), "--quickPlayMultiplayer", f"127.0.0.1:{server_port}"]
@@ -1316,28 +1796,19 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
                     identity = ClientProcessIdentity(process.pid, psutil.Process(process.pid).create_time())
                     write_json_atomic(directory / "identity.json", asdict(identity))
-                    if d123_transport_probe:
-                        from scripts.d123_fabric_transport import D123FabricBehaviorBackend
-                        backend = D123FabricBehaviorBackend(
-                            transport=transport, client_identity=identity,
-                            token=token, server_port=server_port,
-                            observation_schema_version=OBSERVATION_V3,
-                            physics_directory=directory / "physics-tick-events",
-                        )
-                    elif d122_client_timing_probe:
-                        from scripts.d122_fabric_timing import D122FabricBehaviorBackend
-                        backend = D122FabricBehaviorBackend(
-                            transport=transport, client_identity=identity,
-                            token=token, server_port=server_port,
-                            observation_schema_version=OBSERVATION_V3,
-                            physics_directory=directory / "physics-tick-events",
-                        )
-                    else:
-                        backend = create_deployment_backend(transport, identity, token, server_port)
+                    backend = create_deployment_backend(transport, identity, token, server_port,
+                        d138_continuity=(r25_planning_information_probe
+                            and (os.environ.get("MC2P_D138_CONTINUITY_PROBE") == "1"
+                                 or os.environ.get("MC2P_EXPLORATION_PROBE") == "1")),
+                        melee_navigation=(t263_probe or c1_moving_melee_probe
+                            or c1_melee_jump_probe
+                            or c1_external_motion_probe or b12b_partial_combat_probe))
                     if b11_world_change_probe:
                         from scripts.r27_placement_runtime import InventoryDelayTestBackend
                         backend = InventoryDelayTestBackend(backend)
-                    if c1_probe:
+                    if direct_probe:
+                        trace = None
+                    elif c1_probe:
                         from mc2p.runtime.async_trace import BoundedAsyncTraceWriter
                         from mc2p.runtime.segmented_trace import SegmentedTraceWriter
                         trace = BoundedAsyncTraceWriter(
@@ -1364,11 +1835,16 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         trace = _RuntimeDiagnosticsTrace(directory, backend, trace)
                     if r25_planning_information_probe and time_diagnostics:
                         trace = _RuntimeDiagnosticsTrace(directory, backend, trace)
-                    runtime = PlayerRuntimeV1(backend,trace)
+                    if not direct_probe:
+                        runtime = PlayerRuntimeV1(backend,trace)
+                    if runtime is not None and os.environ.get('MC2P_EXPLORATION_PROBE') == '1':
+                        from scripts.full_view_air_telemetry import install_adapter_timing
+                        install_adapter_timing(runtime.navigation_observation_adapter)
                     if isinstance(trace, _RuntimeDiagnosticsTrace):
                         trace.bind_runtime(runtime)
                     episode = f"fabric-{seed}-{number}"
-                    reset = runtime.reset(ResetRequestV0(f"reset-{number}", episode, "remote-session", 0,
+                    session_owner = backend if direct_probe else runtime
+                    reset = session_owner.reset(ResetRequestV0(f"reset-{number}", episode, "remote-session", 0,
                         min(deadline, time.perf_counter_ns() + 90_000_000_000)))
                     if not reset.succeeded:
                         raise RuntimeError(str(reset.failure))
@@ -1376,9 +1852,56 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                     write_json_atomic(directory / "connection-proof.json", proof)
                     if not validate_connection_evidence(proof, server_port=server_port, ipc_port=ipc_port):
                         raise RuntimeError("independent OS connection proof failed")
-                    initial = runtime.observation
+                    initial = reset.observation if direct_probe else runtime.observation
                     air_evidence = None
-                    if b02_air_probe:
+                    if ranged_weapon_probe:
+                        from scripts.ranged_weapon_probe import run_ranged_weapon_probe
+
+                        def write_ranged_fixture(commands):
+                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
+                            server.stdin.flush()
+                            append_jsonl(directory / "ranged-weapon-fixture-commands.jsonl",
+                                         {"commands": list(commands)})
+                        stages, rows, episode_checks, direct_final = run_ranged_weapon_probe(
+                            backend, initial, directory, write_ranged_fixture, deadline,
+                            truth_path=run_dir / "server" / "fixture-entity-truth.jsonl",
+                        )
+                    elif sound_probe:
+                        def write_sound_fixture(commands):
+                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
+                            server.stdin.flush()
+                            append_jsonl(directory / "sound-fixture-commands.jsonl",
+                                         {"commands": list(commands)})
+                        stages, rows, episode_checks, direct_final = _run_sound_probe(
+                            backend, initial, directory,
+                            run_dir / "server" / "fixture-entity-truth.jsonl",
+                            write_sound_fixture, deadline,
+                        )
+                    elif shield_hold_probe:
+                        def write_shield_fixture(commands):
+                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
+                            server.stdin.flush()
+                            append_jsonl(directory / "shield-hold-fixture-commands.jsonl",
+                                         {"commands": list(commands)})
+                        stages, rows, episode_checks, direct_final = _run_shield_hold_probe(
+                            backend, initial, directory,
+                            run_dir / "server" / "c1-fixture-events.jsonl",
+                            write_shield_fixture, deadline, seed, shield_hold_repeats,
+                        )
+                    elif server_aggro_probe:
+                        from scripts.server_aggro_probe_runtime import run_server_aggro_runtime
+                        def write_aggro_fixture(commands):
+                            if server is None or server.stdin is None:
+                                raise RuntimeError("aggro fixture command channel unavailable")
+                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
+                            server.stdin.flush()
+                            append_jsonl(directory / "server-aggro-commands.jsonl", {"commands": list(commands)})
+                        stages, rows, episode_checks = run_server_aggro_runtime(
+                            runtime, backend, episode, directory, deadline,
+                            fixture_writer=write_aggro_fixture,
+                            fixture_events=run_dir / "server" / "server-aggro-fixture-events.jsonl",
+                            world_seed=seed)
+                    elif b02_air_probe:
                         from scripts.visual_air_runtime import run_visual_air_runtime
 
                         def write_visual_air_fixture(commands, label):
@@ -1472,29 +1995,6 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         stages, rows, episode_checks = run_fixed_route_shape_runtime(
                             runtime, backend, episode, directory, deadline,
                         )
-                    elif b04_known_map_probe:
-                        from scripts.known_map_navigation_runtime import run_known_map_navigation_runtime
-                        def write_b04_fixture(positions, material):
-                            if material not in {
-                                "minecraft:stone", "minecraft:air", "minecraft:grass_block",
-                            }:
-                                raise ValueError("undeclared B04 fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B04 fixture server command channel is unavailable")
-                            commands = [
-                                f"setblock {x} {y} {z} {material} replace"
-                                for x, y, z in positions
-                            ]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b04-fixture-commands.jsonl", dict(
-                                material=material,
-                                positions=[list(position) for position in positions],
-                            ))
-                        stages, rows, episode_checks = run_known_map_navigation_runtime(
-                            runtime, backend, episode, directory, deadline,
-                            fixture_writer=write_b04_fixture,
-                        )
                     elif r25_planning_information_probe:
                         from scripts.r25_planning_information_runtime import (
                             run_r25_planning_information_runtime,
@@ -1508,6 +2008,14 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         if os.environ.get("MC2P_ACTION_CONTINUITY_PROBE") == "1":
                             from scripts.action_continuity_fabric_runtime import run_action_continuity_runtime
                             run_r25_planning_information_runtime = run_action_continuity_runtime
+                        if os.environ.get("MC2P_D138_CONTINUITY_PROBE") == "1":
+                            from scripts.d138_continuity_fabric_runtime import run_d138_continuity_runtime
+                            run_r25_planning_information_runtime = run_d138_continuity_runtime
+                        if os.environ.get("MC2P_EXPLORATION_PROBE") == "1":
+                            from scripts.exploration_fabric_runtime import run_exploration_fabric_runtime
+                            run_r25_planning_information_runtime = run_exploration_fabric_runtime
+                        if runtime_probe is not None:
+                            run_r25_planning_information_runtime = runtime_probe
                         def write_r25_fixture(commands):
                             if server is None or server.stdin is None:
                                 raise RuntimeError(
@@ -1550,100 +2058,6 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         stages, rows, episode_checks = run_jump_up_calibration_runtime(
                             runtime, backend, episode, directory, deadline,
                             fixture_writer=write_b05_fixture,
-                        )
-                    elif b05_jump_route_probe:
-                        from scripts.jump_up_navigation_runtime import run_jump_up_navigation_runtime
-                        def write_b05_route_fixture(positions, material):
-                            if material not in {"minecraft:air", "minecraft:grass_block"}:
-                                raise ValueError("undeclared B05 route fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B05 route fixture server command channel is unavailable")
-                            commands = [
-                                f"setblock {x} {y} {z} {material} replace"
-                                for x, y, z in positions
-                            ]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b05-route-fixture-commands.jsonl", dict(
-                                material=material,
-                                positions=[list(position) for position in positions],
-                            ))
-                        def teleport_b05_route_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B05 route server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b05-route-teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        stages, rows, episode_checks = run_jump_up_navigation_runtime(
-                            runtime, backend, episode, directory, deadline,
-                            fixture_writer=write_b05_route_fixture,
-                            player_teleporter=teleport_b05_route_player,
-                        )
-                    elif b05_jump_acceptance_probe:
-                        from scripts.jump_up_acceptance_runtime import run_jump_up_acceptance_runtime
-                        def write_b05_acceptance_fixture(positions, material):
-                            if material not in {"minecraft:air", "minecraft:grass_block",
-                                                "minecraft:stone"}:
-                                raise ValueError("undeclared B05 acceptance fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B05 acceptance server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b05-acceptance-fixture-commands.jsonl", dict(
-                                material=material,
-                                positions=[list(position) for position in positions],
-                            ))
-                        def teleport_b05_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B05 acceptance server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b05-acceptance-teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        stages, rows, episode_checks = run_jump_up_acceptance_runtime(
-                            runtime, backend, episode, directory, deadline,
-                            fixture_writer=write_b05_acceptance_fixture,
-                            player_teleporter=teleport_b05_player,
-                        )
-                    elif b06_ordinary_material_probe:
-                        from scripts.b06_ordinary_material_runtime import run_b06_ordinary_material_runtime
-                        allowed_materials = {
-                            "minecraft:air", "minecraft:dirt", "minecraft:glass",
-                            "minecraft:grass_block", "minecraft:oak_planks", "minecraft:stone",
-                        }
-                        def write_b06_fixture(positions, material):
-                            if material not in allowed_materials:
-                                raise ValueError("undeclared B06 material fixture")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B06 fixture server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b06-material-fixture-commands.jsonl", dict(
-                                material=material,
-                                positions=[list(position) for position in positions],
-                            ))
-                        def teleport_b06_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B06 fixture server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b06-material-teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        stages, rows, episode_checks = run_b06_ordinary_material_runtime(
-                            runtime, backend, episode, directory, deadline,
-                            fixture_writer=write_b06_fixture,
-                            player_teleporter=teleport_b06_player,
                         )
                     elif b07_step_probe:
                         from scripts.step_transition_runtime import run_step_transition_runtime
@@ -1719,175 +2133,21 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             fixture_writer=write_b08_fixture,
                             player_teleporter=teleport_b08_player,
                         )
-                    elif d123_transport_probe:
-                        from scripts.d123_fabric_transport import run_fabric_runtime
-                        from scripts.d118_momentum_calibration_runtime import fixture_command_row
-                        d123_directory = directory / "d123-transport"
-                        d123_directory.mkdir(exist_ok=True)
-                        allowed_materials = {"minecraft:air", "minecraft:grass_block"}
-                        def write_d123_fixture(positions, material, *, trial_id, phase,
-                                               origin, feet_y):
-                            if material not in allowed_materials:
-                                raise ValueError("undeclared D123 fixture material")
+                    elif d165_material_physics_probe:
+                        material_probe = runpy.run_path(str(ROOT / _D165_MATERIAL_SCRIPT))
+
+                        def write_material_commands(commands):
                             if server is None or server.stdin is None:
-                                raise RuntimeError("D123 fixture server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
+                                raise RuntimeError("D165 fixture server command channel is unavailable")
                             server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
                             server.stdin.flush()
-                            append_jsonl(d123_directory / "fixture-commands.jsonl",
-                                fixture_command_row(trial_id=trial_id, phase=phase,
-                                    origin=origin, feet_y=feet_y, material=material,
-                                    positions=positions))
-                        def teleport_d123_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("D123 fixture server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(d123_directory / "teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        direction = number // 3 if d123_full_matrix else 0
-                        repetition = number % 3 if d123_full_matrix else 0
-                        stages, rows, episode_checks = run_fabric_runtime(
-                            runtime, backend, episode, d123_directory, deadline,
-                            fixture_writer=write_d123_fixture,
-                            player_teleporter=teleport_d123_player,
-                            direction_index=direction, repetition=repetition,
-                        )
-                    elif d122_client_timing_probe:
-                        from scripts.d122_fabric_timing import run_fabric_runtime
-                        from scripts.d118_momentum_calibration_runtime import fixture_command_row
-                        d122_directory = directory / "d122-client-timing"
-                        d122_directory.mkdir(exist_ok=True)
-                        allowed_materials = {"minecraft:air", "minecraft:grass_block"}
-                        def write_d122_fixture(positions, material, *, trial_id, phase,
-                                               origin, feet_y):
-                            if material not in allowed_materials:
-                                raise ValueError("undeclared D122 fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("D122 fixture server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(d122_directory / "fixture-commands.jsonl",
-                                fixture_command_row(trial_id=trial_id, phase=phase,
-                                    origin=origin, feet_y=feet_y, material=material,
-                                    positions=positions))
-                        def teleport_d122_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("D122 fixture server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(d122_directory / "teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        direction = number // 3 if d122_full_matrix else 0
-                        repetition = number % 3 if d122_full_matrix else 0
-                        stages, rows, episode_checks = run_fabric_runtime(
-                            runtime, backend, episode, d122_directory, deadline,
-                            fixture_writer=write_d122_fixture,
-                            player_teleporter=teleport_d122_player,
-                            direction_index=direction, repetition=repetition,
-                        )
-                    elif d118_motion_calibration_probe:
-                        from scripts.d118_momentum_calibration_runtime import (
-                            fixture_command_row,
-                            run_d118_momentum_calibration_runtime,
-                        )
-                        calibration_directory = directory
-                        calibration_runner = run_d118_momentum_calibration_runtime
-                        calibration_options = {"smoke": not d118_full_matrix}
-                        if d120_motion_calibration_probe:
-                            from scripts.d120_momentum_calibration import (
-                                OWNED_DIRECTORY, run_calibration_runtime,
-                            )
-                            calibration_directory = directory / OWNED_DIRECTORY
-                            calibration_directory.mkdir(exist_ok=True)
-                            calibration_runner = run_calibration_runtime
-                            calibration_options = {"full_matrix": d120_full_matrix}
-                        allowed_materials = {"minecraft:air", "minecraft:grass_block"}
-                        def write_d118_fixture(
-                                positions, material, *, trial_id, phase,
-                                origin, feet_y):
-                            if material not in allowed_materials:
-                                raise ValueError("undeclared D118 calibration fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("D118 fixture server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(
-                                calibration_directory / "d118-fixture-commands.jsonl",
-                                fixture_command_row(
-                                    trial_id=trial_id, phase=phase,
-                                    origin=origin, feet_y=feet_y,
-                                    material=material, positions=positions,
-                                ),
-                            )
-                        def teleport_d118_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("D118 fixture server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(calibration_directory / "d118-teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        captured_d118_diagnostic_rows = []
-                        def capture_d118_observation_diagnostic():
-                            return _record_observation_diagnostic(
-                                captured_d118_diagnostic_rows, directory,
-                                runtime, backend,
-                            )
-                        stages, rows, episode_checks = (
-                            calibration_runner(
-                                runtime, backend, episode, calibration_directory, deadline,
-                                fixture_writer=write_d118_fixture,
-                                player_teleporter=teleport_d118_player,
-                                **calibration_options,
-                                observation_diagnostic=(
-                                    capture_d118_observation_diagnostic
-                                ),
-                            )
-                        )
-                        if rows != captured_d118_diagnostic_rows:
-                            raise RuntimeError(
-                                "D118 synchronous diagnostic rows diverged"
-                            )
-                    elif b09_air_motion_probe:
-                        from scripts.air_motion_runtime import run_air_motion_runtime
-                        allowed_materials = {"minecraft:air", "minecraft:grass_block"}
-                        def write_b09_fixture(positions, material):
-                            if material not in allowed_materials:
-                                raise ValueError("undeclared B09 air-motion fixture material")
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B09 fixture server command channel is unavailable")
-                            commands = [f"setblock {x} {y} {z} {material} replace"
-                                        for x, y, z in positions]
-                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b09-fixture-commands.jsonl", dict(
-                                material=material,
-                                positions=[list(position) for position in positions],
-                            ))
-                        def teleport_b09_player(x, y, z, yaw, pitch):
-                            if server is None or server.stdin is None:
-                                raise RuntimeError("B09 fixture server command channel is unavailable")
-                            command = f"tp MC2PProbe {x:.6f} {y:.6f} {z:.6f} {yaw:.6f} {pitch:.6f}"
-                            server.stdin.write((command + "\n").encode("utf-8"))
-                            server.stdin.flush()
-                            append_jsonl(directory / "b09-teleports.jsonl", dict(
-                                x=x, y=y, z=z, yaw=yaw, pitch=pitch,
-                            ))
-                        stages, rows, episode_checks = run_air_motion_runtime(
-                            runtime, backend, episode, directory, deadline,
-                            fixture_writer=write_b09_fixture,
-                            player_teleporter=teleport_b09_player,
+
+                        stages, rows, episode_checks = material_probe["run"](
+                            runtime, episode, directory, deadline,
+                            command_writer=write_material_commands,
+                            record_diagnostic=lambda rows: _record_observation_diagnostic(
+                                rows, directory, runtime, backend,
+                            ),
                         )
                     elif b10_gap_solver_probe:
                         from scripts.b10_gap_solver_runtime import run_b10_gap_solver_runtime
@@ -2013,7 +2273,7 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             )
                         stages, rows, episode_checks = (
                             run_b12b_partial_combat_runtime(
-                                runtime, episode, directory, deadline,
+                                runtime, backend, episode, directory, deadline,
                                 world_seed=seed,
                                 code_hashes=source_before,
                                 fixture_writer=write_b12b_fixture,
@@ -2036,22 +2296,36 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             runtime, episode, directory, deadline, world_seed=seed,
                             code_hashes=source_before, fixture_writer=write_c1r_fixture,
                         )
-                    elif c1_fixed_melee_probe:
-                        from scripts.c1_fixed_melee_runtime import run_c1_fixed_melee_runtime
-                        def write_c1_fixture(commands, trial):
+                    elif c1_melee_jump_probe:
+                        from scripts.c1_melee_jump_runtime import run_c1_melee_jump_runtime
+                        def write_c1_jump_fixture(commands, trial):
                             if server is None or server.stdin is None:
-                                raise RuntimeError("C1 fixture server command channel is unavailable")
+                                raise RuntimeError("C1 jump fixture command channel is unavailable")
                             server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
                             server.stdin.flush()
-                            append_jsonl(directory / "c1-fixture-commands.jsonl", {
-                                "trial_id": trial["trial_id"],
-                                "commands": list(commands),
+                            append_jsonl(directory / "c1-melee-jump-fixture-commands.jsonl", {
+                                "trial_id": trial["trial_id"], "commands": list(commands),
                             })
-                        stages, rows, episode_checks = run_c1_fixed_melee_runtime(
-                            runtime, episode, directory, deadline,
-                            world_seed=seed,
-                            code_hashes=source_before,
-                            fixture_writer=write_c1_fixture,
+                        stages, rows, episode_checks = run_c1_melee_jump_runtime(
+                            runtime, backend, episode, directory, deadline, world_seed=seed,
+                            code_hashes=source_before, fixture_writer=write_c1_jump_fixture,
+                            fixture_events=run_dir / "server" / "c1-fixture-events.jsonl",
+                        )
+                    elif t263_probe:
+                        from scripts.t263_knockback_corridor_runtime import run_t263_runtime, append_row
+                        def write_t263_fixture(commands, trial):
+                            if server is None or server.stdin is None:
+                                raise RuntimeError("T263 fixture command channel unavailable")
+                            server.stdin.write(("\n".join(commands) + "\n").encode("utf-8"))
+                            server.stdin.flush()
+                            append_row(directory / "t263-fixture-commands.jsonl", {
+                                "trial_id": trial["trial_id"], "commands": list(commands),
+                            })
+                        stages, rows, episode_checks = run_t263_runtime(
+                            runtime, backend, episode, directory, deadline, world_seed=seed,
+                            code_hashes=source_before, fixture_writer=write_t263_fixture,
+                            fixture_events=run_dir / "server" / "c1-fixture-events.jsonl",
+                            variant=t263_variant, seeds=t263_seeds,
                         )
                     elif c1_moving_melee_probe:
                         from scripts.c1_moving_melee_runtime import run_c1_moving_melee_runtime
@@ -2064,7 +2338,7 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                                 "trial_id": trial["trial_id"], "commands": list(commands),
                             })
                         stages, rows, episode_checks = run_c1_moving_melee_runtime(
-                            runtime, episode, directory, deadline, world_seed=seed,
+                            runtime, backend, episode, directory, deadline, world_seed=seed,
                             code_hashes=source_before, fixture_writer=write_c1b_fixture,
                             fixture_events=run_dir / "server" / "c1-fixture-events.jsonl",
                         )
@@ -2079,7 +2353,7 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                                 "trial_id": trial["trial_id"], "commands": list(commands),
                             })
                         stages, rows, episode_checks = run_c1_external_motion_runtime(
-                            runtime, episode, directory, deadline, world_seed=seed,
+                            runtime, backend, episode, directory, deadline, world_seed=seed,
                             code_hashes=source_before, fixture_writer=write_c1c_fixture,
                             fixture_events=run_dir / "server" / "c1-fixture-events.jsonl",
                         )
@@ -2087,18 +2361,8 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         scenario = run_container_scenario if container_probe else _scenario
                         stages, rows, previous_gui = scenario(runtime, backend, episode, directory, deadline, previous_gui)
                         air_evidence = None
-                    final = runtime.observation
-                    if (b03_fixed_route_probe or b03_shape_probe
-                            or b04_known_map_probe or r25_planning_information_probe
-                            or b05_jump_calibration_probe
-                            or b05_jump_route_probe or b05_jump_acceptance_probe
-                            or b06_ordinary_material_probe or b07_step_probe
-                            or b08_ground_modes_probe or b09_air_motion_probe
-                            or d122_client_timing_probe or d123_transport_probe
-                            or b10_gap_solver_probe or continuous_height_probe
-                            or b11_world_change_probe
-                            or input_buffer_idle_probe
-                            or c1_probe or surface_cost_probe):
+                    final = direct_final if direct_probe else runtime.observation
+                    if (b03_fixed_route_probe or b03_shape_probe or r25_planning_information_probe or b05_jump_calibration_probe or b07_step_probe or b08_ground_modes_probe or d165_material_physics_probe or b10_gap_solver_probe or continuous_height_probe or b11_world_change_probe or input_buffer_idle_probe or c1_probe or surface_cost_probe or server_aggro_probe or direct_probe):
                         # Motion scenarios can produce large offline reports. Close
                         # the live control session before parsing and serializing
                         # them, otherwise the fixed client input-sample ledger can
@@ -2114,6 +2378,20 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             if not cleanup["passed"] or not cleanup["graceful"]:
                                 cleanup_failures.append(dict(client=number, **cleanup))
                         runtime = backend = process = None
+                    if d165_material_physics_probe:
+                        material_probe["seal"](directory, stages)
+                    if shield_hold_probe:
+                        _seal_shield_walk(directory, stages["walking"], episode_checks)
+                    if t263_probe:
+                        from scripts.t263_summarize import summarize_run
+                        stages["summary"] = summarize_run(directory)
+                    if (b12b_partial_combat_probe or c1_moving_melee_probe
+                            or c1_external_motion_probe):
+                        finalize_combat_input_timing(
+                            directory, stages, episode_checks,
+                            "b12b" if b12b_partial_combat_probe else
+                            "c1b" if c1_moving_melee_probe else "c1c",
+                        )
                     if b12a_attack_evidence_probe:
                         from mc2p.runtime.segmented_trace import iter_segmented_jsonl
                         from scripts.b12a_fabric_runtime import evaluate_b12a_fabric_records
@@ -2177,19 +2455,6 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             "name": "b12b_trace_has_no_delivery_gap",
                             "passed": trace.stats.dropped_records == 0,
                         }]
-                    elif c1_fixed_melee_probe:
-                        from mc2p.runtime.segmented_trace import iter_segmented_jsonl
-                        from scripts.c1_melee_evidence import replay_c1_melee
-                        records = list(iter_segmented_jsonl(directory / "runtime-trace" / "trace"))
-                        replay = replay_c1_melee(directory / "runtime-trace" / "trace")
-                        write_json_atomic(directory / "c1-fixed-melee-replay.json", replay)
-                        stages["replay"] = replay
-                        stages["trace_stats"] = asdict(trace.stats)
-                        episode_checks += [
-                            {"name": "c1_offline_replay_matches", "passed": replay["passed"]},
-                            {"name": "c1_trace_has_no_delivery_gap",
-                             "passed": trace.stats.dropped_records == 0},
-                        ]
                     elif c1r_control_frame_probe:
                         from mc2p.runtime.segmented_trace import iter_segmented_jsonl
                         from scripts.c1r_control_frame_runtime import (
@@ -2214,6 +2479,14 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         )
                         episode_checks += control_checks + [{
                             "name": "r1_trace_has_no_delivery_gap",
+                            "passed": trace.stats.dropped_records == 0,
+                        }]
+                    elif c1_melee_jump_probe:
+                        from mc2p.runtime.segmented_trace import iter_segmented_jsonl
+                        records = list(iter_segmented_jsonl(directory / "runtime-trace" / "trace"))
+                        stages["trace_stats"] = asdict(trace.stats)
+                        episode_checks += [{
+                            "name": "c1_jump_trace_has_no_delivery_gap",
                             "passed": trace.stats.dropped_records == 0,
                         }]
                     elif c1_moving_melee_probe:
@@ -2246,6 +2519,16 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                             {"name": "c1c_trace_has_no_delivery_gap",
                              "passed": trace.stats.dropped_records == 0},
                         ]
+                    elif t263_probe:
+                        from mc2p.runtime.segmented_trace import iter_segmented_jsonl
+                        records = list(iter_segmented_jsonl(directory / "runtime-trace" / "trace"))
+                        stages["trace_stats"] = asdict(trace.stats)
+                        episode_checks += [{
+                            "name": "t263_trace_has_no_delivery_gap",
+                            "passed": trace.stats.dropped_records == 0,
+                        }]
+                    elif direct_probe:
+                        records = rows
                     else:
                         records = [json.loads(line) for line in (directory / "trace.jsonl").read_text("utf-8").splitlines()]
                     session_records.append(records)
@@ -2253,78 +2536,34 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         pass  # Shared visibility stages already evaluated above.
                     elif mining_probe:
                         if number == 0: episode_checks = evaluate_mining(records, stages)
-                    elif (b02_air_probe or b03_fixed_route_probe or b03_shape_probe or b04_known_map_probe
-                          or r25_planning_information_probe
-                          or b05_jump_calibration_probe or b05_jump_route_probe
-                          or b05_jump_acceptance_probe or b06_ordinary_material_probe
-                          or b07_step_probe or b08_ground_modes_probe
-                          or b09_air_motion_probe or d118_motion_calibration_probe
-                          or d122_client_timing_probe or d123_transport_probe
-                          or b10_gap_solver_probe or continuous_height_probe
-                          or b11_world_change_probe or input_buffer_idle_probe
-                          or c1_probe or surface_cost_probe):
+                    elif (b02_air_probe or b03_fixed_route_probe or b03_shape_probe or r25_planning_information_probe or b05_jump_calibration_probe or b07_step_probe or b08_ground_modes_probe or d165_material_physics_probe or b10_gap_solver_probe or continuous_height_probe or b11_world_change_probe or input_buffer_idle_probe or c1_probe or surface_cost_probe or server_aggro_probe or direct_probe):
                         pass
                     else:
                         episode_checks = (evaluate_container(stages, records) if container_probe else evaluate_stages(
                             {name: stages[name] for name in RUNTIME_STAGES if name in stages}
                         ))
-                    if not c1_probe:
+                    if not c1_probe and not server_aggro_probe and not direct_probe:
                         episode_checks += evaluate_trace(records, rows, server_port=server_port,
-                        expected_steps=final.sequence_id if (container_probe or mining_probe or visibility_probe
-                                                             or b02_air_probe or b03_fixed_route_probe
-                                                             or b03_shape_probe or b04_known_map_probe
-                                                             or r25_planning_information_probe
-                                                             or b05_jump_calibration_probe
-                                                             or b05_jump_route_probe
-                                                             or b05_jump_acceptance_probe
-                                                             or b06_ordinary_material_probe
-                                                             or b07_step_probe
-                                                             or b08_ground_modes_probe
-                                                             or b09_air_motion_probe
-                                                             or d118_motion_calibration_probe
-                                                             or d122_client_timing_probe or d123_transport_probe
-                                                             or b10_gap_solver_probe
-                                                             or continuous_height_probe
-                                                             or b11_world_change_probe
-                                                             or input_buffer_idle_probe
-                                                             or surface_cost_probe) else 28,
+                        expected_steps=final.sequence_id if (container_probe or mining_probe or visibility_probe or b02_air_probe or b03_fixed_route_probe or b03_shape_probe or r25_planning_information_probe or b05_jump_calibration_probe or b07_step_probe or b08_ground_modes_probe or d165_material_physics_probe or b10_gap_solver_probe or continuous_height_probe or b11_world_change_probe or input_buffer_idle_probe or surface_cost_probe) else 28,
                         require_gui_attempts=not (
-                            b02_air_probe or b03_fixed_route_probe or b03_shape_probe or b04_known_map_probe
-                            or r25_planning_information_probe
-                            or b05_jump_calibration_probe or b05_jump_route_probe
-                            or b05_jump_acceptance_probe or b06_ordinary_material_probe
-                            or b07_step_probe or b08_ground_modes_probe
-                            or b09_air_motion_probe or d118_motion_calibration_probe
-                            or d122_client_timing_probe or d123_transport_probe
-                            or b10_gap_solver_probe or continuous_height_probe
-                            or b11_world_change_probe or input_buffer_idle_probe
-                            or surface_cost_probe))
+                            b02_air_probe or b03_fixed_route_probe or b03_shape_probe or r25_planning_information_probe or b05_jump_calibration_probe or b07_step_probe or b08_ground_modes_probe or d165_material_physics_probe or b10_gap_solver_probe or continuous_height_probe or b11_world_change_probe or input_buffer_idle_probe or surface_cost_probe))
                     checks.extend({**check, "name": f"client-{number}:" + check["name"]} for check in episode_checks)
                     sessions.append(dict(identity=asdict(identity), episode=episode, initial=trace_projection(initial),
                         final=trace_projection(final), stages=stages, proof=proof,
                         b02_air_query=air_evidence,
                         b03_fixed_route=stages if b03_fixed_route_probe else None,
                         b03_shape=stages if b03_shape_probe else None,
-                        b04_known_map=stages if b04_known_map_probe else None,
+                        b04_known_map=None,
                         r25_planning_information=(
                             stages if r25_planning_information_probe else None
                         ),
                         b05_jump_calibration=stages if b05_jump_calibration_probe else None,
-                        b05_jump_route=stages if b05_jump_route_probe else None,
-                        b05_jump_acceptance=stages if b05_jump_acceptance_probe else None,
-                        b06_ordinary_material=stages if b06_ordinary_material_probe else None,
+                        b05_jump_route=None,
+                        b05_jump_acceptance=None,
+                        b06_ordinary_material=None,
                         b07_step=stages if b07_step_probe else None))
                     if b08_ground_modes_probe:
                         sessions[-1]["b08_ground_modes"] = stages
-                    if b09_air_motion_probe:
-                        sessions[-1]["b09_air_motion"] = stages
-                    if d118_motion_calibration_probe:
-                        sessions[-1]["d120_momentum_calibration" if d120_motion_calibration_probe
-                                     else "d118_momentum_calibration"] = stages
-                    if d122_client_timing_probe:
-                        sessions[-1]["d122_client_timing"] = stages
-                    if d123_transport_probe:
-                        sessions[-1]["d123_transport"] = stages
                     if b10_gap_solver_probe:
                         sessions[-1]["b10_gap_solver"] = stages
                     if continuous_height_probe:
@@ -2341,12 +2580,16 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                         sessions[-1]["b12b_partial_combat"] = stages
                     if surface_cost_probe:
                         sessions[-1]["surface_cost"] = stages
-                    if c1_fixed_melee_probe:
-                        sessions[-1]["c1_fixed_melee"] = stages
+                    if server_aggro_probe:
+                        sessions[-1]["server_aggro"] = stages
                     if c1_moving_melee_probe:
                         sessions[-1]["c1_moving_melee"] = stages
+                    if c1_melee_jump_probe:
+                        sessions[-1]["c1_melee_jump"] = stages
                     if c1_external_motion_probe:
                         sessions[-1]["c1_external_motion"] = stages
+                    if t263_probe:
+                        sessions[-1]["t263_corridor"] = stages
                     write_json_atomic(directory / "episode.json", sessions[-1])
                 finally:
                     if not client_preclosed:
@@ -2374,12 +2617,14 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                                 "stage": "b10_lifecycle_evidence_write",
                                 "type": type(error).__name__,
                                 "message": str(error),
+                                "traceback": ''.join(traceback.format_exception(error)),
                             })
-                    time_check, diagnostic_failure = collect_time_evidence(directory, enabled=time_diagnostics)
-                    checks.append({**time_check, "name": f"client-{number}:" + time_check["name"]})
-                    if diagnostic_failure is not None:
-                        diagnostic_failures.append(dict(client=number, **diagnostic_failure))
-                    if time_diagnostics:
+                    if not direct_probe or not time_diagnostics:
+                        time_check, diagnostic_failure = collect_time_evidence(directory, enabled=time_diagnostics)
+                        checks.append({**time_check, "name": f"client-{number}:" + time_check["name"]})
+                        if diagnostic_failure is not None:
+                            diagnostic_failures.append(dict(client=number, **diagnostic_failure))
+                    if time_diagnostics and not direct_probe:
                         try:
                             pipeline_report = export_observation_pipeline_evidence(directory)
                             checks.append({
@@ -2396,6 +2641,7 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                                 "stage": "observation_pipeline_export",
                                 "type": type(error).__name__,
                                 "message": str(error),
+                                "traceback": ''.join(traceback.format_exception(error)),
                             })
                     parity_check = dict(
                         name="legacy_block_parity_disabled",
@@ -2442,9 +2688,18 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
             inspect_launch(launch, gradle_home=gradle_home) == provenance["launch"]
             and _hash(run_dir / "server/server.jar", "sha1") == SERVER_SHA1))
     except BaseException as error:
-        failure = dict(type=type(error).__name__, message=str(error))
-        (run_dir / "failure.txt").write_text(traceback.format_exc(), encoding="utf-8")
+        failure = _exception_details(error)
+        (run_dir / "failure.txt").write_text(failure['traceback'], encoding="utf-8", newline='\n')
     finally:
+        if aggro_helper is not None:
+            from scripts.server_aggro_probe_runtime import stop_helper_client
+            try:
+                helper_cleanup = stop_helper_client(aggro_helper)
+                write_json_atomic(run_dir / "aggro-helper-cleanup.json", helper_cleanup)
+                if not helper_cleanup["passed"]:
+                    cleanup_failures.append({"aggro_helper": helper_cleanup})
+            except BaseException as error:
+                cleanup_failures.append({"aggro_helper": _exception_details(error)})
         if server is not None:
             try:
                 cleanup = _stop(server, server_identity, server=True)
@@ -2452,36 +2707,34 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
                 if not cleanup["passed"] or not cleanup["graceful"] or cleanup["return_code"] != 0:
                     cleanup_failures.append(dict(server=cleanup))
             except BaseException as error:
-                cleanup_failures.append(dict(type=type(error).__name__, message=str(error)))
+                cleanup_failures.append(_exception_details(error))
         if server_log is not None:
             server_log.close()
     source_after = frozen_deployment_sources(
         b03_fixed_route_probe=b03_fixed_route_probe,
         b03_shape_probe=b03_shape_probe,
-        b04_known_map_probe=b04_known_map_probe,
         r25_planning_information_probe=r25_planning_information_probe,
         b05_jump_calibration_probe=b05_jump_calibration_probe,
-        b05_jump_route_probe=b05_jump_route_probe,
-        b05_jump_acceptance_probe=b05_jump_acceptance_probe,
-        b06_ordinary_material_probe=b06_ordinary_material_probe,
         b07_step_probe=b07_step_probe,
         b08_ground_modes_probe=b08_ground_modes_probe,
-        b09_air_motion_probe=b09_air_motion_probe,
-        d118_motion_calibration_probe=d118_motion_calibration_probe,
-        d120_motion_calibration_probe=d120_motion_calibration_probe,
-        d122_client_timing_probe=d122_client_timing_probe,
-        d123_transport_probe=d123_transport_probe,
+        d165_material_physics_probe=d165_material_physics_probe,
         b10_gap_solver_probe=b10_gap_solver_probe,
         continuous_height_probe=continuous_height_probe,
         b11_world_change_probe=b11_world_change_probe,
         input_buffer_idle_probe=input_buffer_idle_probe,
-        c1_fixed_melee_probe=c1_fixed_melee_probe,
         c1_moving_melee_probe=c1_moving_melee_probe,
+        c1_melee_jump_probe=c1_melee_jump_probe,
         c1_external_motion_probe=c1_external_motion_probe,
         c1r_control_frame_probe=c1r_control_frame_probe,
         b12a_attack_evidence_probe=b12a_attack_evidence_probe,
         b12b_partial_combat_probe=b12b_partial_combat_probe,
+        t263_corridor_probe=t263_probe,
+        shield_hold_probe=shield_hold_probe,
+        sound_probe=sound_probe,
+        ranged_weapon_probe=ranged_weapon_probe,
     )
+    if server_aggro_probe:
+        source_after.update(aggro_source_hashes())
     checks.append(dict(name='v3_python_and_java_sources_unchanged',passed=source_before==source_after))
     if failure is None and (not checks or not all(check["passed"] for check in checks)):
         failure = dict(type="DeploymentEvidenceFailure", message=str([c["name"] for c in checks if not c["passed"]]))
@@ -2490,25 +2743,17 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
         visibility_rules_id="surface_visibility_1_21_v1", default_field_profile="navigation_v1",
         field_profiles=["navigation_v1", "interaction_v1"] if (
             mining_probe or container_probe or visibility_probe
-            or b11_world_change_probe or c1_probe or surface_cost_probe
-            or d122_client_timing_probe or d123_transport_probe
+            or b11_world_change_probe or c1_probe or surface_cost_probe or shield_hold_probe or ranged_weapon_probe
         ) else ["navigation_v1"],
         seed=seed, provenance=provenance,
-        scenario="visibility" if visibility_probe else "mining" if mining_probe else "container" if container_probe
+        scenario="ranged-weapon" if ranged_weapon_probe else "sound" if sound_probe else "shield-hold" if shield_hold_probe else "t263-corridor" if t263_probe else "server-aggro" if server_aggro_probe else "visibility" if visibility_probe else "mining" if mining_probe else "container" if container_probe
             else "b02-air-query" if b02_air_probe else "b03-fixed-route" if b03_fixed_route_probe
             else "b03-shape-tracking" if b03_shape_probe
-            else "b04-known-map" if b04_known_map_probe
             else "r25-planning-information" if r25_planning_information_probe
             else "b05-jump-calibration" if b05_jump_calibration_probe
-            else "b05-jump-route" if b05_jump_route_probe
-            else "b05-jump-acceptance" if b05_jump_acceptance_probe
-            else "b06-ordinary-material" if b06_ordinary_material_probe
             else "b07-step" if b07_step_probe
             else "b08-ground-modes" if b08_ground_modes_probe
-            else "b09-air-motion" if b09_air_motion_probe
-            else "d122-client-timing" if d122_client_timing_probe
-            else "d123-transport" if d123_transport_probe
-            else "d118-momentum-calibration" if d118_motion_calibration_probe
+            else "d165-material-physics" if d165_material_physics_probe
             else "b10-gap-solver" if b10_gap_solver_probe
             else "continuous-height" if continuous_height_probe
             else "b11-world-change" if b11_world_change_probe
@@ -2517,8 +2762,8 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
             else "b12a-attack-evidence" if b12a_attack_evidence_probe
             else "b12b-partial-combat" if b12b_partial_combat_probe
             else "surface-perception-cost" if surface_cost_probe
-            else "c1-fixed-melee" if c1_fixed_melee_probe
             else "c1-moving-melee" if c1_moving_melee_probe
+            else "c1-melee-jump" if c1_melee_jump_probe
             else "c1-external-motion" if c1_external_motion_probe else "runtime-controls-gui",
         block_parity=block_parity,
         core_sources_before=source_before,core_sources_after=source_after,
@@ -2532,6 +2777,7 @@ def run_worker(run_dir: Path, launch: dict, seed: int, server_port: int, ipc_por
         b10_lifecycle=(b10_lifecycles[0] if b10_lifecycles else None),
         limits=["local vanilla server/direct client interface slice only", "no complete timing, visibility or training acceptance"])
     write_json_atomic(run_dir / "result.json", result)
+    drop_fabric_server_binaries(run_dir)
     return 0 if result["status"] == "passed" else 1
 
 
@@ -2556,40 +2802,16 @@ def main(argv=None) -> int:
     parser.add_argument('--b03-fixed-route-probe',action='store_true',help='run B03 fixed-route walking, cancellation and lease checks')
     parser.add_argument('--b03-shape-probe',action='store_true',
                         help='run B03 rotating-view line and fixed-view circle trials')
-    parser.add_argument('--b04-known-map-probe',action='store_true',
-                        help='run B04 known-map background planning and execution')
     parser.add_argument('--r25-planning-information-probe', action='store_true',
                         help='verify profile-4 planning blockers and information acquisition')
     parser.add_argument('--b05-jump-calibration-probe',action='store_true',
                         help='calibrate one observed low-speed adjacent one-block JumpUp')
-    parser.add_argument('--b05-jump-route-probe',action='store_true',
-                        help='plan and execute one Fabric Walk-JumpUp-Walk route')
-    parser.add_argument('--b05-jump-acceptance-probe',action='store_true',
-                        help='run 100 repeated Fabric JumpUp acceptance trials')
-    parser.add_argument('--b06-ordinary-material-probe',action='store_true',
-                        help='validate ordinary-material Walk and JumpUp profile reuse')
     parser.add_argument('--b07-step-probe',action='store_true',
                         help='calibrate observed half-block StepUp and StepDown')
     parser.add_argument('--b08-ground-modes-probe',action='store_true',
                         help='calibrate and validate Sprint and Crouch fixed routes')
-    parser.add_argument('--b09-air-motion-probe',action='store_true',
-                        help='calibrate and validate gap jumps and controlled drops')
-    parser.add_argument('--d118-motion-calibration-probe', action='store_true',
-                        help='run fixed-input momentum gap calibration')
-    parser.add_argument('--d118-full-matrix', action='store_true',
-                        help='run D118 in four directions with three repetitions')
-    parser.add_argument('--d120-motion-calibration-probe', action='store_true',
-                        help='run the D120 sealed momentum entry calibration')
-    parser.add_argument('--d120-full-matrix', action='store_true',
-                        help='run D120 three families in four directions three times')
-    parser.add_argument('--d122-client-timing-probe', action='store_true',
-                        help='run D122 exact first-effect and prearmed-default trials')
-    parser.add_argument('--d122-full-matrix', action='store_true',
-                        help='run D122 three timing states in four directions three times')
-    parser.add_argument('--d123-transport-probe', action='store_true',
-                        help='run D123 typed transport product trials')
-    parser.add_argument('--d123-full-matrix', action='store_true',
-                        help='run D123 three transport states in four directions three times')
+    parser.add_argument('--d165-material-physics-probe', action='store_true',
+                        help='record the six D165 material alignment trajectories')
     parser.add_argument('--b10-gap-solver-probe', action='store_true',
                         help='solve and validate one-cell gaps in a controlled session')
     parser.add_argument('--b10-targeted-probe', choices=['coordinator-worker-delay-5-0-0'],
@@ -2608,10 +2830,18 @@ def main(argv=None) -> int:
                         help='place full blocks and cross one-to-three-cell gaps')
     parser.add_argument('--input-buffer-idle-probe', action='store_true',
                         help='idle past the 64-sample input ledger and resume control')
-    parser.add_argument('--c1-fixed-melee-probe', action='store_true',
-                        help='run the frozen fixed-visible-target melee slice')
+    from scripts.risk_tiered_tracking import add_risk_tiered_tracking_argument
+    add_risk_tiered_tracking_argument(parser)
     parser.add_argument('--c1-moving-melee-probe', action='store_true',
                         help='run the frozen moving-target melee slice')
+    from scripts.t263_knockback_corridor_runtime import VARIANTS, parse_seeds
+    parser.add_argument('--t263-variant', choices=VARIANTS,
+                        help='run the fixed-point knockback corridor experiment')
+    parser.add_argument('--t263-seeds', type=parse_seeds,
+                        default=(26301, 26302, 26303, 26304, 26305),
+                        help='comma-separated C1 zombie AI seeds, in trial order')
+    parser.add_argument('--c1-melee-jump-probe', action='store_true',
+                        help='run step/gap2 melee, airborne target movement and cancellation')
     parser.add_argument('--c1-external-motion-probe', action='store_true',
                         help='run the frozen real-damage external-motion slice')
     parser.add_argument('--c1r-control-frame-probe', action='store_true',
@@ -2622,32 +2852,41 @@ def main(argv=None) -> int:
                         help='run B12-B bounded ground movement with melee')
     parser.add_argument('--surface-cost-probe', action='store_true',
                         help='measure 200 stationary profile-4 frames in seven fixed scene classes')
+    parser.add_argument("--shield-hold-probe", action="store_true",
+                        help="verify offhand shield use, blocking, release, and walking physics")
+    parser.add_argument("--ranged-weapon-probe", action="store_true",
+                        help="verify vanilla bow and crossbow use, ammo, and hit observations")
+    parser.add_argument("--sound-probe", action="store_true",
+                        help="verify subtitle sound direction, loudness and range with master volume zero")
+    parser.add_argument("--shield-hold-repeats", type=int, default=5, choices=range(1, 21),
+                        metavar="N", help="repeat the stationary hold trial N times (1–20)")
+    parser.add_argument("--server-aggro-probe", action="store_true",
+                        help="verify D146 server attack-target facts using isolated Fabric fixtures")
+    parser.add_argument("--server-aggro-record-paths", action="store_true",
+                        help="record full fixture AI paths when they change (requires aggro probe)")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--run-dir", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.d123_transport_probe:
-        from scripts.d128_repository_jdk import validate_bound_environment
-        bound_java = validate_bound_environment(os.environ, repository_root=ROOT)
-        if bound_java != JAVA.resolve():
-            raise ValueError("D128 canonical server/client Java identity differs")
+    if args.t263_variant is not None or args.shield_hold_probe:
+        args.time_diagnostics = True
+        args.physics_tick_diagnostics = True
+    os.environ["MC2P_RISK_TIERED_TRACKING"] = args.risk_tiered_tracking
     if sum((args.container_probe,args.mining_probe,args.visibility_probe,args.b02_air_probe,
-            args.b03_fixed_route_probe,args.b03_shape_probe,args.b04_known_map_probe,
+            args.b03_fixed_route_probe,args.b03_shape_probe,
             args.r25_planning_information_probe,
-            args.b05_jump_calibration_probe,args.b05_jump_route_probe,
-            args.b05_jump_acceptance_probe,args.b06_ordinary_material_probe,
-            args.b07_step_probe,args.b08_ground_modes_probe,
-            args.b09_air_motion_probe,args.d118_motion_calibration_probe,
-            args.d120_motion_calibration_probe,
-            args.d122_client_timing_probe,
-            args.d123_transport_probe,
+            args.b05_jump_calibration_probe,
+            args.b07_step_probe,args.b08_ground_modes_probe,args.d165_material_physics_probe,
             args.b10_gap_solver_probe,
             args.continuous_height_probe,args.navigation_review20_probe,
             args.b11_world_change_probe,
-            args.input_buffer_idle_probe,args.c1_fixed_melee_probe,
-            args.c1_moving_melee_probe,args.c1_external_motion_probe,
+            args.input_buffer_idle_probe,
+            args.c1_moving_melee_probe,args.c1_melee_jump_probe,args.c1_external_motion_probe,
             args.c1r_control_frame_probe,args.b12a_attack_evidence_probe,
-            args.b12b_partial_combat_probe,args.surface_cost_probe))>1:
+            args.b12b_partial_combat_probe,args.surface_cost_probe,args.server_aggro_probe,
+            args.t263_variant is not None,args.shield_hold_probe,args.sound_probe,args.ranged_weapon_probe))>1:
         parser.error('probe scenarios are mutually exclusive')
+    if args.server_aggro_record_paths and not args.server_aggro_probe:
+        parser.error("path recording requires --server-aggro-probe")
     if args.block_parity:
         parser.error('first-hit block parity was retired with sensor profile 3')
     if (args.continuous_height_full_matrix
@@ -2661,31 +2900,15 @@ def main(argv=None) -> int:
         parser.error('matrix shards require --continuous-height-full-matrix')
     if args.physics_tick_diagnostics and not args.time_diagnostics:
         parser.error('physics tick diagnostics require --time-diagnostics')
+    if args.d165_material_physics_probe and not (args.time_diagnostics and args.physics_tick_diagnostics):
+        parser.error('--d165-material-physics-probe requires --time-diagnostics --physics-tick-diagnostics')
     if args.ftick_diagnostics and not args.time_diagnostics:
         parser.error('F-TICK diagnostics requires --time-diagnostics')
     if args.ftick_diagnostics and not (
-            args.b10_gap_solver_probe or args.d118_motion_calibration_probe
-            or args.d120_motion_calibration_probe or args.d122_client_timing_probe
-            or args.d123_transport_probe):
+            args.b10_gap_solver_probe):
         parser.error(
-            'F-TICK diagnostics requires --b10-gap-solver-probe or '
-            '--d118-motion-calibration-probe'
+            'F-TICK diagnostics requires --b10-gap-solver-probe'
         )
-    if ((args.d118_motion_calibration_probe or args.d120_motion_calibration_probe
-            or args.d122_client_timing_probe or args.d123_transport_probe)
-            and not (args.time_diagnostics and args.physics_tick_diagnostics
-                     and args.ftick_diagnostics)):
-        parser.error(
-            'D118 calibration requires time, physics tick and F-TICK diagnostics'
-        )
-    if args.d118_full_matrix and not args.d118_motion_calibration_probe:
-        parser.error('D118 full matrix requires --d118-motion-calibration-probe')
-    if args.d120_full_matrix and not args.d120_motion_calibration_probe:
-        parser.error('D120 full matrix requires --d120-motion-calibration-probe')
-    if args.d122_full_matrix and not args.d122_client_timing_probe:
-        parser.error('D122 full matrix requires --d122-client-timing-probe')
-    if args.d123_full_matrix and not args.d123_transport_probe:
-        parser.error('D123 full matrix requires --d123-transport-probe')
     if args.b10_targeted_probe is not None and not args.b10_gap_solver_probe:
         parser.error('targeted B10 probe requires --b10-gap-solver-probe')
     if (args.c1r_control_frame_probe or args.b12b_partial_combat_probe
@@ -2696,6 +2919,7 @@ def main(argv=None) -> int:
         args.timeout_seconds = (
             _DEFAULT_FULL_MATRIX_TIMEOUT_SECONDS
             if args.continuous_height_full_matrix
+            else 900.0 if args.server_aggro_probe
             else _DEFAULT_PROBE_TIMEOUT_SECONDS
         )
     if (args.continuous_height_full_matrix
@@ -2704,18 +2928,17 @@ def main(argv=None) -> int:
         parser.error(
             'full matrix timeout is too short for the selected shard'
         )
-    maximum_timeout = 3600 if args.continuous_height_full_matrix else 1200 if (args.c1_fixed_melee_probe
-                               or args.c1_moving_melee_probe
+    maximum_timeout = 3600 if args.continuous_height_full_matrix else 1200 if (args.c1_moving_melee_probe
+                               or args.c1_melee_jump_probe
                                or args.c1_external_motion_probe
                                or args.c1r_control_frame_probe
                                or args.b12a_attack_evidence_probe
                                or args.b12b_partial_combat_probe
                                or args.surface_cost_probe
+                               or args.server_aggro_probe
                                or args.b11_world_change_probe
                                or args.continuous_height_probe
-                               or args.navigation_review20_probe
-                               or args.d122_client_timing_probe
-                               or args.d123_transport_probe) else 600
+                               or args.navigation_review20_probe) else 600
     if (not math.isfinite(args.timeout_seconds) or not 120 <= args.timeout_seconds <= maximum_timeout
             or not 1 <= args.server_port <= 65535 or not 1 <= args.ipc_port <= 65535 or args.server_port == args.ipc_port):
         parser.error("invalid bounded probe configuration")
@@ -2727,13 +2950,10 @@ def main(argv=None) -> int:
                           args.server_port, args.ipc_port, args.timeout_seconds, args.container_probe, args.time_diagnostics, args.mining_probe,
                           args.visibility_probe,args.block_parity,args.b02_air_probe,
                           args.b03_fixed_route_probe,args.b03_shape_probe,
-                          args.b04_known_map_probe,args.r25_planning_information_probe,
+                          args.r25_planning_information_probe,
                           args.b05_jump_calibration_probe,
-                          args.b05_jump_route_probe,args.b05_jump_acceptance_probe,
-                          args.b06_ordinary_material_probe,args.b07_step_probe,
-                          args.b08_ground_modes_probe,args.b09_air_motion_probe,
-                          args.d118_motion_calibration_probe,
-                          args.d118_full_matrix,
+                          args.b07_step_probe,
+                          args.b08_ground_modes_probe,
                           args.b10_gap_solver_probe,
                           args.continuous_height_probe,
                           args.continuous_height_full_matrix,
@@ -2742,7 +2962,6 @@ def main(argv=None) -> int:
                           args.navigation_review20_probe,
                           args.b11_world_change_probe,
                           args.input_buffer_idle_probe,
-                          args.c1_fixed_melee_probe,
                           args.c1_moving_melee_probe,
                           args.c1_external_motion_probe,
                           args.c1r_control_frame_probe,
@@ -2752,13 +2971,17 @@ def main(argv=None) -> int:
                           args.physics_tick_diagnostics,
                           args.ftick_diagnostics,
                           b10_targeted_probe=args.b10_targeted_probe,
-                          d120_motion_calibration_probe=args.d120_motion_calibration_probe,
-                          d120_full_matrix=args.d120_full_matrix,
-                          d122_client_timing_probe=args.d122_client_timing_probe,
-                          d122_full_matrix=args.d122_full_matrix,
-                          d123_transport_probe=args.d123_transport_probe,
-                          d123_full_matrix=args.d123_full_matrix,
-                          gradle_home=args.gradle_home)
+                          gradle_home=args.gradle_home,
+                          c1_melee_jump_probe=args.c1_melee_jump_probe,
+                          server_aggro_probe=args.server_aggro_probe,
+                          server_aggro_record_paths=args.server_aggro_record_paths,
+                          t263_variant=args.t263_variant,
+                          t263_seeds=args.t263_seeds,
+                          d165_material_physics_probe=args.d165_material_physics_probe,
+                          shield_hold_probe=args.shield_hold_probe,
+                          shield_hold_repeats=args.shield_hold_repeats,
+                          sound_probe=args.sound_probe,
+                          ranged_weapon_probe=args.ranged_weapon_probe)
 
     if not port_free(args.server_port) or not port_free(args.ipc_port):
         parser.error("a local test port is occupied")
@@ -2784,6 +3007,10 @@ def main(argv=None) -> int:
         "--launch-json", str(run_dir / "launch.json"), "--seed", str(args.seed), "--server-port", str(args.server_port),
         "--ipc-port", str(args.ipc_port), "--timeout-seconds", str(args.timeout_seconds),
         "--gradle-home", str(gradle_home)]
+    command.extend(["--risk-tiered-tracking", args.risk_tiered_tracking])
+    if args.t263_variant is not None:
+        command.extend(["--t263-variant", args.t263_variant, "--t263-seeds",
+                        ",".join(str(seed) for seed in args.t263_seeds)])
     if args.container_probe:
         command.append("--container-probe")
     if args.mining_probe:
@@ -2799,32 +3026,12 @@ def main(argv=None) -> int:
     if args.b02_air_probe: command.append('--b02-air-probe')
     if args.b03_fixed_route_probe: command.append('--b03-fixed-route-probe')
     if args.b03_shape_probe: command.append('--b03-shape-probe')
-    if args.b04_known_map_probe: command.append('--b04-known-map-probe')
     if args.r25_planning_information_probe:
         command.append('--r25-planning-information-probe')
     if args.b05_jump_calibration_probe: command.append('--b05-jump-calibration-probe')
-    if args.b05_jump_route_probe: command.append('--b05-jump-route-probe')
-    if args.b05_jump_acceptance_probe: command.append('--b05-jump-acceptance-probe')
-    if args.b06_ordinary_material_probe: command.append('--b06-ordinary-material-probe')
     if args.b07_step_probe: command.append('--b07-step-probe')
     if args.b08_ground_modes_probe: command.append('--b08-ground-modes-probe')
-    if args.b09_air_motion_probe: command.append('--b09-air-motion-probe')
-    if args.d118_motion_calibration_probe:
-        command.append('--d118-motion-calibration-probe')
-    if args.d118_full_matrix:
-        command.append('--d118-full-matrix')
-    if args.d120_motion_calibration_probe:
-        command.append('--d120-motion-calibration-probe')
-    if args.d120_full_matrix:
-        command.append('--d120-full-matrix')
-    if args.d122_client_timing_probe:
-        command.append('--d122-client-timing-probe')
-    if args.d122_full_matrix:
-        command.append('--d122-full-matrix')
-    if args.d123_transport_probe:
-        command.append('--d123-transport-probe')
-    if args.d123_full_matrix:
-        command.append('--d123-full-matrix')
+    if args.d165_material_physics_probe: command.append('--d165-material-physics-probe')
     if args.b10_gap_solver_probe: command.append('--b10-gap-solver-probe')
     if args.b10_targeted_probe is not None:
         command.extend(['--b10-targeted-probe', args.b10_targeted_probe])
@@ -2839,13 +3046,21 @@ def main(argv=None) -> int:
         command.append('--navigation-review20-probe')
     if args.b11_world_change_probe: command.append('--b11-world-change-probe')
     if args.input_buffer_idle_probe: command.append('--input-buffer-idle-probe')
-    if args.c1_fixed_melee_probe: command.append('--c1-fixed-melee-probe')
     if args.c1_moving_melee_probe: command.append('--c1-moving-melee-probe')
+    if args.c1_melee_jump_probe: command.append('--c1-melee-jump-probe')
+    if args.shield_hold_probe:
+        command.extend(("--shield-hold-probe", "--shield-hold-repeats", str(args.shield_hold_repeats)))
+    if args.sound_probe:
+        command.append("--sound-probe")
+    if args.ranged_weapon_probe:
+        command.append("--ranged-weapon-probe")
     if args.c1_external_motion_probe: command.append('--c1-external-motion-probe')
     if args.c1r_control_frame_probe: command.append('--c1r-control-frame-probe')
     if args.b12a_attack_evidence_probe: command.append('--b12a-attack-evidence-probe')
     if args.b12b_partial_combat_probe: command.append('--b12b-partial-combat-probe')
     if args.surface_cost_probe: command.append('--surface-cost-probe')
+    if args.server_aggro_probe: command.append('--server-aggro-probe')
+    if args.server_aggro_record_paths: command.append('--server-aggro-record-paths')
     supervision = run_bounded_process(command, cwd=ROOT, environment=dict(os.environ), log_path=run_dir / "worker.log",
                                       timeout_seconds=args.timeout_seconds)
     write_json_atomic(run_dir / "supervision.json", trace_projection(supervision))

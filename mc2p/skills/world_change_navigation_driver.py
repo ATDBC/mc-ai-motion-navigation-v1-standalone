@@ -1,4 +1,4 @@
-"""B11 coordinator for navigation, one confirmed placement, and replanning."""
+"""Coordinate known-map navigation and terrain interactions."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,20 +6,20 @@ import time
 from typing import Callable
 
 from mc2p.contracts.behavior import BehaviorProfileV0
-from mc2p.contracts.common import (
-    ContractViolation, FieldStatusV0, require_nonnegative_int,
-)
+from mc2p.contracts.common import ContractViolation, require_nonnegative_int
 from mc2p.motion_nav.movement_transition import GoalState
-from mc2p.motion_nav.movement_transition import MovementMode
 from mc2p.motion_nav.navigation_session import NavigationSession
-from mc2p.motion_nav.world_interaction import (
-    BlockPlacementTransaction,
-    PlacementFailureKind,
-    PlacementState,
-)
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStepResultV1
+from mc2p.skills.block_mining_driver import RuntimeBlockMiningDriver
 from mc2p.skills.block_placement_driver import RuntimeBlockPlacementDriver
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import (
+    RuntimeNavigationDriver,
+    RuntimeNavigationDriverState,
+)
+from mc2p.skills.placement_handoff import (
+    TerrainInteractionHandoffStatus,
+    TerrainWork,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,10 +29,12 @@ class WorldChangeNavigationReport:
     confirmed_placements: int
     active_interaction_id: str | None
     terminal: bool
+    confirmed_minings: int = 0
+    remaining_mining_budget: int = 0
 
 
 class RuntimeWorldChangeNavigationDriver:
-    """Keep one final goal while placement temporarily owns the input source."""
+    """Keep one final goal while a terrain interaction owns the input source."""
 
     def __init__(
         self,
@@ -49,22 +51,30 @@ class RuntimeWorldChangeNavigationDriver:
         self.navigation = RuntimeNavigationDriver(
             runtime, session, clock_ns=clock_ns,
         )
-        self.placement: RuntimeBlockPlacementDriver | None = None
-        self._active_interaction_id: str | None = None
-        self._confirmed_placements = 0
+        self._work = TerrainWork(runtime, may_continue=lambda: False, clock_ns=clock_ns)
         self._pending_goal_update: tuple[str, int, GoalState] | None = None
         self._pending_terminal: tuple[str, str] | None = None
         self._state = "ready"
         self._reason = "not_started"
 
     @property
+    def placement(self) -> RuntimeBlockPlacementDriver | None:
+        return self._work.placement
+
+    @property
+    def mining(self) -> RuntimeBlockMiningDriver | None:
+        return self._work.mining
+
+    @property
     def report(self) -> WorldChangeNavigationReport:
         return WorldChangeNavigationReport(
             self._state,
             self._reason,
-            self._confirmed_placements,
-            self._active_interaction_id,
+            self._work.confirmed_placements,
+            self._work.active_interaction_id,
             self._state in {"success", "failed", "cancelled"},
+            self._work.confirmed_minings,
+            self.session.mining_remaining,
         )
 
     def start(
@@ -86,7 +96,7 @@ class RuntimeWorldChangeNavigationDriver:
         goal: GoalState,
         now_ns: int,
     ) -> None:
-        """Apply the latest goal without abandoning an in-flight placement."""
+        """Apply the latest goal after resolving any dispatched terrain interaction."""
         require_nonnegative_int(now_ns, "world-change goal update time")
         latest_revision = (
             self._pending_goal_update[1]
@@ -99,29 +109,25 @@ class RuntimeWorldChangeNavigationDriver:
                 or latest_revision is None or goal_revision <= latest_revision
                 or type(goal) is not GoalState):
             raise ContractViolation("world-change goal update is stale")
-        placement = self.placement
-        if placement is None:
+        if not self._work.active:
             self.navigation.replace_goal(goal_id, goal_revision, goal, now_ns)
             self._sync_navigation()
             return
-        if placement.has_prepared_frame:
-            placement.discard_prepared()
-        if placement.transaction.report.state is PlacementState.READY:
-            placement.cancel("goal_revised_before_dispatch")
-            if placement.source is not None:
-                self._pending_goal_update = (goal_id, goal_revision, goal)
-                self._state = "placing"
-                self._reason = "goal_update_waiting_for_placement_body"
-                return
-            self.placement = None
-            self._active_interaction_id = None
-            self.navigation.resume_after_interaction()
+        mining = self._work.mining is not None
+        name = "mining" if mining else "placement"
+        action = "mining" if mining else "placing"
+        self._work.request_stop("goal_revised_before_dispatch")
+        if not self._work.active:
             self.navigation.replace_goal(goal_id, goal_revision, goal, now_ns)
             self._sync_navigation()
             return
         self._pending_goal_update = (goal_id, goal_revision, goal)
-        self._state = "placing"
-        self._reason = "goal_update_waiting_for_placement_result"
+        self._state = action
+        self._reason = (
+            f"goal_update_waiting_for_{name}_body"
+            if self._work.stopping_body
+            else f"goal_update_waiting_for_{name}_result"
+        )
 
     def tick(
         self,
@@ -133,11 +139,14 @@ class RuntimeWorldChangeNavigationDriver:
         require_nonnegative_int(owner_deadline_ns, "world-change owner deadline")
         if self.report.terminal or self._state == "ready":
             raise ContractViolation("world-change navigation cannot tick")
-        if self._pending_terminal is not None and self.placement is None:
+        if self._pending_terminal is not None and not self._work.active:
             terminal_state, terminal_reason = self._pending_terminal
             result = None
             if self.navigation.source is not None:
-                if self.navigation.state in {RuntimeNavigationDriverState.RUNNING, RuntimeNavigationDriverState.STOPPING}:
+                if self.navigation.state in {
+                    RuntimeNavigationDriverState.RUNNING,
+                    RuntimeNavigationDriverState.STOPPING,
+                }:
                     result = self.navigation.tick(profile, owner_deadline_ns)
                 if self.navigation.source is not None:
                     self._state = "stopping"
@@ -146,43 +155,34 @@ class RuntimeWorldChangeNavigationDriver:
             self._pending_terminal = None
             self._state, self._reason = terminal_state, terminal_reason
             return result
-        if self.placement is not None:
-            return self._tick_placement(profile, owner_deadline_ns)
+        if self._work.active:
+            return self._tick_interaction(profile, owner_deadline_ns)
         if self.navigation.state is RuntimeNavigationDriverState.INTERACTION_REQUIRED:
-            interaction = self.session.required_interaction
-            if interaction is None:
-                raise ContractViolation("navigation lost its required interaction")
-            inventory_reason = self._inventory_reason(
-                interaction.required_placements,
-                interaction.requirement.expected_item_id,
-            )
-            if inventory_reason is not None:
-                if self.navigation.release(inventory_reason):
+            outcome = self._work.begin_required(self.navigation)
+            mining = self._work.last_required_is_mining
+            if outcome.status is TerrainInteractionHandoffStatus.INVENTORY_UNAVAILABLE:
+                if mining:
+                    if not self.navigation.suspend_for_interaction():
+                        return self.navigation.tick(profile, owner_deadline_ns)
+                    self.session.reject_required_mining(self.runtime.observation, outcome.reason)
+                    self.navigation.resume_after_interaction()
+                    self._sync_navigation()
+                    return None
+                if self.navigation.release(outcome.reason):
                     self._state = "failed"
-                    self._reason = inventory_reason
+                    self._reason = outcome.reason
                 else:
-                    self._pending_terminal = ("failed", inventory_reason)
+                    self._pending_terminal = ("failed", outcome.reason)
                     self._state = "stopping"
                     self._reason = "navigation_body_handoff_pending"
                 return None
-            if not self.navigation.suspend_for_interaction():
+            if outcome.status is TerrainInteractionHandoffStatus.SUSPENDING:
                 self._state = "navigating"
-                self._reason = "interaction_body_handoff_pending"
+                self._reason = outcome.reason
                 return self.navigation.tick(profile, owner_deadline_ns)
-            transaction = BlockPlacementTransaction(interaction.requirement, computation_scope=self.session.current_computation_scope)
-            modes = self.session.profiles.ground_modes
-            approach_mode = (
-                None if modes is None else modes.require(MovementMode.CROUCH)
-            )
-            self.placement = RuntimeBlockPlacementDriver(
-                self.runtime, transaction, approach_mode=approach_mode,
-                clock_ns=self._clock,
-            )
-            self.placement.start()
-            self._active_interaction_id = interaction.requirement.interaction_id
-            self._state = "placing"
-            self._reason = "world_interaction_started"
-            return self._tick_placement(profile, owner_deadline_ns)
+            self._state = "mining" if mining else "placing"
+            self._reason = outcome.reason
+            return self._tick_interaction(profile, owner_deadline_ns)
         result = self.navigation.tick(profile, owner_deadline_ns)
         self._sync_navigation()
         return result
@@ -190,20 +190,16 @@ class RuntimeWorldChangeNavigationDriver:
     def cancel(self, reason: str) -> None:
         if not isinstance(reason, str) or not reason.strip():
             raise ContractViolation("world-change cancellation reason is required")
-        if self.placement is not None:
-            self.placement.cancel(reason)
-            if self.placement.source is None:
-                if self.placement.transaction.report.state is PlacementState.COMPLETE:
-                    self._confirmed_placements += 1
-                self.placement = None
-                self._active_interaction_id = None
+        if self._work.active:
+            self._work.cancel(reason)
         self._pending_goal_update = None
         if not self.session.report.terminal:
             self.session.cancel(reason)
-        if self.placement is not None:
+        if self._work.active:
             self._pending_terminal = ("cancelled", reason.strip())
             self._state = "stopping"
-            self._reason = "placement_body_handoff_pending"
+            self._reason = ("mining_body_handoff_pending" if self._work.mining is not None
+                            else "placement_body_handoff_pending")
             return
         if (self.navigation.source is not None
                 and not self.navigation.release(reason)):
@@ -218,10 +214,7 @@ class RuntimeWorldChangeNavigationDriver:
         """Release any remaining Runtime source after a terminal result."""
         if not self.report.terminal:
             raise ContractViolation("active world-change navigation cannot be released")
-        if self.placement is not None:
-            if not self.placement.release():
-                raise ContractViolation("placement still owns an unfinished body action")
-            self.placement = None
+        self._work.release()
         if self.navigation.source is not None:
             if not self.navigation.release("world_change_navigation_finished"):
                 raise ContractViolation(
@@ -238,81 +231,40 @@ class RuntimeWorldChangeNavigationDriver:
         self._state = mapping.get(self.navigation.state, "navigating")
         self._reason = self.navigation.reason
 
-    def _tick_placement(
+    def _tick_interaction(
         self,
         profile: BehaviorProfileV0,
         owner_deadline_ns: int,
     ) -> RuntimeStepResultV1 | None:
-        placement = self.placement
-        if placement is None:
-            raise ContractViolation("world-change placement is missing")
-        result = placement.tick(profile, owner_deadline_ns)
-        placement_report = placement.transaction.report
-        if placement_report.terminal and placement.source is not None:
+        mining = self._work.mining is not None
+        outcome = self._work.tick(self.navigation, profile, owner_deadline_ns)
+        if outcome.status is TerrainInteractionHandoffStatus.STOPPING:
             self._state = "stopping"
-            self._reason = "placement_body_handoff_pending"
-            return result
-        if self._pending_terminal is not None and placement.source is None:
-            # Retirement consumes the report once, including when the task was
-            # cancelled after the placement had already been confirmed.
-            if placement_report.state is PlacementState.COMPLETE:
-                self._confirmed_placements += 1
-            self.placement = None
-            self._active_interaction_id = None
+            self._reason = outcome.reason
+            return outcome.step_result
+        if self._pending_terminal is not None and not self._work.active:
             self._state = "stopping"
-            self._reason = "placement_body_released"
-            return result
-        if placement_report.state is PlacementState.COMPLETE:
-            assert self._active_interaction_id is not None
-            self.session.confirm_required_interaction(
-                self._active_interaction_id,
-            )
-            self._confirmed_placements += 1
-            self.placement = None
-            self._active_interaction_id = None
-            self.navigation.resume_after_interaction()
-            self._apply_pending_goal_or_sync()
-        elif placement_report.state in {
-            PlacementState.FAILED,
-            PlacementState.CANCELLED,
+            self._reason = "mining_body_released" if mining else "placement_body_released"
+            return outcome.step_result
+        if outcome.status in {
+            TerrainInteractionHandoffStatus.CONFIRMED,
+            TerrainInteractionHandoffStatus.DEPENDENCY_CHANGED,
         }:
-            dependency_changed = (
-                placement_report.failure_kind
-                is PlacementFailureKind.WORLD_DEPENDENCY_CHANGED
-                or (placement_report.state is PlacementState.CANCELLED
-                    and self._pending_goal_update is not None)
-            )
-            placement.release()
-            self.placement = None
-            self._active_interaction_id = None
-            if dependency_changed:
-                # The interaction became stale because the real world
-                # changed.  Rebind navigation so its sole world owner can
-                # ingest that observation and decide whether the new fact
-                # opens a route or blocks it.
-                self.navigation.resume_after_interaction()
+            self._apply_pending_goal_or_sync()
+        elif outcome.status is TerrainInteractionHandoffStatus.CANCELLED:
+            if self._pending_goal_update is not None or mining:
                 self._apply_pending_goal_or_sync()
             else:
-                self._fail(placement_report.reason)
+                self._fail(outcome.reason)
+        elif outcome.status is TerrainInteractionHandoffStatus.FAILED:
+            if mining:
+                self._apply_pending_goal_or_sync()
+            else:
+                self._fail(outcome.reason)
         else:
-            self._state = "placing"
-            self._reason = placement_report.reason
-        return result
-
-    def _inventory_reason(
-        self,
-        required_count: int,
-        expected_item_id: str,
-    ) -> str | None:
-        inventory = self.runtime.observation.inventory
-        if inventory.status is not FieldStatusV0.VALID or inventory.value is None:
-            return None
-        held = inventory.value.main_hand
-        if held.empty or held.item_id != expected_item_id:
-            return "required_bridge_item_not_in_main_hand"
-        if held.count < required_count:
-            return "insufficient_bridge_materials"
-        return None
+            self._state = "mining" if mining else "placing"
+            self._reason = outcome.reason
+        return outcome.step_result
 
     def _apply_pending_goal_or_sync(self) -> None:
         pending = self._pending_goal_update

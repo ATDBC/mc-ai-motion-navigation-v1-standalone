@@ -1,0 +1,3048 @@
+{
+  "calibration": {
+    "admission_scan_kind": "deterministic_manual_clock_boundary_scan",
+    "historical_platform": "Windows/Fabric",
+    "host_platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.14.4"
+  },
+  "excluded": [
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "invalid_harness_scheduled_parent",
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "invalid_harness_scheduled_parent",
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "invalid_harness_scheduled_parent",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "invalid_harness_scheduled_parent",
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 13,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 14,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 15,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 16,
+      "source": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 0,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 1,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 2,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 3,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 4,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 5,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_fixture_control",
+      "request_sequence_id": 6,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 13,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 14,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "reason": "pretrial_neutral_bootstrap",
+      "request_sequence_id": 15,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    }
+  ],
+  "excluded_requests": 69,
+  "exclusion_reasons": {
+    "invalid_harness_scheduled_parent": 4,
+    "pretrial_fixture_control": 47,
+    "pretrial_neutral_bootstrap": 18
+  },
+  "identity_complete_requests": 276,
+  "lead": {
+    "admission_to_dispatch": {
+      "count": 6,
+      "max_ms": 100,
+      "p50_ms": 50.0,
+      "p95_ms": 100.0,
+      "p99_ms": 100.0
+    },
+    "dispatch_to_receive": {
+      "count": 276,
+      "max_ms": 48.3171,
+      "p50_ms": 46.2868,
+      "p95_ms": 47.4029,
+      "p99_ms": 47.7939
+    },
+    "formula": "max(P99(observation_to_receive), P99(admission_to_dispatch)+P99(dispatch_to_receive))",
+    "lead_ticks": 4,
+    "max_lead_ticks": 5,
+    "observation_to_dispatch": {
+      "count": 276,
+      "max_ms": 65.7252,
+      "p50_ms": 1.3772,
+      "p95_ms": 1.467,
+      "p99_ms": 1.962
+    },
+    "observation_to_receive": {
+      "count": 276,
+      "max_ms": 99.1386,
+      "p50_ms": 47.6738,
+      "p95_ms": 48.8197,
+      "p99_ms": 49.2939
+    },
+    "passed": true,
+    "prelude_ticks": 11,
+    "required_ms": 147.7939
+  },
+  "old_s_minus_one_scan": [
+    {
+      "delay_ms": 0,
+      "jump_applied": true,
+      "movement_tick": 2,
+      "timing": [
+        [
+          "window_pending",
+          2
+        ],
+        [
+          "window_applied",
+          2
+        ]
+      ]
+    },
+    {
+      "delay_ms": 49,
+      "jump_applied": true,
+      "movement_tick": 2,
+      "timing": [
+        [
+          "window_pending",
+          2
+        ],
+        [
+          "window_applied",
+          2
+        ]
+      ]
+    },
+    {
+      "delay_ms": 50,
+      "jump_applied": false,
+      "movement_tick": 3,
+      "timing": [
+        [
+          "window_pending",
+          3
+        ],
+        [
+          "window_missed",
+          3
+        ]
+      ]
+    },
+    {
+      "delay_ms": 65,
+      "jump_applied": false,
+      "movement_tick": 3,
+      "timing": [
+        [
+          "window_pending",
+          3
+        ],
+        [
+          "window_missed",
+          3
+        ]
+      ]
+    },
+    {
+      "delay_ms": 99,
+      "jump_applied": false,
+      "movement_tick": 3,
+      "timing": [
+        [
+          "window_pending",
+          3
+        ],
+        [
+          "window_missed",
+          3
+        ]
+      ]
+    },
+    {
+      "delay_ms": 100,
+      "jump_applied": false,
+      "movement_tick": 4,
+      "timing": [
+        [
+          "window_pending",
+          4
+        ],
+        [
+          "window_missed",
+          4
+        ]
+      ]
+    }
+  ],
+  "registered_delay_scan_ms": [
+    0,
+    49,
+    50,
+    65,
+    99,
+    100
+  ],
+  "samples": [
+    {
+      "dispatch_to_receive_ms": 39.0638,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 8,
+      "observation_to_dispatch_ms": 1.6214,
+      "observation_to_receive_ms": 40.6852,
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.3646,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 9,
+      "observation_to_dispatch_ms": 1.3637,
+      "observation_to_receive_ms": 48.7283,
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8931,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 10,
+      "observation_to_dispatch_ms": 1.4072,
+      "observation_to_receive_ms": 47.3003,
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6935,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 11,
+      "observation_to_dispatch_ms": 1.3818,
+      "observation_to_receive_ms": 48.0753,
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8999,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 12,
+      "observation_to_dispatch_ms": 1.4211,
+      "observation_to_receive_ms": 47.321,
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0552,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 13,
+      "observation_to_dispatch_ms": 1.3678,
+      "observation_to_receive_ms": 47.423,
+      "request_sequence_id": 13,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8666,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 14,
+      "observation_to_dispatch_ms": 1.3726,
+      "observation_to_receive_ms": 48.2392,
+      "request_sequence_id": 14,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0204,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 15,
+      "observation_to_dispatch_ms": 1.3157,
+      "observation_to_receive_ms": 47.3361,
+      "request_sequence_id": 15,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.3369,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 16,
+      "observation_to_dispatch_ms": 1.3141,
+      "observation_to_receive_ms": 45.651,
+      "request_sequence_id": 16,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2868,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 17,
+      "observation_to_dispatch_ms": 1.3691,
+      "observation_to_receive_ms": 47.6559,
+      "request_sequence_id": 17,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7202,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 18,
+      "observation_to_dispatch_ms": 1.3993,
+      "observation_to_receive_ms": 48.1195,
+      "request_sequence_id": 18,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8281,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 19,
+      "observation_to_dispatch_ms": 1.3962,
+      "observation_to_receive_ms": 47.2243,
+      "request_sequence_id": 19,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7394,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 20,
+      "observation_to_dispatch_ms": 1.3479,
+      "observation_to_receive_ms": 48.0873,
+      "request_sequence_id": 20,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6014,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 21,
+      "observation_to_dispatch_ms": 1.3721,
+      "observation_to_receive_ms": 47.9735,
+      "request_sequence_id": 21,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4359,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 22,
+      "observation_to_dispatch_ms": 1.3779,
+      "observation_to_receive_ms": 47.8138,
+      "request_sequence_id": 22,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0537,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 23,
+      "observation_to_dispatch_ms": 1.359,
+      "observation_to_receive_ms": 47.4127,
+      "request_sequence_id": 23,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.6911,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 24,
+      "observation_to_dispatch_ms": 1.3568,
+      "observation_to_receive_ms": 49.0479,
+      "request_sequence_id": 24,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9806,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 25,
+      "observation_to_dispatch_ms": 1.3601,
+      "observation_to_receive_ms": 47.3407,
+      "request_sequence_id": 25,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9717,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 26,
+      "observation_to_dispatch_ms": 1.3729,
+      "observation_to_receive_ms": 48.3446,
+      "request_sequence_id": 26,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9524,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 27,
+      "observation_to_dispatch_ms": 1.3837,
+      "observation_to_receive_ms": 47.3361,
+      "request_sequence_id": 27,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.4029,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 28,
+      "observation_to_dispatch_ms": 1.3534,
+      "observation_to_receive_ms": 48.7563,
+      "request_sequence_id": 28,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9916,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 29,
+      "observation_to_dispatch_ms": 1.3644,
+      "observation_to_receive_ms": 47.356,
+      "request_sequence_id": 29,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9917,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 30,
+      "observation_to_dispatch_ms": 1.3003,
+      "observation_to_receive_ms": 47.292,
+      "request_sequence_id": 30,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0138,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 31,
+      "observation_to_dispatch_ms": 1.3207,
+      "observation_to_receive_ms": 47.3345,
+      "request_sequence_id": 31,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4846,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 32,
+      "observation_to_dispatch_ms": 1.3715,
+      "observation_to_receive_ms": 47.8561,
+      "request_sequence_id": 32,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9616,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 33,
+      "observation_to_dispatch_ms": 1.3862,
+      "observation_to_receive_ms": 47.3478,
+      "request_sequence_id": 33,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8627,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 34,
+      "observation_to_dispatch_ms": 1.3185,
+      "observation_to_receive_ms": 48.1812,
+      "request_sequence_id": 34,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3007,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 35,
+      "observation_to_dispatch_ms": 1.3731,
+      "observation_to_receive_ms": 47.6738,
+      "request_sequence_id": 35,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.4631,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 36,
+      "observation_to_dispatch_ms": 1.409,
+      "observation_to_receive_ms": 45.8721,
+      "request_sequence_id": 36,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4744,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 37,
+      "observation_to_dispatch_ms": 1.3691,
+      "observation_to_receive_ms": 47.8435,
+      "request_sequence_id": 37,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 29.8515,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 38,
+      "observation_to_dispatch_ms": 1.3514,
+      "observation_to_receive_ms": 31.2029,
+      "request_sequence_id": 38,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9963,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 39,
+      "observation_to_dispatch_ms": 1.387,
+      "observation_to_receive_ms": 47.3833,
+      "request_sequence_id": 39,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6589,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 40,
+      "observation_to_dispatch_ms": 1.3365,
+      "observation_to_receive_ms": 47.9954,
+      "request_sequence_id": 40,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0262,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 41,
+      "observation_to_dispatch_ms": 1.3131,
+      "observation_to_receive_ms": 48.3393,
+      "request_sequence_id": 41,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7912,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 42,
+      "observation_to_dispatch_ms": 1.3937,
+      "observation_to_receive_ms": 48.1849,
+      "request_sequence_id": 42,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1231,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 43,
+      "observation_to_dispatch_ms": 1.2963,
+      "observation_to_receive_ms": 47.4194,
+      "request_sequence_id": 43,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1468,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 44,
+      "observation_to_dispatch_ms": 1.3548,
+      "observation_to_receive_ms": 47.5016,
+      "request_sequence_id": 44,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5934,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 45,
+      "observation_to_dispatch_ms": 1.3663,
+      "observation_to_receive_ms": 47.9597,
+      "request_sequence_id": 45,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3541,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 46,
+      "observation_to_dispatch_ms": 1.3434,
+      "observation_to_receive_ms": 47.6975,
+      "request_sequence_id": 46,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2705,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 47,
+      "observation_to_dispatch_ms": 1.3861,
+      "observation_to_receive_ms": 47.6566,
+      "request_sequence_id": 47,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0551,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 48,
+      "observation_to_dispatch_ms": 1.4187,
+      "observation_to_receive_ms": 48.4738,
+      "request_sequence_id": 48,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0998,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 49,
+      "observation_to_dispatch_ms": 1.31,
+      "observation_to_receive_ms": 48.4098,
+      "request_sequence_id": 49,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5466,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 50,
+      "observation_to_dispatch_ms": 1.3588,
+      "observation_to_receive_ms": 47.9054,
+      "request_sequence_id": 50,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1225,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 51,
+      "observation_to_dispatch_ms": 1.3247,
+      "observation_to_receive_ms": 47.4472,
+      "request_sequence_id": 51,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9251,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 52,
+      "observation_to_dispatch_ms": 1.3662,
+      "observation_to_receive_ms": 48.2913,
+      "request_sequence_id": 52,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5427,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 53,
+      "observation_to_dispatch_ms": 1.3042,
+      "observation_to_receive_ms": 47.8469,
+      "request_sequence_id": 53,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7644,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 54,
+      "observation_to_dispatch_ms": 1.4708,
+      "observation_to_receive_ms": 48.2352,
+      "request_sequence_id": 54,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5101,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 55,
+      "observation_to_dispatch_ms": 1.3765,
+      "observation_to_receive_ms": 47.8866,
+      "request_sequence_id": 55,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.191,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 56,
+      "observation_to_dispatch_ms": 1.3589,
+      "observation_to_receive_ms": 47.5499,
+      "request_sequence_id": 56,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.6461,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 57,
+      "observation_to_dispatch_ms": 1.409,
+      "observation_to_receive_ms": 46.0551,
+      "request_sequence_id": 57,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0308,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 58,
+      "observation_to_dispatch_ms": 1.3839,
+      "observation_to_receive_ms": 47.4147,
+      "request_sequence_id": 58,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5853,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 59,
+      "observation_to_dispatch_ms": 1.3657,
+      "observation_to_receive_ms": 47.951,
+      "request_sequence_id": 59,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6194,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 60,
+      "observation_to_dispatch_ms": 1.4366,
+      "observation_to_receive_ms": 48.056,
+      "request_sequence_id": 60,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9814,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 61,
+      "observation_to_dispatch_ms": 1.4025,
+      "observation_to_receive_ms": 48.3839,
+      "request_sequence_id": 61,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3919,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 62,
+      "observation_to_dispatch_ms": 1.3493,
+      "observation_to_receive_ms": 47.7412,
+      "request_sequence_id": 62,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.024,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 63,
+      "observation_to_dispatch_ms": 1.3983,
+      "observation_to_receive_ms": 47.4223,
+      "request_sequence_id": 63,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7966,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 64,
+      "observation_to_dispatch_ms": 1.3797,
+      "observation_to_receive_ms": 48.1763,
+      "request_sequence_id": 64,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1826,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 65,
+      "observation_to_dispatch_ms": 1.4073,
+      "observation_to_receive_ms": 48.5899,
+      "request_sequence_id": 65,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9827,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 66,
+      "observation_to_dispatch_ms": 1.3836,
+      "observation_to_receive_ms": 47.3663,
+      "request_sequence_id": 66,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9173,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 67,
+      "observation_to_dispatch_ms": 1.34,
+      "observation_to_receive_ms": 48.2573,
+      "request_sequence_id": 67,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.184,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 68,
+      "observation_to_dispatch_ms": 1.3772,
+      "observation_to_receive_ms": 48.5612,
+      "request_sequence_id": 68,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.197,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 69,
+      "observation_to_dispatch_ms": 1.3807,
+      "observation_to_receive_ms": 47.5777,
+      "request_sequence_id": 69,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3342,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 70,
+      "observation_to_dispatch_ms": 1.3269,
+      "observation_to_receive_ms": 47.6611,
+      "request_sequence_id": 70,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1025,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 71,
+      "observation_to_dispatch_ms": 1.3638,
+      "observation_to_receive_ms": 47.4663,
+      "request_sequence_id": 71,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8468,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 72,
+      "observation_to_dispatch_ms": 1.418,
+      "observation_to_receive_ms": 48.2648,
+      "request_sequence_id": 72,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0459,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 73,
+      "observation_to_dispatch_ms": 1.3719,
+      "observation_to_receive_ms": 47.4178,
+      "request_sequence_id": 73,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5145,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 74,
+      "observation_to_dispatch_ms": 1.3724,
+      "observation_to_receive_ms": 47.8869,
+      "request_sequence_id": 74,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 29.6817,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 75,
+      "observation_to_dispatch_ms": 1.4525,
+      "observation_to_receive_ms": 31.1342,
+      "request_sequence_id": 75,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.4171,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 76,
+      "observation_to_dispatch_ms": 1.3524,
+      "observation_to_receive_ms": 46.7695,
+      "request_sequence_id": 76,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7016,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 77,
+      "observation_to_dispatch_ms": 1.3622,
+      "observation_to_receive_ms": 48.0638,
+      "request_sequence_id": 77,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.6373,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 78,
+      "observation_to_dispatch_ms": 1.3447,
+      "observation_to_receive_ms": 45.982,
+      "request_sequence_id": 78,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.3332,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 79,
+      "observation_to_dispatch_ms": 1.3594,
+      "observation_to_receive_ms": 48.6926,
+      "request_sequence_id": 79,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0812,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 80,
+      "observation_to_dispatch_ms": 1.3753,
+      "observation_to_receive_ms": 47.4565,
+      "request_sequence_id": 80,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.413,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 81,
+      "observation_to_dispatch_ms": 1.3404,
+      "observation_to_receive_ms": 47.7534,
+      "request_sequence_id": 81,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.2967,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 82,
+      "observation_to_dispatch_ms": 1.3008,
+      "observation_to_receive_ms": 48.5975,
+      "request_sequence_id": 82,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1859,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 83,
+      "observation_to_dispatch_ms": 1.3894,
+      "observation_to_receive_ms": 47.5753,
+      "request_sequence_id": 83,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9406,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 84,
+      "observation_to_dispatch_ms": 1.4512,
+      "observation_to_receive_ms": 47.3918,
+      "request_sequence_id": 84,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2371,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 85,
+      "observation_to_dispatch_ms": 1.373,
+      "observation_to_receive_ms": 47.6101,
+      "request_sequence_id": 85,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9498,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 86,
+      "observation_to_dispatch_ms": 1.4369,
+      "observation_to_receive_ms": 47.3867,
+      "request_sequence_id": 86,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5221,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 87,
+      "observation_to_dispatch_ms": 1.3813,
+      "observation_to_receive_ms": 47.9034,
+      "request_sequence_id": 87,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.143,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 88,
+      "observation_to_dispatch_ms": 1.3693,
+      "observation_to_receive_ms": 48.5123,
+      "request_sequence_id": 88,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3335,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 89,
+      "observation_to_dispatch_ms": 1.4009,
+      "observation_to_receive_ms": 47.7344,
+      "request_sequence_id": 89,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6293,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 90,
+      "observation_to_dispatch_ms": 1.3468,
+      "observation_to_receive_ms": 47.9761,
+      "request_sequence_id": 90,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3456,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 91,
+      "observation_to_dispatch_ms": 1.3673,
+      "observation_to_receive_ms": 47.7129,
+      "request_sequence_id": 91,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2971,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 92,
+      "observation_to_dispatch_ms": 1.3554,
+      "observation_to_receive_ms": 47.6525,
+      "request_sequence_id": 92,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1755,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 93,
+      "observation_to_dispatch_ms": 1.4498,
+      "observation_to_receive_ms": 48.6253,
+      "request_sequence_id": 93,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.5766,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 94,
+      "observation_to_dispatch_ms": 1.3608,
+      "observation_to_receive_ms": 48.9374,
+      "request_sequence_id": 94,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0804,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 95,
+      "observation_to_dispatch_ms": 1.3613,
+      "observation_to_receive_ms": 48.4417,
+      "request_sequence_id": 95,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5498,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 96,
+      "observation_to_dispatch_ms": 1.4456,
+      "observation_to_receive_ms": 47.9954,
+      "request_sequence_id": 96,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 40.0092,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 7,
+      "observation_to_dispatch_ms": 1.6398,
+      "observation_to_receive_ms": 41.649,
+      "request_sequence_id": 7,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5165,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 8,
+      "observation_to_dispatch_ms": 1.3936,
+      "observation_to_receive_ms": 47.9101,
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0285,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 9,
+      "observation_to_dispatch_ms": 1.4006,
+      "observation_to_receive_ms": 47.4291,
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3495,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 10,
+      "observation_to_dispatch_ms": 1.3529,
+      "observation_to_receive_ms": 47.7024,
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.342,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 11,
+      "observation_to_dispatch_ms": 1.3905,
+      "observation_to_receive_ms": 47.7325,
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.042,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 12,
+      "observation_to_dispatch_ms": 1.366,
+      "observation_to_receive_ms": 47.408,
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.125,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 13,
+      "observation_to_dispatch_ms": 1.3051,
+      "observation_to_receive_ms": 47.4301,
+      "request_sequence_id": 13,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9344,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 14,
+      "observation_to_dispatch_ms": 1.416,
+      "observation_to_receive_ms": 47.3504,
+      "request_sequence_id": 14,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7086,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 15,
+      "observation_to_dispatch_ms": 1.3811,
+      "observation_to_receive_ms": 48.0897,
+      "request_sequence_id": 15,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.2996,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 16,
+      "observation_to_dispatch_ms": 1.3657,
+      "observation_to_receive_ms": 46.6653,
+      "request_sequence_id": 16,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.911,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 17,
+      "observation_to_dispatch_ms": 1.3542,
+      "observation_to_receive_ms": 47.2652,
+      "request_sequence_id": 17,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1717,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 18,
+      "observation_to_dispatch_ms": 1.3692,
+      "observation_to_receive_ms": 48.5409,
+      "request_sequence_id": 18,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9486,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 19,
+      "observation_to_dispatch_ms": 1.4121,
+      "observation_to_receive_ms": 47.3607,
+      "request_sequence_id": 19,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1161,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 20,
+      "observation_to_dispatch_ms": 1.4138,
+      "observation_to_receive_ms": 48.5299,
+      "request_sequence_id": 20,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.585,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 21,
+      "observation_to_dispatch_ms": 1.3993,
+      "observation_to_receive_ms": 46.9843,
+      "request_sequence_id": 21,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1236,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 22,
+      "observation_to_dispatch_ms": 1.3239,
+      "observation_to_receive_ms": 47.4475,
+      "request_sequence_id": 22,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.5422,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 23,
+      "observation_to_dispatch_ms": 1.399,
+      "observation_to_receive_ms": 48.9412,
+      "request_sequence_id": 23,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8386,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 24,
+      "observation_to_dispatch_ms": 1.3903,
+      "observation_to_receive_ms": 47.2289,
+      "request_sequence_id": 24,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1945,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 25,
+      "observation_to_dispatch_ms": 1.3689,
+      "observation_to_receive_ms": 47.5634,
+      "request_sequence_id": 25,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9425,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 26,
+      "observation_to_dispatch_ms": 1.4354,
+      "observation_to_receive_ms": 47.3779,
+      "request_sequence_id": 26,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4766,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 27,
+      "observation_to_dispatch_ms": 1.3965,
+      "observation_to_receive_ms": 47.8731,
+      "request_sequence_id": 27,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1327,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 28,
+      "observation_to_dispatch_ms": 1.3808,
+      "observation_to_receive_ms": 47.5135,
+      "request_sequence_id": 28,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6567,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 29,
+      "observation_to_dispatch_ms": 1.3782,
+      "observation_to_receive_ms": 48.0349,
+      "request_sequence_id": 29,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9114,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 30,
+      "observation_to_dispatch_ms": 1.3826,
+      "observation_to_receive_ms": 48.294,
+      "request_sequence_id": 30,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9524,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 31,
+      "observation_to_dispatch_ms": 1.3989,
+      "observation_to_receive_ms": 47.3513,
+      "request_sequence_id": 31,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8423,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 32,
+      "observation_to_dispatch_ms": 1.4064,
+      "observation_to_receive_ms": 47.2487,
+      "request_sequence_id": 32,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.998,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 33,
+      "observation_to_dispatch_ms": 1.3893,
+      "observation_to_receive_ms": 47.3873,
+      "request_sequence_id": 33,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2342,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 34,
+      "observation_to_dispatch_ms": 1.3699,
+      "observation_to_receive_ms": 47.6041,
+      "request_sequence_id": 34,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2948,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 35,
+      "observation_to_dispatch_ms": 1.426,
+      "observation_to_receive_ms": 47.7208,
+      "request_sequence_id": 35,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.2389,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 36,
+      "observation_to_dispatch_ms": 1.3207,
+      "observation_to_receive_ms": 46.5596,
+      "request_sequence_id": 36,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3662,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 37,
+      "observation_to_dispatch_ms": 1.4331,
+      "observation_to_receive_ms": 47.7993,
+      "request_sequence_id": 37,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0661,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 38,
+      "observation_to_dispatch_ms": 1.4374,
+      "observation_to_receive_ms": 47.5035,
+      "request_sequence_id": 38,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7458,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 39,
+      "observation_to_dispatch_ms": 1.3981,
+      "observation_to_receive_ms": 48.1439,
+      "request_sequence_id": 39,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5661,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 40,
+      "observation_to_dispatch_ms": 1.3211,
+      "observation_to_receive_ms": 47.8872,
+      "request_sequence_id": 40,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.5374,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 41,
+      "observation_to_dispatch_ms": 1.3807,
+      "observation_to_receive_ms": 48.9181,
+      "request_sequence_id": 41,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0906,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 42,
+      "observation_to_dispatch_ms": 1.3744,
+      "observation_to_receive_ms": 47.465,
+      "request_sequence_id": 42,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 30.4865,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 43,
+      "observation_to_dispatch_ms": 1.3768,
+      "observation_to_receive_ms": 31.8633,
+      "request_sequence_id": 43,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.2855,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 44,
+      "observation_to_dispatch_ms": 1.3965,
+      "observation_to_receive_ms": 48.682,
+      "request_sequence_id": 44,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0559,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 45,
+      "observation_to_dispatch_ms": 1.3721,
+      "observation_to_receive_ms": 47.428,
+      "request_sequence_id": 45,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6295,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 46,
+      "observation_to_dispatch_ms": 1.3722,
+      "observation_to_receive_ms": 48.0017,
+      "request_sequence_id": 46,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6453,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 47,
+      "observation_to_dispatch_ms": 1.373,
+      "observation_to_receive_ms": 48.0183,
+      "request_sequence_id": 47,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4296,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 48,
+      "observation_to_dispatch_ms": 1.3741,
+      "observation_to_receive_ms": 47.8037,
+      "request_sequence_id": 48,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1797,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 49,
+      "observation_to_dispatch_ms": 1.3502,
+      "observation_to_receive_ms": 47.5299,
+      "request_sequence_id": 49,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9584,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 50,
+      "observation_to_dispatch_ms": 1.451,
+      "observation_to_receive_ms": 47.4094,
+      "request_sequence_id": 50,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.3611,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 51,
+      "observation_to_dispatch_ms": 1.3791,
+      "observation_to_receive_ms": 48.7402,
+      "request_sequence_id": 51,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1568,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 52,
+      "observation_to_dispatch_ms": 1.3246,
+      "observation_to_receive_ms": 47.4814,
+      "request_sequence_id": 52,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8098,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 53,
+      "observation_to_dispatch_ms": 1.3999,
+      "observation_to_receive_ms": 48.2097,
+      "request_sequence_id": 53,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0604,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 54,
+      "observation_to_dispatch_ms": 1.3955,
+      "observation_to_receive_ms": 48.4559,
+      "request_sequence_id": 54,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.534,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 55,
+      "observation_to_dispatch_ms": 1.4446,
+      "observation_to_receive_ms": 47.9786,
+      "request_sequence_id": 55,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6534,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 56,
+      "observation_to_dispatch_ms": 1.4221,
+      "observation_to_receive_ms": 48.0755,
+      "request_sequence_id": 56,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.438,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 57,
+      "observation_to_dispatch_ms": 1.4185,
+      "observation_to_receive_ms": 45.8565,
+      "request_sequence_id": 57,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.5982,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 58,
+      "observation_to_dispatch_ms": 1.3514,
+      "observation_to_receive_ms": 48.9496,
+      "request_sequence_id": 58,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9712,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 59,
+      "observation_to_dispatch_ms": 1.4102,
+      "observation_to_receive_ms": 47.3814,
+      "request_sequence_id": 59,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.5783,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 60,
+      "observation_to_dispatch_ms": 1.3236,
+      "observation_to_receive_ms": 48.9019,
+      "request_sequence_id": 60,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.7587,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 61,
+      "observation_to_dispatch_ms": 1.4308,
+      "observation_to_receive_ms": 47.1895,
+      "request_sequence_id": 61,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3346,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 62,
+      "observation_to_dispatch_ms": 1.4557,
+      "observation_to_receive_ms": 47.7903,
+      "request_sequence_id": 62,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.7365,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 63,
+      "observation_to_dispatch_ms": 1.4097,
+      "observation_to_receive_ms": 47.1462,
+      "request_sequence_id": 63,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1571,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 64,
+      "observation_to_dispatch_ms": 1.3772,
+      "observation_to_receive_ms": 48.5343,
+      "request_sequence_id": 64,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8396,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 65,
+      "observation_to_dispatch_ms": 1.3924,
+      "observation_to_receive_ms": 48.232,
+      "request_sequence_id": 65,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0074,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 66,
+      "observation_to_dispatch_ms": 1.37,
+      "observation_to_receive_ms": 47.3774,
+      "request_sequence_id": 66,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0747,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 67,
+      "observation_to_dispatch_ms": 1.3773,
+      "observation_to_receive_ms": 47.452,
+      "request_sequence_id": 67,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2636,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 68,
+      "observation_to_dispatch_ms": 1.3908,
+      "observation_to_receive_ms": 47.6544,
+      "request_sequence_id": 68,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1114,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 69,
+      "observation_to_dispatch_ms": 1.3596,
+      "observation_to_receive_ms": 47.471,
+      "request_sequence_id": 69,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1724,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 70,
+      "observation_to_dispatch_ms": 1.3954,
+      "observation_to_receive_ms": 47.5678,
+      "request_sequence_id": 70,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6433,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 71,
+      "observation_to_dispatch_ms": 1.4586,
+      "observation_to_receive_ms": 48.1019,
+      "request_sequence_id": 71,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8421,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 72,
+      "observation_to_dispatch_ms": 1.3616,
+      "observation_to_receive_ms": 48.2037,
+      "request_sequence_id": 72,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1533,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 73,
+      "observation_to_dispatch_ms": 1.3565,
+      "observation_to_receive_ms": 47.5098,
+      "request_sequence_id": 73,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1871,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 74,
+      "observation_to_dispatch_ms": 1.441,
+      "observation_to_receive_ms": 47.6281,
+      "request_sequence_id": 74,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.7908,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 75,
+      "observation_to_dispatch_ms": 1.355,
+      "observation_to_receive_ms": 49.1458,
+      "request_sequence_id": 75,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9934,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 76,
+      "observation_to_dispatch_ms": 1.3855,
+      "observation_to_receive_ms": 47.3789,
+      "request_sequence_id": 76,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.6193,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 77,
+      "observation_to_dispatch_ms": 1.3619,
+      "observation_to_receive_ms": 45.9812,
+      "request_sequence_id": 77,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1937,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 78,
+      "observation_to_dispatch_ms": 1.3702,
+      "observation_to_receive_ms": 47.5639,
+      "request_sequence_id": 78,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2428,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 79,
+      "observation_to_dispatch_ms": 1.366,
+      "observation_to_receive_ms": 47.6088,
+      "request_sequence_id": 79,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 30.1969,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 80,
+      "observation_to_dispatch_ms": 1.4195,
+      "observation_to_receive_ms": 31.6164,
+      "request_sequence_id": 80,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.335,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 81,
+      "observation_to_dispatch_ms": 1.3881,
+      "observation_to_receive_ms": 48.7231,
+      "request_sequence_id": 81,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5358,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 82,
+      "observation_to_dispatch_ms": 1.3969,
+      "observation_to_receive_ms": 47.9327,
+      "request_sequence_id": 82,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7627,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 83,
+      "observation_to_dispatch_ms": 1.4052,
+      "observation_to_receive_ms": 48.1679,
+      "request_sequence_id": 83,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1444,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 84,
+      "observation_to_dispatch_ms": 1.4082,
+      "observation_to_receive_ms": 48.5526,
+      "request_sequence_id": 84,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8933,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 85,
+      "observation_to_dispatch_ms": 1.3928,
+      "observation_to_receive_ms": 48.2861,
+      "request_sequence_id": 85,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1012,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 86,
+      "observation_to_dispatch_ms": 1.383,
+      "observation_to_receive_ms": 47.4842,
+      "request_sequence_id": 86,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9446,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 87,
+      "observation_to_dispatch_ms": 1.4157,
+      "observation_to_receive_ms": 47.3603,
+      "request_sequence_id": 87,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6757,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 88,
+      "observation_to_dispatch_ms": 1.3628,
+      "observation_to_receive_ms": 48.0385,
+      "request_sequence_id": 88,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.101,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 89,
+      "observation_to_dispatch_ms": 1.377,
+      "observation_to_receive_ms": 47.478,
+      "request_sequence_id": 89,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1692,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 90,
+      "observation_to_dispatch_ms": 1.391,
+      "observation_to_receive_ms": 47.5602,
+      "request_sequence_id": 90,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0867,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 91,
+      "observation_to_dispatch_ms": 1.384,
+      "observation_to_receive_ms": 47.4707,
+      "request_sequence_id": 91,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.1178,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 92,
+      "observation_to_dispatch_ms": 1.381,
+      "observation_to_receive_ms": 48.4988,
+      "request_sequence_id": 92,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0981,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 93,
+      "observation_to_dispatch_ms": 1.3711,
+      "observation_to_receive_ms": 47.4692,
+      "request_sequence_id": 93,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.443,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 94,
+      "observation_to_dispatch_ms": 1.3467,
+      "observation_to_receive_ms": 47.7897,
+      "request_sequence_id": 94,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1277,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 95,
+      "observation_to_dispatch_ms": 1.3988,
+      "observation_to_receive_ms": 47.5265,
+      "request_sequence_id": 95,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 39.8107,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 8,
+      "observation_to_dispatch_ms": 1.5756,
+      "observation_to_receive_ms": 41.3863,
+      "request_sequence_id": 8,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8789,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 9,
+      "observation_to_dispatch_ms": 1.4005,
+      "observation_to_receive_ms": 47.2794,
+      "request_sequence_id": 9,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9997,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 10,
+      "observation_to_dispatch_ms": 1.3826,
+      "observation_to_receive_ms": 47.3823,
+      "request_sequence_id": 10,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0575,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 11,
+      "observation_to_dispatch_ms": 1.3035,
+      "observation_to_receive_ms": 47.361,
+      "request_sequence_id": 11,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.9109,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 12,
+      "observation_to_dispatch_ms": 1.383,
+      "observation_to_receive_ms": 49.2939,
+      "request_sequence_id": 12,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4662,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 13,
+      "observation_to_dispatch_ms": 1.3481,
+      "observation_to_receive_ms": 47.8143,
+      "request_sequence_id": 13,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8855,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 14,
+      "observation_to_dispatch_ms": 1.389,
+      "observation_to_receive_ms": 47.2745,
+      "request_sequence_id": 14,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0886,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 15,
+      "observation_to_dispatch_ms": 1.3513,
+      "observation_to_receive_ms": 47.4399,
+      "request_sequence_id": 15,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.2373,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 16,
+      "observation_to_dispatch_ms": 1.4052,
+      "observation_to_receive_ms": 45.6425,
+      "request_sequence_id": 16,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0961,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 17,
+      "observation_to_dispatch_ms": 1.368,
+      "observation_to_receive_ms": 48.4641,
+      "request_sequence_id": 17,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3594,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 18,
+      "observation_to_dispatch_ms": 1.4284,
+      "observation_to_receive_ms": 47.7878,
+      "request_sequence_id": 18,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8942,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 19,
+      "observation_to_dispatch_ms": 1.3672,
+      "observation_to_receive_ms": 48.2614,
+      "request_sequence_id": 19,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0777,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 20,
+      "observation_to_dispatch_ms": 1.4441,
+      "observation_to_receive_ms": 48.5218,
+      "request_sequence_id": 20,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1355,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 21,
+      "observation_to_dispatch_ms": 1.4229,
+      "observation_to_receive_ms": 47.5584,
+      "request_sequence_id": 21,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3406,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 22,
+      "observation_to_dispatch_ms": 1.3487,
+      "observation_to_receive_ms": 47.6893,
+      "request_sequence_id": 22,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9795,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 23,
+      "observation_to_dispatch_ms": 1.3674,
+      "observation_to_receive_ms": 47.3469,
+      "request_sequence_id": 23,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1507,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 24,
+      "observation_to_dispatch_ms": 1.4529,
+      "observation_to_receive_ms": 47.6036,
+      "request_sequence_id": 24,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9498,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 25,
+      "observation_to_dispatch_ms": 1.359,
+      "observation_to_receive_ms": 47.3088,
+      "request_sequence_id": 25,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0049,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 26,
+      "observation_to_dispatch_ms": 1.3789,
+      "observation_to_receive_ms": 47.3838,
+      "request_sequence_id": 26,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1711,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 27,
+      "observation_to_dispatch_ms": 1.3975,
+      "observation_to_receive_ms": 47.5686,
+      "request_sequence_id": 27,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9951,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 28,
+      "observation_to_dispatch_ms": 1.358,
+      "observation_to_receive_ms": 47.3531,
+      "request_sequence_id": 28,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5618,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 29,
+      "observation_to_dispatch_ms": 1.3686,
+      "observation_to_receive_ms": 47.9304,
+      "request_sequence_id": 29,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0918,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 30,
+      "observation_to_dispatch_ms": 1.378,
+      "observation_to_receive_ms": 48.4698,
+      "request_sequence_id": 30,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.2675,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 31,
+      "observation_to_dispatch_ms": 1.3045,
+      "observation_to_receive_ms": 48.572,
+      "request_sequence_id": 31,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9792,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 32,
+      "observation_to_dispatch_ms": 1.3766,
+      "observation_to_receive_ms": 47.3558,
+      "request_sequence_id": 32,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9899,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 33,
+      "observation_to_dispatch_ms": 1.4027,
+      "observation_to_receive_ms": 47.3926,
+      "request_sequence_id": 33,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.0124,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 34,
+      "observation_to_dispatch_ms": 1.3692,
+      "observation_to_receive_ms": 48.3816,
+      "request_sequence_id": 34,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3875,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 35,
+      "observation_to_dispatch_ms": 1.3812,
+      "observation_to_receive_ms": 47.7687,
+      "request_sequence_id": 35,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.5201,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 36,
+      "observation_to_dispatch_ms": 1.4238,
+      "observation_to_receive_ms": 45.9439,
+      "request_sequence_id": 36,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9241,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 37,
+      "observation_to_dispatch_ms": 1.3901,
+      "observation_to_receive_ms": 47.3142,
+      "request_sequence_id": 37,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.06,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 38,
+      "observation_to_dispatch_ms": 1.3671,
+      "observation_to_receive_ms": 47.4271,
+      "request_sequence_id": 38,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8977,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 39,
+      "observation_to_dispatch_ms": 1.3986,
+      "observation_to_receive_ms": 47.2963,
+      "request_sequence_id": 39,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5269,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 40,
+      "observation_to_dispatch_ms": 1.3074,
+      "observation_to_receive_ms": 47.8343,
+      "request_sequence_id": 40,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9944,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 41,
+      "observation_to_dispatch_ms": 1.3851,
+      "observation_to_receive_ms": 47.3795,
+      "request_sequence_id": 41,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.925,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 42,
+      "observation_to_dispatch_ms": 1.3312,
+      "observation_to_receive_ms": 48.2562,
+      "request_sequence_id": 42,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1555,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 43,
+      "observation_to_dispatch_ms": 1.3074,
+      "observation_to_receive_ms": 47.4629,
+      "request_sequence_id": 43,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1449,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 44,
+      "observation_to_dispatch_ms": 1.3803,
+      "observation_to_receive_ms": 47.5252,
+      "request_sequence_id": 44,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.4459,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 45,
+      "observation_to_dispatch_ms": 1.3773,
+      "observation_to_receive_ms": 48.8232,
+      "request_sequence_id": 45,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0166,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 46,
+      "observation_to_dispatch_ms": 1.3772,
+      "observation_to_receive_ms": 47.3938,
+      "request_sequence_id": 46,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 29.8234,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 47,
+      "observation_to_dispatch_ms": 1.4023,
+      "observation_to_receive_ms": 31.2257,
+      "request_sequence_id": 47,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.4298,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 48,
+      "observation_to_dispatch_ms": 1.4004,
+      "observation_to_receive_ms": 47.8302,
+      "request_sequence_id": 48,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1445,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 49,
+      "observation_to_dispatch_ms": 1.3375,
+      "observation_to_receive_ms": 47.482,
+      "request_sequence_id": 49,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9685,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 50,
+      "observation_to_dispatch_ms": 1.3272,
+      "observation_to_receive_ms": 48.2957,
+      "request_sequence_id": 50,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8273,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 51,
+      "observation_to_dispatch_ms": 1.3779,
+      "observation_to_receive_ms": 48.2052,
+      "request_sequence_id": 51,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5862,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 52,
+      "observation_to_dispatch_ms": 1.4098,
+      "observation_to_receive_ms": 47.996,
+      "request_sequence_id": 52,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5284,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 53,
+      "observation_to_dispatch_ms": 1.3733,
+      "observation_to_receive_ms": 47.9017,
+      "request_sequence_id": 53,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0325,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 54,
+      "observation_to_dispatch_ms": 1.3875,
+      "observation_to_receive_ms": 47.42,
+      "request_sequence_id": 54,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1905,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 55,
+      "observation_to_dispatch_ms": 1.3488,
+      "observation_to_receive_ms": 47.5393,
+      "request_sequence_id": 55,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 48.3171,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 56,
+      "observation_to_dispatch_ms": 1.3136,
+      "observation_to_receive_ms": 49.6307,
+      "request_sequence_id": 56,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.6179,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 57,
+      "observation_to_dispatch_ms": 1.3683,
+      "observation_to_receive_ms": 46.9862,
+      "request_sequence_id": 57,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6291,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 58,
+      "observation_to_dispatch_ms": 1.343,
+      "observation_to_receive_ms": 47.9721,
+      "request_sequence_id": 58,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.4641,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 59,
+      "observation_to_dispatch_ms": 1.3556,
+      "observation_to_receive_ms": 48.8197,
+      "request_sequence_id": 59,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9286,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 60,
+      "observation_to_dispatch_ms": 1.4141,
+      "observation_to_receive_ms": 47.3427,
+      "request_sequence_id": 60,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.169,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 61,
+      "observation_to_dispatch_ms": 1.3978,
+      "observation_to_receive_ms": 48.5668,
+      "request_sequence_id": 61,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6037,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 62,
+      "observation_to_dispatch_ms": 1.3821,
+      "observation_to_receive_ms": 47.9858,
+      "request_sequence_id": 62,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.353,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 63,
+      "observation_to_dispatch_ms": 1.3653,
+      "observation_to_receive_ms": 47.7183,
+      "request_sequence_id": 63,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.085,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 64,
+      "observation_to_dispatch_ms": 1.3285,
+      "observation_to_receive_ms": 47.4135,
+      "request_sequence_id": 64,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3945,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 65,
+      "observation_to_dispatch_ms": 1.4205,
+      "observation_to_receive_ms": 47.815,
+      "request_sequence_id": 65,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.421,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 66,
+      "observation_to_dispatch_ms": 1.3577,
+      "observation_to_receive_ms": 48.7787,
+      "request_sequence_id": 66,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9051,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 67,
+      "observation_to_dispatch_ms": 1.367,
+      "observation_to_receive_ms": 48.2721,
+      "request_sequence_id": 67,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1363,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 68,
+      "observation_to_dispatch_ms": 1.3603,
+      "observation_to_receive_ms": 47.4966,
+      "request_sequence_id": 68,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0541,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 69,
+      "observation_to_dispatch_ms": 1.3321,
+      "observation_to_receive_ms": 47.3862,
+      "request_sequence_id": 69,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9861,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 70,
+      "observation_to_dispatch_ms": 1.3495,
+      "observation_to_receive_ms": 48.3356,
+      "request_sequence_id": 70,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8644,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 71,
+      "observation_to_dispatch_ms": 1.3477,
+      "observation_to_receive_ms": 48.2121,
+      "request_sequence_id": 71,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.0488,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 72,
+      "observation_to_dispatch_ms": 1.3846,
+      "observation_to_receive_ms": 47.4334,
+      "request_sequence_id": 72,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.2972,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 73,
+      "observation_to_dispatch_ms": 1.3785,
+      "observation_to_receive_ms": 48.6757,
+      "request_sequence_id": 73,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.8278,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 74,
+      "observation_to_dispatch_ms": 1.3589,
+      "observation_to_receive_ms": 48.1867,
+      "request_sequence_id": 74,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 29.4894,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 75,
+      "observation_to_dispatch_ms": 1.3698,
+      "observation_to_receive_ms": 30.8592,
+      "request_sequence_id": 75,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.516,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 76,
+      "observation_to_dispatch_ms": 1.3167,
+      "observation_to_receive_ms": 47.8327,
+      "request_sequence_id": 76,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.555,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 77,
+      "observation_to_dispatch_ms": 1.3321,
+      "observation_to_receive_ms": 47.8871,
+      "request_sequence_id": 77,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.6877,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 78,
+      "observation_to_dispatch_ms": 1.3923,
+      "observation_to_receive_ms": 46.08,
+      "request_sequence_id": 78,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.7939,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 79,
+      "observation_to_dispatch_ms": 1.3691,
+      "observation_to_receive_ms": 49.163,
+      "request_sequence_id": 79,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1919,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 80,
+      "observation_to_dispatch_ms": 1.3487,
+      "observation_to_receive_ms": 47.5406,
+      "request_sequence_id": 80,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2049,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 81,
+      "observation_to_dispatch_ms": 1.4148,
+      "observation_to_receive_ms": 47.6197,
+      "request_sequence_id": 81,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1329,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 82,
+      "observation_to_dispatch_ms": 1.3831,
+      "observation_to_receive_ms": 47.516,
+      "request_sequence_id": 82,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.431,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 83,
+      "observation_to_dispatch_ms": 1.3572,
+      "observation_to_receive_ms": 47.7882,
+      "request_sequence_id": 83,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.3591,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 84,
+      "observation_to_dispatch_ms": 1.467,
+      "observation_to_receive_ms": 48.8261,
+      "request_sequence_id": 84,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.7909,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 85,
+      "observation_to_dispatch_ms": 1.3811,
+      "observation_to_receive_ms": 48.172,
+      "request_sequence_id": 85,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3814,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 86,
+      "observation_to_dispatch_ms": 1.3607,
+      "observation_to_receive_ms": 47.7421,
+      "request_sequence_id": 86,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.5352,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 87,
+      "observation_to_dispatch_ms": 1.328,
+      "observation_to_receive_ms": 47.8632,
+      "request_sequence_id": 87,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 47.045,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 88,
+      "observation_to_dispatch_ms": 1.4072,
+      "observation_to_receive_ms": 48.4522,
+      "request_sequence_id": 88,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3686,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 89,
+      "observation_to_dispatch_ms": 1.3527,
+      "observation_to_receive_ms": 47.7213,
+      "request_sequence_id": 89,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.3951,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 90,
+      "observation_to_dispatch_ms": 1.3962,
+      "observation_to_receive_ms": 47.7913,
+      "request_sequence_id": 90,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9209,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 91,
+      "observation_to_dispatch_ms": 1.3771,
+      "observation_to_receive_ms": 48.298,
+      "request_sequence_id": 91,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9826,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 92,
+      "observation_to_dispatch_ms": 1.3734,
+      "observation_to_receive_ms": 47.356,
+      "request_sequence_id": 92,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.6566,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 93,
+      "observation_to_dispatch_ms": 1.3462,
+      "observation_to_receive_ms": 48.0028,
+      "request_sequence_id": 93,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.1673,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 94,
+      "observation_to_dispatch_ms": 1.3617,
+      "observation_to_receive_ms": 47.529,
+      "request_sequence_id": 94,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.9322,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 95,
+      "observation_to_dispatch_ms": 1.3735,
+      "observation_to_receive_ms": 48.3057,
+      "request_sequence_id": 95,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.012,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 96,
+      "observation_to_dispatch_ms": 1.4317,
+      "observation_to_receive_ms": 47.4437,
+      "request_sequence_id": 96,
+      "source": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 33.4134,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 16,
+      "observation_to_dispatch_ms": 65.7252,
+      "observation_to_receive_ms": 99.1386,
+      "request_sequence_id": 16,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 36.7322,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 17,
+      "observation_to_dispatch_ms": 2.5432,
+      "observation_to_receive_ms": 39.2754,
+      "request_sequence_id": 17,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.2425,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 18,
+      "observation_to_dispatch_ms": 1.962,
+      "observation_to_receive_ms": 47.2045,
+      "request_sequence_id": 18,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.5195,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 19,
+      "observation_to_dispatch_ms": 1.8861,
+      "observation_to_receive_ms": 47.4056,
+      "request_sequence_id": 19,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.9814,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 20,
+      "observation_to_dispatch_ms": 1.7297,
+      "observation_to_receive_ms": 47.7111,
+      "request_sequence_id": 20,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 44.3984,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 21,
+      "observation_to_dispatch_ms": 1.6706,
+      "observation_to_receive_ms": 46.069,
+      "request_sequence_id": 21,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.8916,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 22,
+      "observation_to_dispatch_ms": 1.731,
+      "observation_to_receive_ms": 47.6226,
+      "request_sequence_id": 22,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 46.2765,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 23,
+      "observation_to_dispatch_ms": 1.8198,
+      "observation_to_receive_ms": 48.0963,
+      "request_sequence_id": 23,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    },
+    {
+      "dispatch_to_receive_ms": 45.5619,
+      "episode_id": "fabric-21001-0",
+      "observation_sequence_id": 24,
+      "observation_to_dispatch_ms": 1.6982,
+      "observation_to_receive_ms": 47.2601,
+      "request_sequence_id": 24,
+      "source": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl"
+    }
+  ],
+  "schema_version": "mc2p.d133-delivery-lead.v1",
+  "source_files": [
+    {
+      "bytes": 2400535,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/trace.jsonl",
+      "sha256": "08a780a0ec212f04a66ec50164f2febf700fed8280cdd70076edd079a10d7510"
+    },
+    {
+      "bytes": 113427,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-10/source-run/client-0/ftick-events/segment-00000000.jsonl",
+      "sha256": "9765a5b8ba4f59da3860e4606063e99d2c19d88e1ecb97259c0f550bc0c6b793"
+    },
+    {
+      "bytes": 552597,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/trace.jsonl",
+      "sha256": "c84ae6fe0d068314e50e7c235aad3d3f76f381dd56fb36b31033d6e677352971"
+    },
+    {
+      "bytes": 23653,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-11/source-run/client-0/ftick-events/segment-00000000.jsonl",
+      "sha256": "6d23907dc35336dd55e762b9514607baf8c47cb5e42d38ed7c3cb1403b909ca6"
+    },
+    {
+      "bytes": 2329687,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/trace.jsonl",
+      "sha256": "cf23e8ed833ce22f5650cd111f18a597d19d07793e70b953f8be316187f3af2c"
+    },
+    {
+      "bytes": 112405,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-8/source-run/client-0/ftick-events/segment-00000000.jsonl",
+      "sha256": "c5b1461126bd17e6c4d798416346483c507fe26a01dc43b7687593f654e11704"
+    },
+    {
+      "bytes": 2399280,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/trace.jsonl",
+      "sha256": "58ca7041cbb04696e968e62ddbece68c8211cbb5427a9c10687382f5822bb75e"
+    },
+    {
+      "bytes": 113427,
+      "path": "evidence/motion_navigation/d123-proof-and-transport-v1/d128/smoke-run-9/source-run/client-0/ftick-events/segment-00000000.jsonl",
+      "sha256": "84a15d04f0833f073d1676d107fa73ec50578b77b9f78733e10103f439d7321b"
+    },
+    {
+      "bytes": 642389,
+      "path": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl",
+      "sha256": "82cab3a30ea3f4f060eaf15ffe86d44dd723f5f9c6a74eba1fbf325f62fea4c7"
+    },
+    {
+      "bytes": 28249,
+      "path": "evidence/motion_navigation/d131-scheduled-fixed-proof-v1/fabric-smoke-v1/product-failure-run-1/ftick-events/segment-00000000.jsonl",
+      "sha256": "1b36027a33ac988b1ecef3579f27f9c5668104e4361c6581d07898512c9eebc2"
+    },
+    {
+      "bytes": 780630,
+      "path": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/client-trace.jsonl",
+      "sha256": "2f7e324daedfec147fda98219bbf9cac887421485d117e73de3a5afeea2cc4cc"
+    },
+    {
+      "bytes": 37414,
+      "path": "evidence/motion_navigation/d132-committed-route-admission-v1/fabric-smoke-v1/product-failure-run-1/ftick-events/segment-00000000.jsonl",
+      "sha256": "9524c6a9d465e2afd0f536c11d009155c232f5636f4a370e7219c21cfbd4810b"
+    }
+  ],
+  "sources": 6
+}

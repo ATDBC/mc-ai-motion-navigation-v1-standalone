@@ -201,6 +201,148 @@ class ReplayTests(unittest.TestCase):
             finally:
                 server.shutdown();server.server_close();thread.join()
 
+    def test_exploration_catalog_refresh_and_scene_endpoint(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+
+        module = self.api('server')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            extra_simulations = root / '.tmp/T286/replay'
+            store = module.Store(root, simulation_roots=(extra_simulations,))
+            server = ThreadingHTTPServer(('127.0.0.1', 0), module.handler(store))
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def get(path):
+                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=10)
+                try:
+                    connection.request('GET', path)
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+
+            catalog_url = '/api/exploration/catalog'
+            scene_url = '/api/exploration/scene'
+            try:
+                self.assertEqual(get(catalog_url), (200, {'sources': [], 'baseline': None, 'latest': None}))
+                simulations = root / 'artifacts/exploration-replay/sources'
+                simulations.mkdir(parents=True)
+                scene = dict(title='Dead end', stats=dict(arrived=True, ticks=1, distance=0.1),
+                             frames=[dict(t=1, b=[1.5, 1.6])])
+                saved = dict(id='main', label='recovered', scenes={'dead_end': scene})
+                (simulations / 'legacy-v8.json').write_text(
+                    json.dumps(dict(sources=[saved])), encoding='utf-8')
+                (simulations / 'route-reset.json').write_text(
+                    json.dumps(dict(saved, id='route-reset', label='baseline')), encoding='utf-8')
+
+                client = root / 'artifacts/fabric-deployment/current/client-0'
+                client.mkdir(parents=True)
+                (client / 'trace.jsonl').write_text('', encoding='utf-8')
+                trial = dict(scene='dead-end', outcome='arrived', distance=0.1, arrival_tick=15,
+                             exploration_start_movement_tick=14, trace_file='frames.jsonl.gz')
+                (client.parent / 'replay-label.txt').write_text('D163 配对 新版 d07fb88b', encoding='utf-8')
+                (client / 'exploration-summary.json').write_text(
+                    json.dumps(dict(trials=[trial])), encoding='utf-8')
+                self.assertEqual(len(get(catalog_url + '?refresh=1')[1]['sources']), 2)
+                (client / trial['trace_file']).touch()
+
+                status, payload = get(catalog_url + '?refresh=1')
+                self.assertEqual(status, 200)
+                self.assertEqual(payload['baseline'], 'route-reset')
+                self.assertIn(payload['latest'], {'main', 'route-reset'})
+                self.assertEqual(len(payload['sources']), 3)
+                sources = {item['id']: item for item in payload['sources']}
+                fabric_label = next(item['label'] for key, item in sources.items() if key.startswith('fabric-'))
+                self.assertEqual(fabric_label, 'Fabric 实机 · D163 配对 新版 d07fb88b')
+                (client.parent / 'replay-label.txt').write_text('D169 新版 · 跨高度三场', encoding='utf-8')
+                status, refreshed = get(catalog_url + '?refresh=1')
+                self.assertEqual(status, 200)
+                refreshed_label = next(item['label'] for item in refreshed['sources'] if item['id'].startswith('fabric-'))
+                self.assertEqual(refreshed_label, 'Fabric 实机 · D169 新版 · 跨高度三场')
+                (client.parent / 'replay-label.txt').unlink()
+                status, fallback = get(catalog_url + '?refresh=1')
+                self.assertEqual(status, 200)
+                fallback_label = next(item['label'] for item in fallback['sources'] if item['id'].startswith('fabric-'))
+                self.assertIn('dead-end', fallback_label)
+                self.assertNotIn('client-0', fallback_label)
+                self.assertEqual(sources['main']['scenes']['dead_end'],
+                                 dict(title=scene['title'], stats=scene['stats']))
+                fabric = next(item for item in sources.values() if item.get('fabric'))
+                self.assertTrue(fabric['id'].startswith('fabric-'))
+                self.assertEqual(fabric['scenes']['dead_end']['stats']['ticks'], 1)
+                self.assertEqual(get(scene_url + '?source=route-reset&scene=dead_end'), (200, scene))
+                self.assertEqual(get(scene_url + '?source=route-reset&scene=..%2F..%2Fsecret')[0], 404)
+                self.assertEqual(get(scene_url + '?source=route-reset')[0], 400)
+
+                shadow = dict(sequence=7, observation_tick=15, route=[[1.5, 2.5], [3.5, 2.5]],
+                              legs=[dict(kind='jump_gap', start=[1.5, 2.5], end=[3.5, 2.5])],
+                              route_cost_ticks=20, planning_cost_ticks=21,
+                              walk_route_cost_ticks=26, walk_planning_cost_ticks=26)
+                shadow_scene = dict(scene, frames=[dict(scene['frames'][0], route=0)],
+                                    routes=[dict(known=[[1.5, 2.5]], shadow=shadow)])
+                extra_simulations.mkdir(parents=True)
+                (extra_simulations / 'd164-t286.json').write_text(json.dumps(dict(
+                    id='d164-t286', label='D164 第 1 步', shadow_full_actions=True,
+                    scenes={'dead_end': shadow_scene},
+                )), encoding='utf-8', newline='\n')
+
+                status, payload = get(catalog_url + '?refresh=1')
+                self.assertEqual(status, 200)
+                sources = {item['id']: item for item in payload['sources']}
+                self.assertEqual(payload['latest'], 'd164-t286')
+                self.assertTrue(sources['d164-t286']['shadow_full_actions'])
+                self.assertIn('dead_end', sources['d164-t286']['scenes'])
+                self.assertNotIn('shadow_full_actions', sources['route-reset'])
+                self.assertEqual(get(scene_url + '?source=d164-t286&scene=dead_end'),
+                                 (200, shadow_scene))
+                self.assertEqual(get(scene_url + '?source=route-reset&scene=dead_end'), (200, scene))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                store.executor.shutdown(wait=True)
+
+    def test_exploration_fabric_reads_and_caches_only_requested_scene(self):
+        from unittest.mock import patch
+        import gzip
+
+        module = self.api('server')
+        converter = self.api('exploration_fabric')
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shared = root / 'shared-runs'
+            client = shared / 'run1/client-0'
+            client.mkdir(parents=True)
+            trial = dict(scene='dead-end', outcome='arrived', distance=0.2, arrival_tick=2,
+                         exploration_start_movement_tick=1, trace_file='one.jsonl.gz')
+            other = dict(trial, scene='long-wall', trace_file='two.jsonl.gz')
+            for item in (trial, other):
+                with gzip.open(client / item['trace_file'], 'wt', encoding='utf-8') as stream:
+                    stream.write('{}\n')
+            summary = client / 'exploration-summary.json'
+            summary.write_text(json.dumps(dict(trials=[trial, other])), encoding='utf-8')
+            trace = client / 'trace.jsonl'
+            trace.write_text('{}\n', encoding='utf-8')
+            store = module.Store(root, fabric_roots=(shared,))
+            try:
+                converted = dict(id='dead_end', frames=[dict(t=0), dict(t=1)])
+                with patch.object(converter, 'replay_scene', return_value=converted) as parse:
+                    source = store.exploration.catalog()['sources'][0]
+                    parse.assert_not_called()
+                    raw = store.exploration.get(source['id'], 'dead_end')
+                    self.assertEqual(json.loads(raw), converted)
+                    parse.assert_called_once_with(trial, trace, client / trial['trace_file'])
+                    self.assertEqual(store.exploration.get(source['id'], 'dead_end'), raw)
+                    self.assertEqual(parse.call_count, 1)
+                    trace.write_text('{"updated":true}\n', encoding='utf-8')
+                    self.assertEqual(store.exploration.get(source['id'], 'dead_end'), raw)
+                    self.assertEqual(parse.call_count, 2)
+            finally:
+                store.executor.shutdown(wait=True)
+
     def test_cache_fingerprint_changes_with_memory_record(self):
         module=self.api('server')
         with tempfile.TemporaryDirectory() as folder:
@@ -218,6 +360,60 @@ class ReplayTests(unittest.TestCase):
                  '2,2,3':[2,2,3,'minecraft:air']}
         self.assertEqual(module.protected_inferences(raw,current,set()),['1,2,3'])
         self.assertEqual(module.protected_inferences(raw,current,{'1,2,3'}),[])
+
+    def test_scene_maps_endpoints_serve_mountains_and_static_assets(self):
+        from http.client import HTTPConnection
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        module = self.api('server')
+        store = module.Store(HERE.parents[1])
+        server = ThreadingHTTPServer(('127.0.0.1', 0), module.handler(store))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = HTTPConnection('127.0.0.1', server.server_port, timeout=15)
+            try:
+                conn.request('GET', '/api/maps/catalog', headers={'Host': '127.0.0.1'})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 200)
+                catalog = json.loads(res.read())
+                self.assertEqual(catalog['default_scene'], 'mountain-winding-ascent')
+                self.assertEqual(catalog['groups'][0]['name'], '自然高山')
+                mountain_ids = [s['id'] for s in catalog['groups'][0]['scenes']]
+                self.assertEqual(mountain_ids, [
+                    'mountain-winding-ascent',
+                    'mountain-cliff-switchback',
+                    'mountain-snowy-ridge',
+                ])
+
+                for scene_id in (*mountain_ids, 'd169-ridge-over-start-goal', 'maze_07'):
+                    conn.request('GET', f'/api/maps/scene?scene={scene_id}', headers={'Host': '127.0.0.1'})
+                    res = conn.getresponse()
+                    self.assertEqual(res.status, 200, scene_id)
+                    payload = json.loads(res.read())
+                    self.assertEqual(payload['id'], scene_id)
+                    self.assertGreater(len(payload['tiles']), 50)
+                    self.assertLessEqual(payload['stats']['surface_blocks'], payload['stats']['total_blocks'])
+                    self.assertTrue(payload['reference_path']['reachable'], scene_id)
+                    hm = payload['heightmap']
+                    self.assertEqual(len(hm['grid']), hm['nx'] * hm['nz'])
+
+                conn.request('GET', '/api/maps/scene?scene=does-not-exist', headers={'Host': '127.0.0.1'})
+                res = conn.getresponse()
+                self.assertEqual(res.status, 404)
+                res.read()
+
+                for asset in ('/maps.html', '/maps.css', '/maps.js'):
+                    conn.request('GET', asset, headers={'Host': '127.0.0.1'})
+                    res = conn.getresponse()
+                    self.assertEqual(res.status, 200, asset)
+                    self.assertGreater(len(res.read()), 100)
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            store.executor.shutdown(wait=True)
 
 
 if __name__ == '__main__':

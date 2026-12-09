@@ -16,7 +16,6 @@ from mc2p.contracts.common import (
 )
 from mc2p.contracts.observation import Vec3V0
 from mc2p.contracts.observation_v2 import ClientSampleTimingV2
-from mc2p.skills.motion_guard import GuardReport, MAX_SUMMARY
 from mc2p.skills.navigation_evidence import EvidenceStamp
 
 
@@ -229,72 +228,6 @@ class PerceptionNeed:
                     or self.condition == "visible_track")
         if tracking and self.track_id is None:
             raise ContractViolation("tracking need requires a track id")
-
-
-@dataclass(frozen=True, slots=True)
-class MotionEvidenceReport:
-    scope_id: str
-    based_on: EvidenceStamp | None
-    guard: GuardReport
-    checked_yaw_degrees: float
-    floor: int | None
-    jump: bool
-    allowed_player_contact: str | None
-    evidence: tuple[tuple[tuple[int, int, int], EvidenceStamp], ...]
-    earliest_expiry_ns: int | None
-    summary_truncated: bool
-
-    def __post_init__(self) -> None:
-        _identifier(self.scope_id, "motion evidence scope")
-        if self.based_on is not None:
-            _stamp(self.based_on, "motion evidence basis")
-        if type(self.guard) is not GuardReport:
-            raise ContractViolation("motion evidence guard must be GuardReport")
-        require_finite(self.checked_yaw_degrees, "motion evidence checked yaw")
-        if self.floor is not None and type(self.floor) is not int:
-            raise ContractViolation("motion evidence floor must be an integer or null")
-        if type(self.jump) is not bool:
-            raise ContractViolation("motion evidence jump must be bool")
-        _optional_identifier(self.allowed_player_contact, "motion evidence allowed player contact")
-        if type(self.evidence) is not tuple:
-            raise ContractViolation("motion evidence must be an immutable tuple")
-        if len(self.guard.gaps) + len(self.evidence) > MAX_SUMMARY:
-            raise ContractViolation("motion evidence and gaps exceed the shared summary capacity")
-        blocks = []
-        for item in self.evidence:
-            if type(item) is not tuple or len(item) != 2:
-                raise ContractViolation("motion evidence entry must pair block and stamp")
-            block, item_stamp = item
-            _block(block, "motion evidence block")
-            if block is None:
-                raise ContractViolation("motion evidence block cannot be null")
-            _stamp(item_stamp, "motion evidence stamp")
-            if self.based_on is not None and (
-                    item_stamp.scope != self.based_on.scope
-                    or item_stamp.source_backend != self.based_on.source_backend):
-                raise ContractViolation("motion evidence stamp scope mismatch")
-            if self.based_on is not None and (
-                    item_stamp.sequence_id > self.based_on.sequence_id
-                    or item_stamp.request_start_ns > self.based_on.request_start_ns
-                    or item_stamp.received_at_ns > self.based_on.received_at_ns
-                    or item_stamp.client_sample.completed_at_monotonic_ns
-                    > self.based_on.client_sample.completed_at_monotonic_ns):
-                raise ContractViolation("motion evidence stamp is later than its report basis")
-            blocks.append(block)
-        if len(set(blocks)) != len(blocks):
-            raise ContractViolation("motion evidence blocks must be unique")
-        if self.based_on is None and self.evidence:
-            raise ContractViolation("unbound motion report cannot carry evidence")
-        if self.earliest_expiry_ns is not None:
-            _int64(self.earliest_expiry_ns, "motion evidence earliest expiry")
-        if type(self.summary_truncated) is not bool:
-            raise ContractViolation("motion evidence truncation must be bool")
-        if self.guard.summary_truncated and not self.summary_truncated:
-            raise ContractViolation("motion evidence cannot downplay guard summary truncation")
-
-    @property
-    def reason(self) -> str | None:
-        return self.guard.reason
 
 
 @dataclass(frozen=True, slots=True)

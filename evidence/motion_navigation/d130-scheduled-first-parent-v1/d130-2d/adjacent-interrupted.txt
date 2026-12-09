@@ -1,0 +1,2 @@
+TOOL_RUN_INTERRUPTED
+Selected historical D122/D123 adjacent command exceeded 90 seconds without output. D130-2D did not use it as behavioral evidence; targeted D130 and compile checks remain authoritative for this small harness extraction.

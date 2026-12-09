@@ -1,0 +1,24 @@
+{
+  "classification": "VALID_PRODUCT_FAILURE/formal_fabric_action_schema_not_v3",
+  "consumes_attempt": true,
+  "fabric_started": true,
+  "first_movement_trial_started": true,
+  "facts": {
+    "action_schema_requested_by_formal_backend": "mc2p.client_action.v2",
+    "d134_required_action_schema": "mc2p.client_action.v3",
+    "d134_stream_dispatches": 0,
+    "legacy_outer_requests_after_start": 8,
+    "parent_request_sequence_id": 13,
+    "parent_first_application_tick": 37,
+    "prestart_to_main_observed": true,
+    "safe_bounded_terminal": "committed_fallback_released",
+    "start_health": 20.0,
+    "final_health": 20.0,
+    "driver_source_released": true
+  },
+  "cause": "The formal --d130-scheduled-trial launcher still constructs D123FabricBehaviorBackend. Its D122 base constructor hard-codes action v2. PlayerRuntime therefore creates a ledger with action_timing_v3=false, and NavigationSession correctly withholds its scheduled stream. The trial then exercises the old per-tick committed path instead of D134.",
+  "why_release_gates_missed_it": "The real Session aggregation tests use CalculatorBackend(action_timing_v3=true). Existing formal-launch tests check source structure and the D130 runner, but no pretrial gate asserted that the concrete Fabric backend negotiated v3 or that the first committed action carried one scheduled stream.",
+  "repair_status": "OFFLINE_PASS_NOT_FABRIC_RETESTED",
+  "repair": "D122 and D123 keep action v2 by default. Only the D130/D134 formal factory requests action v3. After reset and before movement, the formal probe now requires both backend.negotiated_action_schema==v3 and runtime.input_ledger.action_timing_v3. The concrete offline capability preflight passes, and 150 affected checks pass.",
+  "next_gate": "A new authorized Fabric smoke must confirm remote v3 negotiation, one 26-command outer stream, Java application, v5 receipt, ledger consumption, and release. The historical product failure remains unchanged."
+}

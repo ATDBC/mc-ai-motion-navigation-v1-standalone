@@ -13,6 +13,7 @@ ACTION_FIELD_NUMBER = 50001
 MAX_ACTION_BYTES = 16_384
 ACTION_SCHEMA_V1 = "mc2p.client_action.v1"
 ACTION_SCHEMA_V2 = "mc2p.client_action.v2"
+ACTION_SCHEMA_V3 = "mc2p.client_action.v3"
 
 
 class ActionCapabilityUnsupported(ContractViolation):
@@ -60,7 +61,8 @@ def encode_behavior_action(action: ActionSnapshotV1, *, now_ns: int,
         raise ContractViolation("observation receive anchor is in the future")
     wire = asdict(action)
     del wire["deadline_monotonic_ns"]
-    if type(negotiated_action_schema) is not str or negotiated_action_schema not in {ACTION_SCHEMA_V1, ACTION_SCHEMA_V2}:
+    if (type(negotiated_action_schema) is not str
+            or negotiated_action_schema not in {ACTION_SCHEMA_V1, ACTION_SCHEMA_V2, ACTION_SCHEMA_V3}):
         raise ActionCapabilityUnsupported("unsupported negotiated action schema")
     if negotiated_action_schema == ACTION_SCHEMA_V1:
         if action.first_effect_window is not None or action.safe_default is not None:

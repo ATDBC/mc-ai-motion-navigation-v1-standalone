@@ -29,17 +29,20 @@ class ContractAndWireTests(unittest.TestCase):
                          json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True,
                                     separators=(",", ":")).encode())
 
-    def test_snapshot_projects_exact_window_and_default_only_with_negotiated_v2(self):
+    def test_snapshot_projects_exact_window_and_default_with_negotiated_v2_or_v3(self):
         action = ActionSnapshotV1("ep", 1, 1, 2_000_000_000,
                                   first_effect_window=MovementTickWindowV1(8, 8),
                                   safe_default=self.default(activation_tick=9))
         from mc2p.backends.client_behavior_payload import ActionCapabilityUnsupported
         with self.assertRaises(ActionCapabilityUnsupported):
             encode_behavior_action(action, now_ns=1)
-        value = json.loads(encode_behavior_action(action, now_ns=1,
-                                                   negotiated_action_schema="mc2p.client_action.v2"))
-        self.assertEqual(value["first_effect_window"], {"earliest_tick": 8, "latest_tick": 8})
-        self.assertEqual(value["safe_default"]["movement"], asdict(MovementV1(sneak=True)))
+        for schema in ("mc2p.client_action.v2", "mc2p.client_action.v3"):
+            with self.subTest(schema=schema):
+                value = json.loads(encode_behavior_action(action, now_ns=1,
+                                                         negotiated_action_schema=schema))
+                self.assertEqual(value["schema_version"], schema)
+                self.assertEqual(value["first_effect_window"], {"earliest_tick": 8, "latest_tick": 8})
+                self.assertEqual(value["safe_default"]["movement"], asdict(MovementV1(sneak=True)))
 
     def test_default_is_bounded_and_cancel_cannot_arm(self):
         from mc2p.contracts.action_v1 import SafeDefaultV1
@@ -116,8 +119,28 @@ class CalculatorTimingTests(unittest.TestCase):
             self.assertEqual(result.observation.self_state.value.movement_tick_id, tick + 3)
             self.assertEqual(backend.response_timing[-1]["waited_ticks"], 2)
             self.assertEqual([event.status.value for event in result.receipt.timing_events],
-                             ["window_pending", "default_active", "default_active", "window_applied"])
+                             ["window_pending", "default_active", "window_applied"])
             self.assertEqual(backend.timing_admissions, 2)
+
+    def test_exhausted_default_is_reported_before_same_tick_pending_activation(self):
+        backend = self.backend()
+        self.arm(backend)
+        successor = self.action(
+            26,
+            movement=MovementV1(jump=True),
+            first_effect_window=MovementTickWindowV1(35, 35),
+        )
+        result = backend.step(successor, successor.deadline_monotonic_ns)
+
+        self.assertEqual(backend.applied_commands[-1][2], MovementV1(jump=True))
+        self.assertEqual(
+            [event.status.value for event in result.receipt.timing_events[-2:]],
+            ["default_exhausted", "window_applied"],
+        )
+        self.assertEqual(
+            [event.movement_tick_id for event in result.receipt.timing_events[-2:]],
+            [35, 35],
+        )
 
     def test_missed_window_never_jumps_and_does_not_release_response_before_default_ends(self):
         backend = self.backend()

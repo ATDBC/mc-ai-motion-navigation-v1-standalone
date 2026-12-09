@@ -218,6 +218,19 @@ class RuntimeV1Tests(unittest.TestCase):
         self.assertTrue(hasattr(self.runtime, 'register_ordered_source'), 'ordered Runtime API is missing')
         return self.runtime.register_ordered_source('follow')
 
+    def test_instant_crossbow_use_receipt_is_successful_and_preserved(self):
+        from mc2p.contracts.action_v1 import UseItemV1
+
+        self.backend.receipt_overrides.update(status="executed", reason="item_used_instant")
+        operation = UseItemV1("main_hand")
+        self.runtime.submit_intent(self.intent("crossbow", operation=operation))
+        result = self.step()
+        self.assertEqual(self.backend.actions[-1].operation, operation)
+        self.assertEqual(result.backend_result.receipt.reason, "item_used_instant")
+        self.assertEqual(result.report.status, ExecutionStatusV0.RUNNING)
+        self.assertIsNone(result.report.failure)
+        self.assertIsNone(result.transport_fact)
+
     def test_runtime_owns_one_navigation_world_adapter_for_all_tasks(self):
         owner = self.runtime.navigation_observation_adapter
         self.assertIs(owner, self.runtime.navigation_observation_adapter)

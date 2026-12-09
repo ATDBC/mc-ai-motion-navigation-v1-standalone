@@ -1,0 +1,81 @@
+test_late_successor_reaches_a_safe_bounded_terminal (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_late_successor_reaches_a_safe_bounded_terminal) ... ERROR
+test_result_reports_preanchor_and_anchor_to_dispatch_host_time (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_result_reports_preanchor_and_anchor_to_dispatch_host_time) ... ERROR
+test_runner_preserves_a_typed_safe_bounded_failure (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_runner_preserves_a_typed_safe_bounded_failure) ... FAIL
+test_successor_that_never_returns_is_still_bounded_and_safe (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_successor_that_never_returns_is_still_bounded_and_safe) ... ERROR
+
+======================================================================
+ERROR: test_late_successor_reaches_a_safe_bounded_terminal (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_late_successor_reaches_a_safe_bounded_terminal)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 75, in test_late_successor_reaches_a_safe_bounded_terminal
+    result = d130.run_scheduled_trial(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 215, in run_scheduled_trial
+    result = _run_scheduled_trial_open(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 176, in _run_scheduled_trial_open
+    outcome = phases.dispatch_and_run(scheduled, admission)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 628, in dispatch_and_run
+    result = self._driver_tick(BehaviorProfileV0())
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 55, in _driver_tick
+    return super()._driver_tick(profile)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 650, in _driver_tick
+    result = self.driver.tick(profile, self.wall() + 1_000_000_000)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\mc2p\skills\navigation_session_driver.py", line 295, in tick
+    raise ContractViolation("runtime navigation driver cannot tick")
+mc2p.contracts.common.ContractViolation: runtime navigation driver cannot tick
+
+======================================================================
+ERROR: test_result_reports_preanchor_and_anchor_to_dispatch_host_time (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_result_reports_preanchor_and_anchor_to_dispatch_host_time)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 63, in test_result_reports_preanchor_and_anchor_to_dispatch_host_time
+    self.assertGreater(result.payload["host_preanchor_prepare_ns"], 0)
+                       ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyError: 'host_preanchor_prepare_ns'
+
+======================================================================
+ERROR: test_successor_that_never_returns_is_still_bounded_and_safe (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_successor_that_never_returns_is_still_bounded_and_safe)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 84, in test_successor_that_never_returns_is_still_bounded_and_safe
+    result = d130.run_scheduled_trial(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 215, in run_scheduled_trial
+    result = _run_scheduled_trial_open(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 176, in _run_scheduled_trial_open
+    outcome = phases.dispatch_and_run(scheduled, admission)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 628, in dispatch_and_run
+    result = self._driver_tick(BehaviorProfileV0())
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 55, in _driver_tick
+    return super()._driver_tick(profile)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 650, in _driver_tick
+    result = self.driver.tick(profile, self.wall() + 1_000_000_000)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\mc2p\skills\navigation_session_driver.py", line 295, in tick
+    raise ContractViolation("runtime navigation driver cannot tick")
+mc2p.contracts.common.ContractViolation: runtime navigation driver cannot tick
+
+======================================================================
+FAIL: test_runner_preserves_a_typed_safe_bounded_failure (tests.motion_nav.test_d130_component_matrix.D130ComponentMatrixTests.test_runner_preserves_a_typed_safe_bounded_failure)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d130_component_matrix.py", line 71, in test_runner_preserves_a_typed_safe_bounded_failure
+    self.assertEqual(result.status.value, "bounded_failure", result)
+AssertionError: 'invalid_harness' != 'bounded_failure'
+- invalid_harness
++ bounded_failure
+ : ScheduledTrialResult(status=<ScheduledTrialStatus.INVALID_HARNESS: 'invalid_harness'>, detail='fixture/terminal_incomplete', anchor_tick=10, scheduled_tick=13, payload={}, close_report={'closed': True})
+
+----------------------------------------------------------------------
+Ran 4 tests in 6.771s
+
+FAILED (failures=1, errors=3)

@@ -10,7 +10,8 @@ from typing import Callable
 import uuid
 
 from mc2p.backends.client_behavior_payload import (
-    encode_behavior_action, ActionCapabilityUnsupported, ACTION_SCHEMA_V1, ACTION_SCHEMA_V2,
+    encode_behavior_action, ActionCapabilityUnsupported,
+    ACTION_SCHEMA_V1, ACTION_SCHEMA_V2, ACTION_SCHEMA_V3,
 )
 from mc2p.backends.client_observation_payload import (
     ClientObservationPayloadError, decode_client_observation_payload, snapshot_v2_from_payload,
@@ -26,7 +27,7 @@ from mc2p.contracts.observation_request_v3 import (
 )
 from mc2p.contracts.action_v1 import ActionSnapshotV1
 from mc2p.contracts.action_receipt import behavior_receipt_from_mapping
-from mc2p.contracts.common import ContractViolation, require_nonnegative_int
+from mc2p.contracts.common import ContractViolation, require_finite, require_nonnegative_int
 from mc2p.contracts.report import FailureCodeV0, FailureV0
 from mc2p.contracts.reset import ResetRequestV0, ResetResultV0
 from mc2p.runtime.backend_v1 import BackendStepResultV1
@@ -45,6 +46,68 @@ _JVM_PIPELINE_COUNTERS = {
     "block_read_count", "store_record_count", "packed_block_count",
     "packed_box_count", "culled_block_count", "halo_read_count",
 }
+_JVM_PIPELINE_V2_COUNTERS = {
+    "air_candidate_count", "visible_air_count", "delta_air_count", "visibility_compute_ns",
+    "air_deferred_count", "air_preoccluded_count", "air_exact_count",
+    "air_real_surface_excluded_count", "air_precheck_build_ns", "air_precheck_query_ns",
+    "air_exact_auto_ns", "air_explicit_ns",
+    "air_a1_java_ns", "air_a1_native_ns", "air_work_ns", "air_a1_input_count",
+    "air_a1_removed_count", "air_a1_reachable_count",
+}
+_JVM_PIPELINE_V2_FLAGS = {"cache_rebuilt", "visibility_reused", "air_limit_hit", "air_first_frame_unlimited",
+                          "air_a1_reused"}
+_JVM_PIPELINE_V2_ANGLES = {
+    "skipped_yaw_min_degrees", "skipped_yaw_max_degrees",
+    "skipped_abs_yaw_min_degrees", "skipped_abs_yaw_max_degrees",
+}
+
+
+def _validate_air_budget_diagnostics(pipeline):
+    if (pipeline["air_a1_input_count"] != pipeline["air_a1_removed_count"] + pipeline["air_a1_reachable_count"]
+            or pipeline["air_a1_native_ns"] != 0
+            or pipeline["air_work_ns"] != pipeline["air_a1_java_ns"] + pipeline["air_query_ns"]):
+        raise ContractViolation("invalid A1 air-work diagnostics")
+    budget = pipeline["air_automatic_budget"]
+    deferred = pipeline["air_deferred_count"]
+    if (type(budget) is not int or budget < -1
+            or pipeline["air_limit_hit"] is not (deferred > 0)
+            or (pipeline["air_first_frame_unlimited"] and budget != -1)
+            or (budget >= 0 and pipeline["air_exact_count"] > budget)):
+        raise ContractViolation("invalid automatic air budget diagnostics")
+    if not deferred:
+        if any(pipeline[key] is not None for key in _JVM_PIPELINE_V2_ANGLES):
+            raise ContractViolation("completed air frame carries skipped angles")
+        return
+    for key in _JVM_PIPELINE_V2_ANGLES:
+        require_finite(pipeline[key], key)
+        minimum = 0 if "abs" in key else -180
+        if not minimum <= pipeline[key] <= 180:
+            raise ContractViolation("skipped air angle outside range")
+    if (pipeline["skipped_yaw_min_degrees"] > pipeline["skipped_yaw_max_degrees"]
+            or pipeline["skipped_abs_yaw_min_degrees"] > pipeline["skipped_abs_yaw_max_degrees"]):
+        raise ContractViolation("skipped air angle range regressed")
+
+
+def _validate_frame_telemetry(value):
+    keys = {"clock_id", "sample_started_at_jvm_ns", "sample_completed_at_jvm_ns",
+            "dispatch_started_at_jvm_ns", "movement_samples"}
+    if (type(value) is not dict or set(value) != keys
+            or type(value["clock_id"]) is not str or not value["clock_id"]
+            or type(value["movement_samples"]) is not list):
+        raise ContractViolation("invalid deployment frame telemetry")
+    for key in keys - {"clock_id", "movement_samples"}:
+        require_nonnegative_int(value[key], key)
+    if not (value["sample_started_at_jvm_ns"] <= value["sample_completed_at_jvm_ns"]
+            <= value["dispatch_started_at_jvm_ns"]):
+        raise ContractViolation("deployment frame telemetry clock regressed")
+    for row in value["movement_samples"]:
+        base = {"movement_tick", "sampled_at_jvm_ns", "request_sequence"}
+        if type(row) is not dict or set(row) not in (base, base | {"interval_ns", "tick_delta"}):
+            raise ContractViolation("invalid deployment movement telemetry")
+        for key in set(row) - {"request_sequence"}:
+            require_nonnegative_int(row[key], key)
+        if type(row["request_sequence"]) is not int or row["request_sequence"] < -1:
+            raise ContractViolation("invalid telemetry input request")
 
 
 class _PostReceiveDeadline(TimeoutError):
@@ -84,7 +147,10 @@ class FabricBehaviorBackendV1:
                  observation_schema_version: str = OBSERVATION_V3,
                  requested_action_schema: str = ACTION_SCHEMA_V1):
         self._observation_schema_version = validate_observation_schema(observation_schema_version)
-        if type(requested_action_schema) is not str or requested_action_schema not in {ACTION_SCHEMA_V1, ACTION_SCHEMA_V2}:
+        if (type(requested_action_schema) is not str
+                or requested_action_schema not in {
+                    ACTION_SCHEMA_V1, ACTION_SCHEMA_V2, ACTION_SCHEMA_V3,
+                }):
             raise ContractViolation("unsupported requested action schema")
         self._requested_action_schema = requested_action_schema
         self._negotiated_action_schema = None
@@ -175,10 +241,10 @@ class FabricBehaviorBackendV1:
             if self.observation_schema_version == OBSERVATION_V3:
                 session_value.update(schema_version="mc2p.deployment_session.v2",
                                      observation_schema_version=self.observation_schema_version)
-            if self._requested_action_schema == ACTION_SCHEMA_V2:
+            if self._requested_action_schema in {ACTION_SCHEMA_V2, ACTION_SCHEMA_V3}:
                 session_value.update(schema_version="mc2p.deployment_session.v3",
                                      observation_schema_version=self.observation_schema_version,
-                                     action_schema_version=ACTION_SCHEMA_V2)
+                                     action_schema_version=self._requested_action_schema)
             session = _json_bytes(session_value)
             self._token = None
             self._transport.send(session, request.deadline_monotonic_ns)
@@ -241,6 +307,9 @@ class FabricBehaviorBackendV1:
         if (self._requested_action_schema == ACTION_SCHEMA_V2
                 and receipt["schema_version"] != "mc2p.client_action_receipt.v4"):
             raise ContractViolation("client action schema confirmation missing or downgraded")
+        if (self._requested_action_schema == ACTION_SCHEMA_V3
+                and receipt["schema_version"] != "mc2p.client_action_receipt.v5"):
+            raise ContractViolation("client action stream schema confirmation missing or downgraded")
         self._validate_diagnostics(envelope["diagnostics"])
         if (receipt["generation_id"] != sequence or receipt["world_tick"] != decoded.sample_world_tick
                 or receipt["request_sequence_id"] != request_sequence
@@ -265,9 +334,12 @@ class FabricBehaviorBackendV1:
             )
         projector = snapshot_v3_from_payload if v3 else snapshot_v2_from_payload
         snapshot_started = time.perf_counter_ns()
+        # Generation/request/receipt checks above bind this synchronous END_TICK
+        # collection to the command (or initial session) sent after `started`.
+        causality = {"client_sample_after_request": True} if v3 else {}
         observation = projector(decoded, episode_id=episode, request_sequence_id=request_sequence,
             request_started_at_monotonic_ns=started, received_at_monotonic_ns=received,
-            controller_clock_id=self._controller_clock_id, source_backend="fabric")
+            controller_clock_id=self._controller_clock_id, source_backend="fabric", **causality)
         snapshot_finished = time.perf_counter_ns()
         if self._clock_ns() >= deadline_ns:
             raise _PostReceiveDeadline(
@@ -275,7 +347,13 @@ class FabricBehaviorBackendV1:
             )
         self._diagnostics, self._receipt = envelope["diagnostics"], receipt
         self._last_observation_timing = {
+            "clock_id": "python-perf_counter_ns",
             "transport_payload_bytes": len(frame),
+            "json_decode_started_at_perf_counter_ns": json_started,
+            "json_decode_completed_at_perf_counter_ns": json_finished,
+            "typed_decode_started_at_perf_counter_ns": typed_started,
+            "typed_decode_completed_at_perf_counter_ns": typed_finished,
+            "snapshot_completed_at_perf_counter_ns": snapshot_finished,
             "json_decode_ns": max(0, json_finished - json_started),
             "typed_decode_ns": max(0, typed_finished - typed_started),
             "snapshot_build_ns": max(0, snapshot_finished - snapshot_started),
@@ -297,13 +375,22 @@ class FabricBehaviorBackendV1:
                 raise ContractViolation("non-boolean deployment flag")
         if schema == "mc2p.deployment_diagnostics.v2":
             pipeline = value["observation_pipeline"]
+            v2 = type(pipeline) is dict and pipeline.get("schema_version") == "mc2p.jvm-observation-pipeline.v2"
+            counters = _JVM_PIPELINE_COUNTERS | (_JVM_PIPELINE_V2_COUNTERS if v2 else set())
+            flags = _JVM_PIPELINE_V2_FLAGS if v2 else {"cache_rebuilt"}
+            budget_fields = _JVM_PIPELINE_V2_ANGLES | {"air_automatic_budget"} if v2 else set()
+            optional = {"frame_telemetry"} & pipeline.keys() if v2 else set()
             if (type(pipeline) is not dict
-                    or set(pipeline) != _JVM_PIPELINE_COUNTERS | {"schema_version", "cache_rebuilt"}
-                    or pipeline["schema_version"] != "mc2p.jvm-observation-pipeline.v1"
-                    or type(pipeline["cache_rebuilt"]) is not bool):
+                    or set(pipeline) != counters | flags | budget_fields | {"schema_version"} | optional
+                    or pipeline["schema_version"] not in {"mc2p.jvm-observation-pipeline.v1", "mc2p.jvm-observation-pipeline.v2"}
+                    or any(type(pipeline[key]) is not bool for key in flags)):
                 raise ContractViolation("invalid JVM observation diagnostics")
-            for key in _JVM_PIPELINE_COUNTERS:
+            for key in counters:
                 require_nonnegative_int(pipeline[key], key)
+            if v2:
+                _validate_air_budget_diagnostics(pipeline)
+            if optional:
+                _validate_frame_telemetry(pipeline["frame_telemetry"])
         if (value["window_recorded"] is not True or value["has_integrated_server"]
                 or value["window_visible_at_creation"] or value["window_visible"]
                 or any(value[name] != 0 for name in ("framebuffer_capture_attempts", "image_encode_attempts",
@@ -320,7 +407,9 @@ class FabricBehaviorBackendV1:
         request = resolve_observation_request(self.observation_schema_version, observation_request)
         if (type(action) is ActionSnapshotV1
                 and (action.first_effect_window is not None or action.safe_default is not None)
-                and self._negotiated_action_schema != ACTION_SCHEMA_V2):
+                and self._negotiated_action_schema not in {
+                    ACTION_SCHEMA_V2, ACTION_SCHEMA_V3,
+                }):
             raise ActionCapabilityUnsupported("client action timing v2 was not negotiated")
         if (type(action) is not ActionSnapshotV1 or self._observation is None
                 or action.episode_id != self._episode or action.observation_sequence_id != self._sequence
@@ -343,7 +432,9 @@ class FabricBehaviorBackendV1:
                     raise ContractViolation("deployment step exceeds size bound")
             try:
                 outbound_started = True
+                send_started_ns = time.perf_counter_ns()
                 self._transport.send(payload, limit)
+                send_completed_ns = time.perf_counter_ns()
                 outbound_completed = True
             except (TimeoutError, OSError, EOFError, RuntimeError) as error:
                 raise self._typed_transport_failure(
@@ -353,7 +444,7 @@ class FabricBehaviorBackendV1:
             try:
                 observation, receipt = self._read_sample(
                     self._episode, self._sequence + 1,
-                    action.request_sequence_id, started, limit, request,
+                    action.request_sequence_id, started, deadline_monotonic_ns, request,
                 )
             except _PostReceiveDeadline:
                 raise
@@ -363,6 +454,13 @@ class FabricBehaviorBackendV1:
                     outbound_completed=outbound_completed,
                 ) from error
             self._sequence += 1
+            self._last_observation_timing.update(
+                action_request_sequence=action.request_sequence_id,
+                action_basis_observation_sequence=action.observation_sequence_id,
+                action_send_started_at_perf_counter_ns=send_started_ns,
+                action_send_completed_at_perf_counter_ns=send_completed_ns,
+                action_send_ns=max(0, send_completed_ns - send_started_ns),
+            )
             self._last_request = action.request_sequence_id
             self._observation = observation
             return BackendStepResultV1(observation, 0.0, False, False, receipt)

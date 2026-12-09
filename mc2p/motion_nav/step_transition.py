@@ -1,7 +1,7 @@
 """Observed-state walking transition between adjacent support surfaces."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 import json
 import math
@@ -10,12 +10,14 @@ import time
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation, require_identifier
+from mc2p.motion_nav.block_motion_traits import ORDINARY_GROUND_MODEL_ID, default_block_motion_catalog
 from mc2p.motion_nav.geometry import QueryStatus, query_support, sweep
 from mc2p.motion_nav.ground_motion import GroundControl, control_world_direction
 from mc2p.motion_nav.environment_identity import MotionEnvironmentIdentity
 from mc2p.motion_nav.movement_transition import MovementTransition, ResourceChange
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
-from mc2p.motion_nav.support_surfaces import SupportSurface, SurfaceNodeId
+from mc2p.motion_nav.support_surfaces import SupportSurface, SurfaceNodeId, surface_for_body
+from mc2p.motion_nav.thin_snow import thin_snow_foundations_along, thin_snow_ground_view
 from mc2p.motion_nav.world_model import Aabb, BlockPos, WorldView
 
 
@@ -147,10 +149,11 @@ def _surface_body(surface: SupportSurface) -> Aabb:
 
 
 def query_step(world: WorldView, start: SupportSurface, end: SupportSurface,
-               profile: StepProfile) -> StepQuery:
+               profile: StepProfile, *, allow_thin_snow: bool = False) -> StepQuery:
     """Check a walking step using the same clearance and support queries as motion."""
     if (type(world) is not WorldView or type(start) is not SupportSurface
-            or type(end) is not SupportSurface or type(profile) is not StepProfile):
+            or type(end) is not SupportSurface or type(profile) is not StepProfile
+            or type(allow_thin_snow) is not bool):
         raise ContractViolation("Step query requires world, surfaces and profile")
     dx = end.node_id.column_x - start.node_id.column_x
     dz = end.node_id.column_z - start.node_id.column_z
@@ -174,6 +177,28 @@ def query_step(world: WorldView, start: SupportSurface, end: SupportSurface,
             tuple(sorted(base_dependencies)), (), "step_height_outside_profile",
         )
 
+    use_snow_foundation = allow_thin_snow and direction == "up"
+    allows_support = None
+    if use_snow_foundation:
+        catalog = default_block_motion_catalog()
+
+        def allows_support(block):
+            return catalog.allows_support(block, ORDINARY_GROUND_MODEL_ID)
+
+    result = _step_geometry(world, start, end, direction, delta_y, allows_support)
+    if not use_snow_foundation or result.status is not QueryStatus.NEEDS_INFORMATION:
+        return result
+    foundations = thin_snow_foundations_along(world, start.position, end.position)
+    if not foundations:
+        return result
+    projected = thin_snow_ground_view(world, foundations)
+    result = _step_geometry(projected, start, end, direction, delta_y, allows_support)
+    dependencies = set(result.dependencies)
+    dependencies.update(source.snow_cell for source in foundations if source.floor_cell in dependencies)
+    return replace(result, dependencies=tuple(sorted(dependencies)))
+
+
+def _step_geometry(world, start, end, direction, delta_y, allows_support) -> StepQuery:
     body = _surface_body(start)
     horizontal = (end.position[0] - start.position[0], 0.0,
                   end.position[2] - start.position[2])
@@ -181,7 +206,7 @@ def query_step(world: WorldView, start: SupportSurface, end: SupportSurface,
         horizontal, (0.0, delta_y, 0.0),
     )
     status = QueryStatus.FEASIBLE
-    dependencies = set(base_dependencies)
+    dependencies = set(start.dependencies) | set(end.dependencies)
     missing: set[BlockPos] = set()
     for move in moves:
         result = sweep(body, move, world)
@@ -189,7 +214,7 @@ def query_step(world: WorldView, start: SupportSurface, end: SupportSurface,
         missing.update(result.missing_cells)
         status = _merge_status(status, result.status)
         body = body.moved(*move)
-    support = query_support(body, world)
+    support = query_support(body, world, allows_support=allows_support)
     dependencies.update(support.dependencies)
     missing.update(support.missing_cells)
     status = _merge_status(status, support.status)
@@ -239,10 +264,11 @@ class StepController:
         StepState.BLOCKED,
     }
 
-    def __init__(self, profile: StepProfile) -> None:
-        if type(profile) is not StepProfile:
-            raise ContractViolation("Step controller requires a Step profile")
+    def __init__(self, profile: StepProfile, *, allow_thin_snow: bool = False) -> None:
+        if type(profile) is not StepProfile or type(allow_thin_snow) is not bool:
+            raise ContractViolation("Step controller requires a typed Step profile and terrain policy")
         self.profile = profile
+        self._allow_thin_snow = allow_thin_snow
         self.state = StepState.IDLE
         self._start: SupportSurface | None = None
         self._end: SupportSurface | None = None
@@ -286,16 +312,21 @@ class StepController:
     def _target_reached(self, frame: NavigationFrame) -> bool:
         assert self._end is not None
         x, y, z = self._end.position
-        return (
-            frame.body.is_on_ground
-            and math.hypot(frame.body.position[0] - x,
-                           frame.body.position[2] - z)
-            <= self.profile.target_horizontal_radius_blocks
-            and abs(frame.body.position[1] - y)
-            <= self.profile.target_level_tolerance_blocks
-            and query_support(frame.body.body_box, frame.world).status
-            is QueryStatus.FEASIBLE
-        )
+        if (not frame.body.is_on_ground
+                or math.hypot(frame.body.position[0] - x, frame.body.position[2] - z)
+                > self.profile.target_horizontal_radius_blocks):
+            return False
+        if (abs(frame.body.position[1] - y) <= self.profile.target_level_tolerance_blocks
+                and query_support(frame.body.body_box, frame.world).status is QueryStatus.FEASIBLE):
+            return True
+        return self._observes_thin_snow_surface(frame, self._end)
+
+    def _observes_thin_snow_surface(self, frame: NavigationFrame, surface: SupportSurface) -> bool:
+        if (not self._allow_thin_snow or not surface.thin_snow_foundations
+                or self._end.position[1] <= self._start.position[1] + _EPSILON):
+            return False
+        node, missing = surface_for_body(frame.world, frame.body, allow_thin_snow=True)
+        return node == surface.node_id and not missing
 
     def _movement(self, frame: NavigationFrame) -> MovementV1:
         assert self._end is not None
@@ -322,9 +353,10 @@ class StepController:
         region = self._start.region
         x, y, z = frame.body.position
         return (
-            abs(y - self._start.position[1]) <= .1
-            and region.min_x - _EPSILON <= x <= region.max_x + _EPSILON
+            region.min_x - _EPSILON <= x <= region.max_x + _EPSILON
             and region.min_z - _EPSILON <= z <= region.max_z + _EPSILON
+            and (abs(y - self._start.position[1]) <= .1
+                 or self._observes_thin_snow_surface(frame, self._start))
         )
 
     def _apply_geometry_result(self, geometry: StepQuery, started: int) -> StepDecision | None:
@@ -372,13 +404,15 @@ class StepController:
         if (self.state in {StepState.MOVING, StepState.VERIFY_LANDING}
                 and set(frame.changed_cells).intersection(self._dependencies)):
             geometry_decision = self._apply_geometry_result(
-                query_step(frame.world, self._start, self._end, self.profile), started,
+                query_step(frame.world, self._start, self._end, self.profile,
+                           allow_thin_snow=self._allow_thin_snow), started,
             )
             if geometry_decision is not None:
                 return geometry_decision
 
         if self.state is StepState.PREPARE:
-            geometry = query_step(frame.world, self._start, self._end, self.profile)
+            geometry = query_step(frame.world, self._start, self._end, self.profile,
+                                  allow_thin_snow=self._allow_thin_snow)
             geometry_decision = self._apply_geometry_result(geometry, started)
             if geometry_decision is not None:
                 return geometry_decision

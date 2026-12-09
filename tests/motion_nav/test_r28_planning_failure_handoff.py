@@ -39,11 +39,14 @@ class _FailReplacementWorker(InlinePlannerWorker):
                 return None
             if not self.grounded and self.context.backend.state.on_ground:
                 return None
-            if self.before_delivery is not None:
+            final_delivery = (self.information
+                              or self.context.session._planning_coordinator._planning_scope_expanded)
+            if final_delivery and self.before_delivery is not None:
                 self.before_delivery(self.context)
             result = super().poll_latest()
-            self.failure_at = self.context.tick
-            self.failure_observation = self.context.session._frame.body.sequence_id
+            if final_delivery:
+                self.failure_at = self.context.tick
+                self.failure_observation = self.context.session._frame.body.sequence_id
             if self.information:
                 blocker = PlanningBlocker((20, 69, 9), PlanningBlockerKind.CLEARANCE,
                                           "test-unavailable", PlanningFrontierKind.SEARCH_EDGE,
@@ -97,9 +100,13 @@ class PlanningFailureHandoffFormalTests(unittest.TestCase):
                 if followup is not None:
                     followup(context, seen[-1][1])
 
-        case = replace(_gap_case(), events=[Event("replacement", lambda c: c.tick >= 8, revise)],
+        case = replace(_gap_case(), events=[Event("replacement", lambda c: c.tick >= 8
+                                                  and not c.backend.state.on_ground, revise)],
                        max_ticks=160, expect="failed")
-        result = run(case, planner_factory=lambda: worker, control_step=inspect)
+        # Keep exercising a planning failure delivered while the incumbent is
+        # airborne; ordinary revisions now defer planning until landing.
+        with patch.object(NavigationSession, "_strict_action_owns_landing", return_value=False):
+            result = run(case, planner_factory=lambda: worker, control_step=inspect)
         self.assertEqual(len(seen), 1, "failure must occur while incumbent is airborne")
         self.assertFalse(result.violations, result.violations)
         self.assertTrue(result.trace[-1]["on_ground"])
@@ -356,7 +363,9 @@ class PlanningFailureHandoffFormalTests(unittest.TestCase):
         self.assertEqual(len(publications), 1)
         self.assertIsNotNone(publications[0])
         self.assertTrue(terminals)
-        self.assertIn(worker.failure_observation, terminals)
+        # D138: the final failure arrives after one expanded-scope replan, so it
+        # may follow the old route's terminal observation, but never precede it.
+        self.assertGreaterEqual(worker.failure_observation, min(terminals))
         self.assertEqual(result.recovery_failures, 0)
 
 

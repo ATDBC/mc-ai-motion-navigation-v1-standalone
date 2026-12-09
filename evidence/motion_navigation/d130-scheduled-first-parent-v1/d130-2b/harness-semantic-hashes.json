@@ -1,0 +1,14 @@
+{
+  "schema_version": "mc2p.d130-harness-semantic-hashes.v1",
+  "normalization": "CRLF_TO_LF",
+  "files": {
+    "AGENTS.md": "8f6f0af2bd7adf0e9fcc214052a085cd33d4a07d4122d1aa3958cf48e457ed33",
+    "config/motion-navigation/standalone-export-v1.json": "e0a95bac1f9bf1bc5dd7e78a7bc0b96fe948cbdc43f12b58d8da64da9526bd74",
+    "docs/motion_navigation/acceptance/d130-scheduled-first-parent.md": "9dce1d9aee13a6f5545b9ed43656c080df8645add06f0c44723eb5e3720220f2",
+    "docs/motion_navigation/stages/d130-scheduled-first-parent-plan.md": "6825cc1664187fc5252c8947799ad576a753943f43f1b0a0c1993ed1e6b79a8f",
+    "scripts/d123_fabric_transport.py": "2b704a95606f293e04881498ea67094540140e5972fec0ce2856d69eadd6675a",
+    "scripts/d130_scheduled_trial.py": "4f43c456e8b9fab7cab935a48c7eddaf196b9cc0f43c8245b53634e9d45cbd1d",
+    "tests/motion_nav/test_d130_scheduled_start.py": "4afa084b169a93e970c2a33affa6986f904f2fc1f6608e9847af90d3f78cd44b",
+    "tests/motion_nav/test_d130_shared_trial_runner.py": "a7df659d526f4d3a4a814687d15ba5610194b3b91fe884284693c60b959d402d"
+  }
+}

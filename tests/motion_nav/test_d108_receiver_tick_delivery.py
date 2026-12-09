@@ -6,6 +6,8 @@ never waits for a receiver cycle before advancing a movement tick.
 """
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import inspect
 import json
@@ -40,6 +42,8 @@ from tests.motion_nav.test_runtime_navigation_verified_handoff import (
     _GapRuntimeBackend,
 )
 from tests.test_player_runtime import _RecordingTrace
+from tests.sim.backend import Scene
+from tests.sim.runner import seed_memory
 from scripts.b10_gap_solver_runtime import (
     _B10EvidenceBuffer,
     _B10_STREAM_SPECS,
@@ -127,7 +131,7 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
     def setUp(self) -> None:
         _TickScheduledWorker.instances.clear()
 
-    def _fixture(self):
+    def _fixture(self, *, known_scene=None):
         clock = [100_000_000]
         backend = _GapRuntimeBackend(clock)
         runtime = PlayerRuntimeV1(backend, _RecordingTrace(), lambda: clock[0])
@@ -135,21 +139,21 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
             "reset-d108", "episode-verified-runtime", "test", 1,
             10_000_000_000,
         )).succeeded)
-        profiles = NavigationSessionProfiles(
-            replace(
+        if known_scene is not None:
+            seed_memory(runtime, known_scene)
+        profiles = NavigationSessionProfiles(replace(
                 ordinary_profile(),
                 support_materials=frozenset({"minecraft:grass_block"}),
-            ),
-            jump_profile(),
-            step_profile(),
-            air=(air_profile(MovementMode.JUMP_GAP),),
-        )
+            ), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         session = _AnchorInjectionSession(
             "d108-receiver-session", profiles,
             planner_worker=_InlinePlanner(), clock_ns=lambda: clock[0],
         )
         driver = RuntimeNavigationDriver(runtime, session, clock_ns=lambda: clock[0])
-        driver.start("d108-receiver-goal", 1, _goal((.5, 64.0, 2.5)), clock[0])
+        # D139/T30 starts the worker with planning, before the first tick.
+        with patch("mc2p.motion_nav.navigation_session.MotionSolverWorker",
+                   _TickScheduledWorker):
+            driver.start("d108-receiver-goal", 1, _goal((.5, 64.0, 2.5)), clock[0])
         self.addCleanup(runtime.close)
         self.addCleanup(session.close)
         return clock, backend, runtime, session, driver
@@ -223,6 +227,7 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
             "delay": delay_ticks,
             "operations": tuple(operation for operation, _ in operations),
             "movement_tick": backend.movement_tick,
+            "ticks_since_solve_anchor": backend.movement_tick - worker.jobs[0].anchor.movement_tick_id,
             "barriers": publication_barriers,
             "admissions": admissions,
         }
@@ -239,13 +244,14 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
             MotionJobOperation.REVALIDATE in result["operations"]
             for result in results
         ))
+        self.assertEqual(tuple(result["movement_tick"] for result in results), (3, 6, 8))
         self.assertEqual(
-            tuple((result["operations"], result["movement_tick"], result["barriers"])
+            tuple((result["operations"], result["ticks_since_solve_anchor"], result["barriers"])
                   for result in results),
             (
-                ((MotionJobOperation.SOLVE,), 4, 1),
+                ((MotionJobOperation.SOLVE,), 2, 1),
+                ((MotionJobOperation.SOLVE, MotionJobOperation.REVALIDATE), 5, 2),
                 ((MotionJobOperation.SOLVE, MotionJobOperation.REVALIDATE), 7, 2),
-                ((MotionJobOperation.SOLVE, MotionJobOperation.REVALIDATE), 9, 2),
             ),
         )
         self.assertEqual(results[0]["admissions"], (
@@ -554,7 +560,13 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
         self.assertEqual(session._motion_result_inbox.drain_receiver_diagnostics(), ())
 
     def test_old_generation_result_is_not_installed_after_goal_revision(self) -> None:
-        clock, backend, runtime, session, driver = self._fixture()
+        # This no-route case exhausts the expanded two-support map. Later
+        # observations remove the landing normally to invalidate the old job.
+        known_scene = Scene(
+            {(0, 63, 0): "minecraft:grass_block", (0, 63, 2): "minecraft:grass_block"},
+            ((-12, 12), (56, 74), (-12, 14)),
+        )
+        clock, backend, runtime, session, driver = self._fixture(known_scene=known_scene)
         barriers = 0
         wait_gate = _ReceiverWaitGate()
         with patch("mc2p.motion_nav.navigation_session.MotionSolverWorker",
@@ -583,7 +595,7 @@ class D108ReceiverTickDeliveryTests(unittest.TestCase):
             self.assertGreater(session.current_computation_scope.generation, old_generation)
             wait_gate.deliver(worker, session._motion_result_inbox, old_job)
             barriers += 1
-            for _ in range(4):
+            for _ in range(20):
                 step = driver.tick(BehaviorProfileV0(), clock[0] + 500_000_000)
                 self.assertIsNone(step.report.failure)
                 if session.report.terminal:

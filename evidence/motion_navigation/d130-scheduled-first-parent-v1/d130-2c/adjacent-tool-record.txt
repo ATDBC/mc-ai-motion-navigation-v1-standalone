@@ -1,0 +1,28 @@
+test_complete_neutral_ledger_is_accepted_at_s_minus_one (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_complete_neutral_ledger_is_accepted_at_s_minus_one) ... ok
+test_hand_editing_only_the_proof_tick_is_rejected (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_hand_editing_only_the_proof_tick_is_rejected) ... ok
+test_incomplete_or_changed_prelude_is_rejected (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_incomplete_or_changed_prelude_is_rejected) ... ok
+test_route_admission_accepts_unchanged_versions_and_rejects_no_owner (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_route_admission_accepts_unchanged_versions_and_rejects_no_owner) ... ok
+test_route_admission_rejects_incomplete_dependency_history (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_route_admission_rejects_incomplete_dependency_history) ... ok
+test_route_admission_rejects_versioned_dependency_change (tests.motion_nav.test_d130_scheduled_start.ScheduledStartAdmissionTests.test_route_admission_rejects_versioned_dependency_change) ... ok
+test_solver_exposes_a_dedicated_scheduled_start_entry (tests.motion_nav.test_d130_scheduled_start.ScheduledStartApiTests.test_solver_exposes_a_dedicated_scheduled_start_entry) ... ok
+test_four_directions_keep_every_neutral_prelude_tick (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_four_directions_keep_every_neutral_prelude_tick) ... ok
+test_k_zero_is_exactly_the_existing_solver_result (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_k_zero_is_exactly_the_existing_solver_result) ... ok
+test_scheduled_parent_can_bind_an_exact_fixed_successor (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_scheduled_parent_can_bind_an_exact_fixed_successor) ... ok
+test_too_long_or_non_exact_schedule_is_typed_invalid_input (tests.motion_nav.test_d130_scheduled_start.ScheduledStartProofTests.test_too_long_or_non_exact_schedule_is_typed_invalid_input) ... ok
+test_controlled_drop_still_rejects_missing_stale_far_or_upper_only_evidence (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_controlled_drop_still_rejects_missing_stale_far_or_upper_only_evidence) ... ok
+test_every_physical_semantic_change_rejects_the_prepared_entry (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_every_physical_semantic_change_rejects_the_prepared_entry) ... ok
+test_history_incomplete_is_not_treated_as_unchanged (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_history_incomplete_is_not_treated_as_unchanged) ... ok
+test_missing_live_owner_cannot_fall_back_to_equal_facts (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_missing_live_owner_cannot_fall_back_to_equal_facts) ... ok
+test_stamp_only_refresh_uses_semantic_versions_and_stays_ready (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_stamp_only_refresh_uses_semantic_versions_and_stays_ready) ... ok
+test_visual_air_metadata_refresh_is_not_a_physical_change (tests.motion_nav.test_d116_semantic_dependency_handoff.SemanticDependencyHandoffTests.test_visual_air_metadata_refresh_is_not_a_physical_change) ... ok
+D123HarnessTests (unittest.loader._FailedTest.D123HarnessTests) ... ERROR
+
+======================================================================
+ERROR: D123HarnessTests (unittest.loader._FailedTest.D123HarnessTests)
+----------------------------------------------------------------------
+AttributeError: module 'tests.motion_nav.test_d123_fabric_transport' has no attribute 'D123HarnessTests'
+
+----------------------------------------------------------------------
+Ran 18 tests in 16.291s
+
+FAILED (errors=1)

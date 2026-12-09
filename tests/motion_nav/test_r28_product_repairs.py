@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """Product behaviour through Runtime, plus the shared goal geometry boundary."""
 from dataclasses import replace
 import unittest
@@ -21,7 +23,7 @@ class GoalRegionTests(unittest.TestCase):
         from tests.motion_nav.test_navigation_session import _known_world
         world = _known_world({(x, 0, z): BlockGeometry.full_cube("minecraft:stone")
                               for x in range(3) for z in range(2)})
-        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), ordinary_profile(), step_profile())
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         nodes = sorted(graph.nodes, key=lambda node: node.position[0])
         goal = GoalState(Aabb(1.72, .99, .52, 1.92, 1.01, .72), GoalSupport.SOLID,
                          frozenset({MovementMode.WALK}), frozenset({"standing"}), .6)
@@ -85,7 +87,7 @@ class GoalRegionTests(unittest.TestCase):
         from tests.motion_nav.test_navigation_session import _known_world
         world = _known_world({(0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
                               (1, 0, 0): BlockGeometry.full_cube("minecraft:stone")})
-        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), ordinary_profile(), step_profile())
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         nodes = sorted(graph.nodes, key=lambda node: node.position[0])
         goal = GoalState(Aabb(1.72, .99, .4, 1.92, 1.01, .6), GoalSupport.SOLID,
                          frozenset({MovementMode.WALK}), frozenset({"standing"}), .6)

@@ -87,6 +87,41 @@ class TaskRiskLedgerTests(unittest.TestCase):
             RiskReservationStatus.RESERVED,
         )
 
+    def test_zero_damage_settlement_restores_unused_allowance(self):
+        ledger = TaskRiskLedger("task", TaskDamageBudget("two", 2))
+        ledger.reserve("cancelled-drop", 2, policy_revision=0)
+        ledger.observe_health("cancelled-drop", observation_sequence=1,
+                              health_points=20, on_ground=True)
+        ledger.mark_submitted("cancelled-drop", 1)
+        ledger.commit("cancelled-drop", RiskCommitEvidence(
+            RiskCommitKind.APPLIED_COMMAND, control_sequence=1,
+            movement_tick_id=1,
+        ))
+        self.assertEqual(ledger.committed_points, 2)
+        self.assertEqual(ledger.available_points, 0)
+        self.assertTrue(ledger.close_health_window("cancelled-drop", on_ground=True))
+        self.assertEqual(ledger.action("cancelled-drop").observed_damage_points, 0)
+        self.assertEqual(ledger.committed_points, 0)
+        self.assertEqual(ledger.available_points, 2)
+        self.assertIs(ledger.reserve("replacement-drop", 2, policy_revision=0).status,
+                      RiskReservationStatus.RESERVED)
+
+    def test_partial_damage_settlement_charges_actual_loss_once(self):
+        ledger = TaskRiskLedger("task", TaskDamageBudget("four", 4))
+        ledger.reserve("drop", 2, policy_revision=0)
+        ledger.commit("drop", RiskCommitEvidence(
+            RiskCommitKind.OBSERVED_DEPARTURE, observation_sequence=1,
+        ))
+        self.assertEqual(ledger.committed_points, 2)
+        self.assertFalse(ledger.settle("drop", observed_damage_points=1))
+        self.assertEqual(ledger.committed_points, 1)
+        self.assertEqual(ledger.available_points, 3)
+        self.assertFalse(ledger.settle("drop", observed_damage_points=1))
+        self.assertEqual(ledger.committed_points, 1)
+        self.assertEqual(ledger.available_points, 3)
+        self.assertIs(ledger.reserve("replacement-drop", 3, policy_revision=0).status,
+                      RiskReservationStatus.RESERVED)
+
     def test_budget_reduction_keeps_old_commit_and_rejects_new_risk(self):
         ledger = TaskRiskLedger("task", TaskDamageBudget("two", 2))
         ledger.reserve("drop-a", 2, policy_revision=0)
@@ -114,7 +149,7 @@ class TaskRiskLedgerTests(unittest.TestCase):
         self.assertTrue(ledger.commit("drop-a", evidence))
         self.assertFalse(ledger.commit("drop-a", evidence))
         self.assertTrue(ledger.settle("drop-a", observed_damage_points=3))
-        self.assertEqual(ledger.committed_points, 2)
+        self.assertEqual(ledger.committed_points, 3)
 
     def test_fixed_capacity_refuses_new_reservation_without_forgetting_hold(self):
         ledger = TaskRiskLedger("task", TaskDamageBudget("many", 100))

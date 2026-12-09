@@ -1,0 +1,9 @@
+{
+  "absolute_drift_ratio": 0.2814976721910048,
+  "classification": "INVALID_PERFORMANCE_RUN/calibration_drift",
+  "maximum_allowed_ratio": 0.2,
+  "product_conclusion": null,
+  "schema": "mc2p.d130-invalid-performance-run.v1",
+  "source": "windows-timing-100.json",
+  "used_for_k": false
+}

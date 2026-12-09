@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import unittest
+from dataclasses import replace
 
 from mc2p.motion_nav.bridge_planner import (
     BridgePlacementPolicy,
@@ -60,6 +63,11 @@ def bridge_world(*, gap=(1, 2, 3), unknown=(), detour=False):
             else:
                 blocks[(x, 64, z)] = BlockGeometry.full_cube("minecraft:stone")
                 blocks[(x, 65, z)] = BlockGeometry.full_cube("minecraft:stone")
+    # These bridge tests start with a complete corridor map. A denied
+    # interaction can exhaust the expanded planning scope without sensing.
+    air.update((x, y, z)
+               for x in range(-9, 14) for y in range(58, 71) for z in range(-9, 10)
+               if (x, y, z) not in blocks)
     for position in unknown:
         air.discard(position)
         blocks.pop(position, None)
@@ -109,11 +117,12 @@ class BridgePlanningTests(unittest.TestCase):
         clock = [1_000_000_000]
         initial = NavigationFrame(SESSION, self._body(.5), world.view(), 'fixture')
         session = NavigationSession('bridge-work-identity',
-            NavigationSessionProfiles(ordinary_profile(), jump_profile(), step_profile()),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=planner, bridge_policy=BridgePlacementPolicy(maximum_blocks=3),
             clock_ns=lambda: clock[0])
         self.addCleanup(session.close)
-        session.start(request(), initial)
+        corridor_request = replace(request(), scope_columns=(-1, 5, -1, 1))
+        session.start(corridor_request, initial)
         owner = session._planning_coordinator
         basis, window, attempt = owner.calculation_basis, owner.work_window, owner.attempt_id
         chain = owner._local_attempts
@@ -228,9 +237,7 @@ class BridgePlanningTests(unittest.TestCase):
         world = bridge_world()
         body = self._body(0.5)
         frame = NavigationFrame(SESSION, body, world.view(), "fixture")
-        profiles = NavigationSessionProfiles(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        profiles = NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         session = NavigationSession(
             "bridge-enabled-session",
             profiles,
@@ -274,9 +281,7 @@ class BridgePlanningTests(unittest.TestCase):
         frame = NavigationFrame(SESSION, self._body(0.5), world.view(), "fixture")
         session = NavigationSession(
             "bridge-approach-session",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             bridge_policy=BridgePlacementPolicy(maximum_blocks=3),
             clock_ns=lambda: 1,
@@ -314,15 +319,16 @@ class BridgePlanningTests(unittest.TestCase):
             NavigationSessionState.REQUIRES_INTERACTION,
         )
         self.assertEqual(session.report.reason, "interaction_work_position_reached")
+        self.assertEqual(session._request.goal, request().goal)
+        self.assertEqual(session._request.goal_state, request().goal_state)
+        self.assertEqual(session.report.goal_revision, request().goal_revision)
 
     def test_goal_revision_does_not_refill_the_task_bridge_budget(self):
         world = bridge_world(gap=(1,))
         frame = NavigationFrame(SESSION, self._body(0.5), world.view(), "fixture")
         session = NavigationSession(
             "bridge-budget-session",
-            NavigationSessionProfiles(
-                ordinary_profile(), jump_profile(), step_profile(),
-            ),
+            NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
             planner_worker=_InlinePlanner(),
             bridge_policy=BridgePlacementPolicy(maximum_blocks=3),
             clock_ns=lambda: 1,

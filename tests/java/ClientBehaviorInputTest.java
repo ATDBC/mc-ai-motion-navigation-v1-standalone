@@ -51,6 +51,7 @@ public final class ClientBehaviorInputTest {
         // Rejection after admission must not renew the old desired controls.
         input.tick(true, 0.3f);
         yes(!input.sneaking && !input.jumping && input.movementForward == 0);
+        replacementInputContinuesMovementTicks();
         clientTickExpiryWithoutPlayerSampling();
         singleTickSneakSurvivesUnleasedSamplingGaps();
         sneakProjectionDoesNotGrantOrRenewControls();
@@ -65,6 +66,24 @@ public final class ClientBehaviorInputTest {
         missedWindowRunsFullDefaultDespiteWallClockAndClearsOldSneak();
         rejectedActivationKeepsParentDefaultAndBoundsResponse();
         System.out.println("CLIENT_BEHAVIOR_INPUT_OK");
+    }
+
+    private static void replacementInputContinuesMovementTicks() {
+        ClientRequestGate gate = new ClientRequestGate();
+        ClientBehaviorInput input = new ClientBehaviorInput(gate, () -> 1L, () -> true,
+                () -> 1L, () -> {}, payload -> true, sample -> {}, 42L);
+        yes(input.sampleCount() == 42 && input.leasedSampleCount() == 0);
+        input.tick(false, 1);
+        yes(input.sampleCount() == 43 && input.lastSample().movementTickId() == 43);
+        input.tick(false, 1);
+        yes(input.sampleCount() == 44 && input.lastSample().movementTickId() == 44);
+        try {
+            new ClientBehaviorInput(gate, () -> 1L, () -> true,
+                    () -> 1L, () -> {}, payload -> true, sample -> {}, -1L);
+            throw new AssertionError("negative initial sample count was accepted");
+        } catch (IllegalArgumentException expected) {
+            // The movement clock cannot begin before zero.
+        }
     }
 
     private static void rejectedActivationKeepsParentDefaultAndBoundsResponse() {

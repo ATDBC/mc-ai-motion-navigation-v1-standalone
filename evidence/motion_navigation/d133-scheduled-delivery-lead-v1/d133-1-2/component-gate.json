@@ -1,0 +1,60 @@
+{
+  "schema": "mc2p.d133-component-gate.v1",
+  "delivery_lead_ticks": 4,
+  "rows": [
+    {
+      "direction_index": 0,
+      "status": "bounded_failure",
+      "detail": "motion_unsolvable:motion_solver_request_expired",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 1,
+      "status": "bounded_failure",
+      "detail": "motion_unsolvable:motion_solver_request_expired",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 2,
+      "status": "bounded_failure",
+      "detail": "motion_unsolvable:motion_solver_request_expired",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "closed": true,
+      "passed": true
+    },
+    {
+      "direction_index": 3,
+      "status": "bounded_failure",
+      "detail": "motion_unsolvable:motion_solver_request_expired",
+      "scheduled_tick": 13,
+      "parent_application_tick": 13,
+      "safe": true,
+      "prestart_to_main_observed": true,
+      "deadline_covers_start": true,
+      "closed": true,
+      "passed": true
+    }
+  ],
+  "passed": 4,
+  "total": 4,
+  "all_passed": true,
+  "successor_preparation_moved": false,
+  "successor_boundary": "existing API requires an observed parent entry; no S-1 anchor was fabricated",
+  "fabric_ran": false
+}

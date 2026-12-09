@@ -1,0 +1,166 @@
+{
+  "file_count": 32,
+  "files": [
+    {
+      "bytes": 521,
+      "path": "affected-export-tests-final.txt",
+      "sha256": "66c1fb0cf082f3b39e86d6ab22285477a6a67c855b1381efa1a141aaad526047"
+    },
+    {
+      "bytes": 2178,
+      "path": "baseline.json",
+      "sha256": "be96690da57555f898275a72108f401242b696155554612bcdeae2a24e734be5"
+    },
+    {
+      "bytes": 1094,
+      "path": "commands.txt",
+      "sha256": "85dc2b0ca512491e4743ac8c5ec4d00b71c437c91d690ddd539ed440a1fb2d42"
+    },
+    {
+      "bytes": 2833,
+      "path": "java-source-adjacent.txt",
+      "sha256": "5a854ea4e34d378077890991e7f4fbac31a503485cfe21571709955127ebf443"
+    },
+    {
+      "bytes": 1062,
+      "path": "java-source-overlay.txt",
+      "sha256": "2bb5af7577095c83da3283426063f638be58214389b95893e3d12b8557d82658"
+    },
+    {
+      "bytes": 2833,
+      "path": "java-standalone-adjacent-after-export-fix.txt",
+      "sha256": "97e0092b6303380b6b5aee4c35c97ec733f04f6b4f4377444340f3be030a9eb3"
+    },
+    {
+      "bytes": 3377,
+      "path": "java-standalone-adjacent.txt",
+      "sha256": "89284c0f764bc254d0f1ca2e2d899b40a251b983bcd9ad783c6078a2b176fc85"
+    },
+    {
+      "bytes": 1170,
+      "path": "java-standalone-overlay.txt",
+      "sha256": "fa4c402254f5485bfce513e34ce3938fe0c031938bf0ac16598bd35ee8928fb3"
+    },
+    {
+      "bytes": 954699,
+      "path": "source-forward.json",
+      "sha256": "8ae1b07e89bea3f26f8dac72698b3d53afc8654f4bacd7089025a8202eac93cd"
+    },
+    {
+      "bytes": 31064,
+      "path": "source-forward.txt",
+      "sha256": "28ec3d06811428dacee0091f91897f81b5dd5181823b0c0a0f975783a6482bba"
+    },
+    {
+      "bytes": 954521,
+      "path": "source-reverse.json",
+      "sha256": "b63c1ebe6b1ed678c1a037a69a395d72b6ae7e8783fc1d67f8d00e2593fbb5ca"
+    },
+    {
+      "bytes": 31064,
+      "path": "source-reverse.txt",
+      "sha256": "74b0f52d8390f388953ae7223ea03acd7fc55ab6d75c7104ff27edefe92f398a"
+    },
+    {
+      "bytes": 78,
+      "path": "standalone-export-after-java-fix.txt",
+      "sha256": "dbbf6e6cfd651b1dcd4bc89f5c0f853da0391aeee4f46e78a7eb314679b898dc"
+    },
+    {
+      "bytes": 78,
+      "path": "standalone-export-final.txt",
+      "sha256": "dbbf6e6cfd651b1dcd4bc89f5c0f853da0391aeee4f46e78a7eb314679b898dc"
+    },
+    {
+      "bytes": 78,
+      "path": "standalone-export.txt",
+      "sha256": "dbbf6e6cfd651b1dcd4bc89f5c0f853da0391aeee4f46e78a7eb314679b898dc"
+    },
+    {
+      "bytes": 403899,
+      "path": "standalone-forward-continuation-2.json",
+      "sha256": "0170a53d873222c098f0cf5d7fdee69c82888a3f4ebb77697ff3b26cfc65da92"
+    },
+    {
+      "bytes": 15473,
+      "path": "standalone-forward-continuation-2.txt",
+      "sha256": "19530e62971762810f7d54b62e01cf23b86492f58b58fe320e919ac82905635a"
+    },
+    {
+      "bytes": 56633,
+      "path": "standalone-forward-continuation.json",
+      "sha256": "6947c9a14fdbb8c0aafbda483fa9982322a5d5c2e9e822bb73e4c65a633498f9"
+    },
+    {
+      "bytes": 1278,
+      "path": "standalone-forward-continuation.txt",
+      "sha256": "4c5641792e6856db76137925edfc5777e1a821553ef348a893abf4cf83eb28fe"
+    },
+    {
+      "bytes": 12423,
+      "path": "standalone-forward-d123-isolated.txt",
+      "sha256": "47ec99e494a5825f0af198f57c11bb0f41e129e0a3ec276ce23988a3e2587e82"
+    },
+    {
+      "bytes": 45731,
+      "path": "standalone-forward-d123-retry.json",
+      "sha256": "3e9b97a9ab6b570489bfc47a80db3750c9a519c86f3da1d36023b839da67ea2d"
+    },
+    {
+      "bytes": 128,
+      "path": "standalone-forward-d123-retry.txt",
+      "sha256": "e5e7c85844e479e2ed97dd209634fa6f41839eeb01c3abcd8d41decd90b5a6f1"
+    },
+    {
+      "bytes": 14054,
+      "path": "standalone-forward-d128-retry.json",
+      "sha256": "9d2cbba842a5c2d457af8fcef5ca58c74108cac71ca51ad1df0a6748a45ac6fc"
+    },
+    {
+      "bytes": 136,
+      "path": "standalone-forward-d128-retry.txt",
+      "sha256": "6abce9af5c194236c00de12a41f3e316f67c368990476e7f2152c106f0be5859"
+    },
+    {
+      "bytes": 454319,
+      "path": "standalone-forward.json",
+      "sha256": "60cd9337122529423a3142385fded121d6e5f8c773f3330ebf2306e918058033"
+    },
+    {
+      "bytes": 14055,
+      "path": "standalone-forward.txt",
+      "sha256": "18475b95d5f366a48383d22ec0ae84c8c20a70ec18a2749de9875712117692d4"
+    },
+    {
+      "bytes": 922287,
+      "path": "standalone-reverse.json",
+      "sha256": "7ab90e02f6575c502ec4b08ae98eb64718b33d970bd3ae9b60f266642233ffb9"
+    },
+    {
+      "bytes": 30927,
+      "path": "standalone-reverse.txt",
+      "sha256": "15db326126395f71a3a551ecfa84feed984774000e38a16ab2dded49f8a07b52"
+    },
+    {
+      "bytes": 32,
+      "path": "standalone-verify-after-java-fix.txt",
+      "sha256": "c6d571b33e66a499410212ea4388365aa73832a6dcd631ff65f1d9eeffd19550"
+    },
+    {
+      "bytes": 32,
+      "path": "standalone-verify-final.txt",
+      "sha256": "8397c4f03865b8e025dc2777567669733105a17aaf37377a79cdffa6addeabb2"
+    },
+    {
+      "bytes": 32,
+      "path": "standalone-verify.txt",
+      "sha256": "6146cdaafda6d100173d56b77fbf0f0d00b2030720d0d672f6890db36dbadee4"
+    },
+    {
+      "bytes": 2472,
+      "path": "summary.json",
+      "sha256": "56a6895816d610230ba63216d0e8146ac1bf285381fea2e41c75752b8bf4e0f3"
+    }
+  ],
+  "schema": "mc2p.d135-release-gates-manifest.v1"
+}

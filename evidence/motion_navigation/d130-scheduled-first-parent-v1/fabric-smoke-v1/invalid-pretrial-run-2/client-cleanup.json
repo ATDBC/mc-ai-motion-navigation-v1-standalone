@@ -1,0 +1,1 @@
+{"cleanup": {"attempted": [{"create_time": 1792688661.6935902, "pid": 3240}], "errors": [], "stopped": [{"create_time": 1792688661.6935902, "pid": 3240}], "surviving": []}, "errors": [], "graceful": true, "passed": true, "return_code": 0}

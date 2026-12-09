@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -22,14 +24,28 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts" / "run_motion_nav_shards.py"
 
 
+def _write_tiers(root: Path, *, frozen=(), publish=(), exclusive=()) -> Path:
+    path = root / "config/motion-navigation/test-tiers-v1.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "schema": "mc2p.motion-nav-test-tiers.v1",
+        "decision": "docs/motion_navigation/decisions/0140-verification-tiers.md",
+        "frozen": list(frozen),
+        "publish": list(publish),
+        "exclusive": list(exclusive),
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
 def _write_package(root: Path, modules: dict[str, str]) -> None:
     tests = root / "tests"
     motion_nav = tests / "motion_nav"
     motion_nav.mkdir(parents=True)
-    (tests / "__init__.py").write_text("", encoding="utf-8")
-    (motion_nav / "__init__.py").write_text("", encoding="utf-8")
+    (tests / "__init__.py").write_text("", encoding="utf-8", newline="\n")
+    (motion_nav / "__init__.py").write_text("", encoding="utf-8", newline="\n")
     for name, body in modules.items():
-        (motion_nav / name).write_text(body, encoding="utf-8")
+        (motion_nav / name).write_text(body, encoding="utf-8", newline="\n")
+    _write_tiers(root)
 
 
 def _invoke(root: Path, *arguments: str, timeout: float = 20.0):
@@ -41,6 +57,8 @@ def _invoke(root: Path, *arguments: str, timeout: float = 20.0):
         str(root),
         "--report",
         str(report),
+        "--jobs",
+        "1",
         *arguments,
     ]
     completed = subprocess.run(
@@ -113,6 +131,323 @@ def _read_atomic_report(path: Path, *, timeout: float = 5.0) -> dict:
 
 
 class MotionNavShardRunnerTests(unittest.TestCase):
+    def test_child_temporary_files_stay_in_repository(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {"test_temporary.py": (
+                "import os, tempfile, unittest\nfrom pathlib import Path\n"
+                "class Case(unittest.TestCase):\n"
+                " def test_temporary_root(self):\n"
+                "  root = Path(__file__).resolve().parents[2]\n"
+                "  location = Path(tempfile.gettempdir()).resolve()\n"
+                "  self.assertTrue(location.is_relative_to(root / '.tmp'))\n"
+                "  for name in ('TMP', 'TEMP', 'TMPDIR'):\n"
+                "   self.assertEqual(Path(os.environ[name]).resolve(), location)\n"
+                "  with tempfile.TemporaryDirectory() as directory:\n"
+                "   self.assertTrue(Path(directory).is_relative_to(location))\n"
+            )})
+            completed, payload = _invoke(root)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(payload["summary"]["passed"], 1)
+            self.assertEqual(list((root / ".tmp").iterdir()), [])
+
+    def test_jobs_one_preserves_selection_order_output_and_results(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {
+                f"test_{name}.py": (
+                    "import unittest\nclass Case(unittest.TestCase):\n"
+                    f" def test_case(self): {body}\n"
+                ) for name, body in (("alpha", "pass"), ("beta", "self.fail('intentional')"))
+            })
+            _write_tiers(root, exclusive=("tests.motion_nav.test_beta",))
+            completed, payload = _invoke(root, "--jobs", "1", "--reverse")
+            names = ["tests.motion_nav.test_beta", "tests.motion_nav.test_alpha"]
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual([item["module"] for item in payload["modules"]], names)
+            self.assertEqual([item["status"] for item in payload["modules"]], ["failed", "passed"])
+            self.assertEqual(payload["summary"]["failed"], 1)
+            self.assertEqual(payload["summary"]["passed"], 1)
+            self.assertEqual(payload["completed_modules"], 2)
+            self.assertIsNone(payload["current_module"])
+            self.assertEqual(payload["running_modules"], [])
+            lines = completed.stdout.splitlines()
+            self.assertEqual(len(lines), 4)
+            for index, (module, status) in enumerate(zip(names, ("failed", "passed")), 1):
+                self.assertEqual(lines[(index - 1) * 2], f"[{index}/2] START {module}")
+                self.assertRegex(lines[(index - 1) * 2 + 1],
+                                 rf"^\[{index}/2\] END   {module} {status} \d+\.\d{{3}}s$")
+
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux parallel execution is unsupported")
+    def test_parallel_report_preserves_selection_order_and_tracks_oldest_running(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {
+                f"test_{name}.py": (
+                    "import time, unittest\nfrom pathlib import Path\n"
+                    "class Case(unittest.TestCase):\n"
+                    " def test_gate(self):\n"
+                    "  root = Path(__file__).resolve().parents[2]\n"
+                    f"  (root / '{name}.started').touch()\n"
+                    "  deadline = time.monotonic() + 15\n"
+                    f"  while not (root / '{name}.release').exists():\n"
+                    "   self.assertLess(time.monotonic(), deadline, 'gate never released')\n"
+                    "   time.sleep(.005)\n"
+                ) for name in ("alpha", "beta", "gamma")
+            })
+            report = root / "report.json"
+            runner = subprocess.Popen([
+                sys.executable, str(RUNNER), "--root", str(root), "--report", str(report),
+                "--jobs", "2",
+            ], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            def wait_report(predicate):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if report.exists():
+                        current = _try_read_atomic_report(report)
+                        if current is not None and predicate(current):
+                            return current
+                    time.sleep(.005)
+                self.fail("runner did not publish the expected report")
+
+            names = [f"tests.motion_nav.test_{name}" for name in ("alpha", "beta", "gamma")]
+            try:
+                first = wait_report(lambda data: all((root / f'{name}.started').exists()
+                                                     for name in ("alpha", "beta")))
+                self.assertEqual(first["running_modules"], names[:2])
+                self.assertEqual(first["current_module"], names[0])
+                self.assertFalse((root / "gamma.started").exists())
+                (root / "beta.release").touch()
+                middle = wait_report(lambda data: (root / "gamma.started").exists())
+                self.assertEqual(middle["running_modules"], [names[0], names[2]])
+                self.assertEqual(middle["current_module"], names[0])
+                self.assertEqual([item["module"] for item in middle["modules"]], [names[1]])
+                (root / "alpha.release").touch()
+                later = wait_report(lambda data: data["completed_modules"] == 2)
+                self.assertEqual(later["current_module"], names[2])
+                self.assertEqual(later["running_modules"], names[2:])
+                self.assertEqual([item["module"] for item in later["modules"]], names[:2])
+                (root / "gamma.release").touch()
+                stdout, stderr = runner.communicate(timeout=15)
+                self.assertEqual(runner.returncode, 0, stderr)
+                final = _read_atomic_report(report)
+                self.assertEqual([item["module"] for item in final["modules"]], names)
+                self.assertEqual(final["running_modules"], [])
+                self.assertIsNone(final["current_module"])
+                self.assertEqual(final["summary"]["passed"], 3)
+                self.assertEqual(len(stdout.splitlines()), 6)
+                for index, module in enumerate(names, 1):
+                    self.assertIn(f"[{index}/3] START {module}", stdout)
+                    self.assertIn(f"[{index}/3] END   {module} passed ", stdout)
+            finally:
+                for name in ("alpha", "beta", "gamma"):
+                    (root / f"{name}.release").touch()
+                if runner.poll() is None:
+                    runner.communicate(timeout=20)
+
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux parallel execution is unsupported")
+    def test_exclusive_modules_run_after_parallel_phase_in_serial_order(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ordinary = (
+                "import time, unittest\nfrom pathlib import Path\n"
+                "class Case(unittest.TestCase):\n"
+                " def test_overlap(self):\n"
+                "  root = Path(__file__).resolve().parents[2]\n"
+                "  name = Path(__file__).stem.removeprefix('test_')\n"
+                "  other = 'gamma' if name == 'beta' else 'beta'\n"
+                "  (root / (name + '.started')).touch()\n"
+                "  deadline = time.monotonic() + 10\n"
+                "  while not (root / (other + '.started')).exists():\n"
+                "   self.assertLess(time.monotonic(), deadline)\n"
+                "   time.sleep(.005)\n"
+                "  self.assertFalse((root / 'alpha.started').exists())\n"
+                "  (root / (name + '.done')).touch()\n"
+            )
+            exclusive = (
+                "import unittest\nfrom pathlib import Path\n"
+                "class Case(unittest.TestCase):\n"
+                " def test_exclusive(self):\n"
+                "  root = Path(__file__).resolve().parents[2]\n"
+                "  name = Path(__file__).stem.removeprefix('test_')\n"
+                "  self.assertTrue((root / 'beta.done').exists())\n"
+                "  self.assertTrue((root / 'gamma.done').exists())\n"
+                "  if name == 'delta': self.assertTrue((root / 'alpha.done').exists())\n"
+                "  with (root / 'exclusive.active').open('x'):\n"
+                "   (root / (name + '.started')).touch()\n"
+                "   (root / (name + '.done')).touch()\n"
+                "  (root / 'exclusive.active').unlink()\n"
+            )
+            _write_package(root, {"test_alpha.py": exclusive, "test_beta.py": ordinary,
+                                  "test_gamma.py": ordinary, "test_delta.py": exclusive})
+            names = [f"tests.motion_nav.test_{name}" for name in ("alpha", "beta", "delta", "gamma")]
+            _write_tiers(root, exclusive=(names[0], names[2]))
+            completed, payload = _invoke(root, "--jobs", "2")
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(payload["summary"]["passed"], 4)
+            self.assertEqual([item["module"] for item in payload["modules"]], names)
+            starts = [line for line in completed.stdout.splitlines() if " START " in line]
+            self.assertEqual(starts, [f"[{index}/4] START {names[index - 1]}" for index in (2, 4, 1, 3)])
+            lines = completed.stdout.splitlines()
+            alpha_start = lines.index(f"[1/4] START {names[0]}")
+            delta_start = lines.index(f"[3/4] START {names[2]}")
+            for index in (2, 4):
+                normal_end = next(position for position, line in enumerate(lines)
+                                  if line.startswith(f"[{index}/4] END   "))
+                self.assertLess(normal_end, alpha_start)
+            alpha_end = next(position for position, line in enumerate(lines)
+                             if line.startswith("[1/4] END   "))
+            self.assertLess(alpha_end, delta_start)
+
+    def test_linux_rejects_parallel_jobs_before_launch(self):
+        stderr = io.StringIO()
+        with patch.object(shard_runner.sys, "platform", "linux"), patch("sys.stderr", stderr), \
+                patch.object(shard_runner, "_run_module") as launch:
+            with self.assertRaises(SystemExit) as raised:
+                shard_runner._run_parent(["--jobs", "2"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Linux", stderr.getvalue())
+        self.assertIn("subreaper", stderr.getvalue())
+        launch.assert_not_called()
+
+    def test_jobs_must_be_a_positive_integer(self):
+        for value in ("0", "-1", "1.5"):
+            with self.subTest(value=value), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    shard_runner._main_parser().parse_args(["--jobs", value])
+                self.assertEqual(raised.exception.code, 2)
+
+    def test_default_jobs_respects_cpu_limit_and_linux_shared_state(self):
+        with patch.object(shard_runner, "MEASURED_DEFAULT_JOBS", 16):
+            for platform_name, cores, expected in (
+                ("win32", 22, 16), ("win32", 4, 2), ("win32", None, 1),
+                ("darwin", 22, 16), ("linux", 22, 1),
+            ):
+                with self.subTest(platform=platform_name, cores=cores), \
+                        patch.object(shard_runner.sys, "platform", platform_name), \
+                        patch.object(shard_runner.os, "cpu_count", return_value=cores):
+                    self.assertEqual(shard_runner._main_parser().parse_args([]).jobs, expected)
+
+    def test_repository_tiers_are_complete_disjoint_and_default_to_milestone(self):
+        tiers, digest = shard_runner._load_test_tiers(ROOT)
+        path = ROOT / "config/motion-navigation/test-tiers-v1.json"
+        self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
+        all_modules = {
+            ".".join(path.relative_to(ROOT).with_suffix("").parts)
+            for directory in (ROOT / "tests", ROOT / "tests/motion_nav")
+            for path in directory.glob("test_*.py")
+        }
+        for name in ("frozen", "publish", "exclusive"):
+            self.assertEqual(tiers[name], sorted(set(tiers[name])))
+            for module in tiers[name]:
+                self.assertTrue((ROOT / (module.replace(".", "/") + ".py")).is_file(), module)
+        self.assertFalse(set(tiers["frozen"]) & set(tiers["publish"]))
+        selected = {
+            suite: {
+                name for name, _ in shard_runner._discover_modules(
+                    ROOT, ROOT / "tests", (), (),
+                    suite=suite, tiers=tiers, reverse=False,
+                )
+            }
+            for suite in ("milestone", "frozen", "publish", "all")
+        }
+        default_suite = shard_runner._main_parser().parse_args([]).suite
+        self.assertEqual(default_suite, "milestone")
+        self.assertFalse(selected[default_suite] & (selected["frozen"] | selected["publish"]))
+        self.assertEqual(selected["frozen"], set(tiers["frozen"]) & all_modules)
+        self.assertEqual(selected["publish"], set(tiers["publish"]))
+        self.assertEqual(selected["all"], all_modules)
+        self.assertEqual(set.union(*(selected[name] for name in (
+            "milestone", "frozen", "publish",
+        ))) | set(tiers["external_environment"]), all_modules)
+
+    def test_root_tiers_select_before_include_filter_and_reverse(self):
+        passing = "import unittest\nclass Case(unittest.TestCase):\n def test_ok(self): pass\n"
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {f"test_{name}.py": passing for name in (
+                "alpha", "beta", "gamma", "new",
+            )})
+            path = _write_tiers(root, frozen=(
+                "tests.motion_nav.test_alpha", "tests.motion_nav.test_beta",
+            ), publish=("tests.motion_nav.test_gamma",))
+            for arguments, expected_suite, expected in (
+                ((), "milestone", ["new"]),
+                (("--suite", "frozen", "--include", "test_*", "--filter", "alpha|beta|gamma", "--reverse"),
+                 "frozen", ["beta", "alpha"]),
+                (("--suite", "publish"), "publish", ["gamma"]),
+                (("--suite", "all"), "all", ["alpha", "beta", "gamma", "new"]),
+            ):
+                with self.subTest(suite=expected_suite):
+                    completed, payload = _invoke(root, *arguments)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(payload["suite"], expected_suite)
+                    self.assertEqual(payload["test_tiers_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                    self.assertEqual([item["module"] for item in payload["modules"]], [
+                        "tests.motion_nav.test_" + name for name in expected
+                    ])
+
+    def test_root_missing_or_invalid_tiers_fail_before_launch(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {"test_alpha.py": ""})
+            path = root / "config/motion-navigation/test-tiers-v1.json"
+            valid = json.loads(path.read_text("utf-8"))
+            invalid = [None, b"{", {**valid, "schema": "unknown"},
+                       {**valid, "frozen": "tests.motion_nav.test_alpha"},
+                       {**valid, "frozen": ["tests.motion_nav.test_missing"]},
+                       {**valid, "frozen": ["tests.motion_nav.test_alpha"] * 2},
+                       {**valid, "exclusive": "tests.motion_nav.test_alpha"},
+                       {**valid, "exclusive": ["tests.motion_nav.test_missing"]},
+                       {**valid, "exclusive": ["tests.motion_nav.test_alpha"] * 2},
+                       {**valid, "external_environment": []},
+                       {**valid, "external_environment": {"tests.motion_nav.test_alpha": ""}},
+                       {**valid, "external_environment": {"tests.test_missing": "needs display"}},
+                       {**valid, "frozen": ["tests.motion_nav.test_alpha"],
+                        "publish": ["tests.motion_nav.test_alpha"]}]
+            for value in invalid:
+                with self.subTest(config=value):
+                    if value is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode("utf-8"))
+                    stderr = io.StringIO()
+                    with patch("sys.stderr", stderr), patch.object(shard_runner, "_run_module") as launch:
+                        with self.assertRaises(SystemExit) as raised:
+                            shard_runner._run_parent(["--root", str(root), "--suite", "all"])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("test-tiers-v1.json", stderr.getvalue())
+                    launch.assert_not_called()
+
+    def test_top_level_modules_join_milestone_and_external_exclusions_keep_reasons(self):
+        passing = "import unittest\nclass Case(unittest.TestCase):\n def test_ok(self): pass\n"
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_package(root, {"test_navigation.py": passing})
+            for name in ("ordinary", "external", "publish", "frozen"):
+                (root / "tests" / f"test_{name}.py").write_text(passing, encoding="utf-8", newline="\n")
+            path = _write_tiers(root, frozen=("tests.test_frozen",), publish=("tests.test_publish",))
+            document = json.loads(path.read_text("utf-8"))
+            document["external_environment"] = {"tests.test_external": "requires a display"}
+            path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+            tiers, _ = shard_runner._load_test_tiers(root)
+            expected = {
+                "milestone": ["tests.motion_nav.test_navigation", "tests.test_ordinary"],
+                "publish": ["tests.test_publish"],
+                "frozen": ["tests.test_frozen"],
+                "all": ["tests.motion_nav.test_navigation", "tests.test_external", "tests.test_frozen",
+                        "tests.test_ordinary", "tests.test_publish"],
+            }
+            for suite, modules in expected.items():
+                with self.subTest(suite=suite):
+                    found = shard_runner._discover_modules(root, root / "tests", (), (),
+                        suite=suite, tiers=tiers, reverse=False)
+                    self.assertEqual([name for name, _ in found], modules)
+            completed, report = _invoke(root)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual([row["module"] for row in report["modules"]], expected["milestone"])
+
     def test_linux_subreaper_requires_verified_prctl_and_empty_baseline(self):
         runner = ProcessIdentityV0(pid=123, create_time=456.0)
 
@@ -169,6 +504,7 @@ class MotionNavShardRunnerTests(unittest.TestCase):
                 side_effect=OSError("not supported"),
             ), patch.object(shard_runner, "_run_module") as run_module:
                 return_code = shard_runner._run_parent([
+                    "--jobs", "1",
                     "--root", str(root),
                     "--report", str(report),
                 ])
@@ -517,11 +853,11 @@ class MotionNavShardRunnerTests(unittest.TestCase):
                 "test_d_timeout.py": (
                     "import time, unittest\n"
                     "class Case(unittest.TestCase):\n"
-                    " def test_timeout(self): time.sleep(5)\n"
+                    " def test_timeout(self): time.sleep(60)\n"
                 ),
             })
 
-            completed, payload = _invoke(root, "--timeout-seconds", "0.25")
+            completed, payload = _invoke(root, "--timeout-seconds", "2")
 
             self.assertEqual(completed.returncode, 1)
             self.assertEqual(payload["state"], "complete")
@@ -1129,6 +1465,66 @@ time.sleep(30)
         self.assertEqual(registered[123], parent)
         self.assertTrue(any("container-confirmed identity" in item for item in diagnostics))
         self.assertTrue(any("retained scan-confirmed identity" in item for item in diagnostics))
+
+    def test_exited_unconfirmed_child_report_does_not_add_diagnostic(self):
+        identity = ProcessIdentityV0(pid=124, create_time=457.0)
+        registered = {}
+        diagnostics = []
+
+        with patch.object(
+            shard_runner.psutil, "Process", side_effect=psutil.NoSuchProcess(identity.pid),
+        ):
+            shard_runner._merge_child_registration(
+                {"registered_tree": [{"pid": identity.pid, "create_time": identity.create_time}]},
+                registered,
+                diagnostics,
+                authorized_identities={},
+            )
+
+        self.assertEqual(registered, {})
+        self.assertEqual(diagnostics, [])
+
+    def test_reused_unconfirmed_child_report_does_not_add_diagnostic(self):
+        identity = ProcessIdentityV0(pid=124, create_time=457.0)
+        process = Mock()
+        process.create_time.return_value = identity.create_time + 1.0
+        process.is_running.return_value = True
+        process.status.return_value = psutil.STATUS_RUNNING
+        registered = {}
+        diagnostics = []
+
+        with patch.object(shard_runner.psutil, "Process", return_value=process):
+            shard_runner._merge_child_registration(
+                {"registered_tree": [{"pid": identity.pid, "create_time": identity.create_time}]},
+                registered,
+                diagnostics,
+                authorized_identities={},
+            )
+
+        self.assertEqual(registered, {})
+        self.assertEqual(diagnostics, [])
+
+    def test_live_unconfirmed_child_report_keeps_diagnostic(self):
+        identity = ProcessIdentityV0(pid=124, create_time=457.0)
+        process = Mock()
+        process.create_time.return_value = identity.create_time
+        process.is_running.return_value = True
+        process.status.return_value = psutil.STATUS_RUNNING
+        registered = {}
+        diagnostics = []
+
+        with patch.object(shard_runner.psutil, "Process", return_value=process):
+            shard_runner._merge_child_registration(
+                {"registered_tree": [{"pid": identity.pid, "create_time": identity.create_time}]},
+                registered,
+                diagnostics,
+                authorized_identities={},
+            )
+
+        self.assertEqual(registered, {})
+        self.assertEqual(diagnostics, [
+            "ignored unconfirmed child process identity pid 124",
+        ])
 
     def test_unconfirmed_child_report_cannot_grant_cleanup_authority(self):
         root_process = subprocess.Popen(

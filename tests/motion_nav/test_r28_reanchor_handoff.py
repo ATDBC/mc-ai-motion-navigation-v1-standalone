@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 """The formal driver leaves re-anchoring with its one typed handoff owner."""
 from dataclasses import replace
 import unittest
@@ -11,6 +13,7 @@ from mc2p.motion_nav.navigation_handoff import HandoffDestination, NavigationHan
 from mc2p.motion_nav.planning_coordinator import PlanningAttemptPermitKind
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionState
 from mc2p.motion_nav.action_route_executor import ActionRouteState
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.landing_edge_probe import LandingEdgeProbe, LandingEdgeProbeState
 from mc2p.motion_nav.online_motion import InputApplicationLedger
 from mc2p.motion_nav.navigation_lifecycle import NavigationTransitionAction
@@ -125,6 +128,7 @@ class ReanchorHandoffTests(unittest.TestCase):
         self.assertFalse(result.trace[-1]["source_bound"])
 
     def test_revision_during_probe_stop_is_owned_without_recovery_charge(self):
+        # Exercises the edge-probe fallback; landing preview would supply ordinary evidence first.
         revised = []
         def revise(context, revision, target):
             before = context.diagnostics.recovery_total_starts
@@ -143,8 +147,9 @@ class ReanchorHandoffTests(unittest.TestCase):
                         and c.session._edge_probe is not None
                         and c.session._edge_probe.state.value == "stopping",
                         lambda c: revise(c, 3, (.5, 64., 1.5)))]
-        result = run(replace(scenario("direct_drop_2"), events=events, max_ticks=220,
-                             perturbations=Perturbations()))
+        # A five-block strict drop still needs an edge probe with preview disabled.
+        result = run(replace(scenario("direct_drop_5_budget_2"), events=events, max_ticks=220,
+                             perturbations=Perturbations(), landing_preview=False, require_landing_sight=True))
         self.assertEqual(len(revised), 2)
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertFalse(result.violations, result.violations)
@@ -158,7 +163,9 @@ class ReanchorHandoffTests(unittest.TestCase):
             context.goal_state = _goal(context.goal_position, context.risk_policy_id)
             self.assertTrue(context.driver.replace_goal("goal", 2, context.goal_state, context.clock[0]))
         result = run(replace(base, perturbations=Perturbations(),
-            events=[Event("normal-revision", lambda c: c.tick >= 14, revise)]))
+            events=[Event("normal-revision", lambda c: c.tick >= 14, revise)]),
+            # A transferable ordinary-Walk interface is the premise here.
+            urgency=NavigationUrgency.UNHURRIED)
         self.assertEqual(result.outcome, "success", result.reason)
         self.assertEqual(result.recovery_failures, 0)
         self.assertFalse(result.violations, result.violations)
@@ -314,7 +321,7 @@ class ReanchorConsumptionTests(unittest.TestCase):
                      PlanningAttemptPermitKind.PROGRESS):
             with self.subTest(kind=kind):
                 requests, revisions, permits = [], [], []
-                event_id = "route/" + kind.value
+                event_id = "route/" + kind
                 expected_failures = int(kind is PlanningAttemptPermitKind.RETRY)
                 def begin_recovery(context):
                     session = context.session

@@ -1,0 +1,22 @@
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 1791, in run_worker
+    stages, rows, episode_checks = _run_d130_scheduled_probe(
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\probe_fabric_deployment_observation.py", line 1134, in _run_d130_scheduled_probe
+    result = runner(
+             ^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d123_fabric_transport.py", line 540, in run_d130_fabric_runtime
+    return run_scheduled_trial(phases, prelude_ticks=prelude_ticks)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 223, in run_scheduled_trial
+    result = _run_scheduled_trial_open(
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 150, in _run_scheduled_trial_open
+    prepared = phases.prepare_before_anchor()
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d130_scheduled_trial.py", line 807, in prepare_before_anchor
+    environment = d122.prepare_fabric_trial_environment(
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\scripts\d122_fabric_timing.py", line 1169, in prepare_fabric_trial_environment
+    raise RuntimeError("Fabric trial environment has no movement tick")
+RuntimeError: Fabric trial environment has no movement tick

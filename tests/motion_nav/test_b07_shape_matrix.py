@@ -23,7 +23,7 @@ class B07ShapeMatrixTests(unittest.TestCase):
             ROOT / "config/motion-navigation/environment-v1.json"
         )
         cls.catalog = BlockMotionCatalog.load(
-            ROOT / "config/motion-navigation/block-motion-traits-v1.json",
+            ROOT / "config/motion-navigation/block-motion-facts-1_21.json",
             ROOT / "config/motion-navigation/vanilla-block-registry-1_21.json",
         )
         cls.ground = load_ground_motion_profile(

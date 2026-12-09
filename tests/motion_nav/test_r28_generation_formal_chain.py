@@ -230,11 +230,32 @@ class GenerationFormalChainTests(unittest.TestCase):
 
     def test_dispatched_placement_survives_revision_and_invalidated_generation(self):
         from mc2p.contracts.behavior import BehaviorProfileV0
+        from mc2p.motion_nav.actions.profiles import ActionProfiles
+        from mc2p.motion_nav.air_motion import AirMotionProfile
+        from mc2p.motion_nav.navigation_session import NavigationSessionProfiles
         from mc2p.motion_nav.world_interaction import PlacementState
         from tests.sim.async_work_sequences import placement_fixture
+        from tests.sim.backend import Scene
+        from tests.sim.runner import seed_memory
+
+        load_profiles = NavigationSessionProfiles.load
+
+        def placement_profiles(*args, **kwargs):
+            profiles = load_profiles(*args, **kwargs)
+            return replace(profiles, action_profiles=ActionProfiles({
+                name: tuple(profile for profile in profiles.action_profiles.profiles_for(name)
+                            if not isinstance(profile, AirMotionProfile))
+                for name in profiles.action_profiles
+            }))
+
+        def complete_placement_memory(runtime, scene):
+            seed_memory(runtime, Scene(scene.solids, ((-9, 11), (58, 72), (-9, 9))))
+
         for operation in ('revision', 'generation'):
             with self.subTest(operation=operation):
-                clock, backend, runtime, session, driver, _ = placement_fixture()
+                with patch.object(NavigationSessionProfiles, 'load', placement_profiles), \
+                        patch('tests.sim.async_work_sequences.seed_memory', complete_placement_memory):
+                    clock, backend, runtime, session, driver, _ = placement_fixture()
                 transaction = None
                 try:
                     for _ in range(100):

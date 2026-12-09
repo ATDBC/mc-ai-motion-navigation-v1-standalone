@@ -47,6 +47,21 @@ def sample(sequence, tick, *, forward=1.0, strafe=0.0, jump=False,
 
 
 class InputApplicationLedgerTests(unittest.TestCase):
+    def test_v5_empty_application_batch_requires_submitted_request(self):
+        from tests.test_action_receipt import receipt_value
+        receipt = behavior_receipt_from_mapping(receipt_value(
+            schema_version="mc2p.client_action_receipt.v5",
+            request_sequence_id=7, input_samples=4,
+            dropped_input_samples=0, oldest_retained_input_tick=0,
+            input_applications=[], timing_events=[]))
+        ledger = InputApplicationLedger()
+        with self.assertRaises(ContractViolation):
+            ledger.observe_receipt(receipt)
+        self.assertEqual(ledger.snapshot(), ())
+        ledger.submit(SESSION, action(7), requested_first_tick=5)
+        ledger.observe_receipt(receipt)
+        self.assertIs(ledger.record(7).status, InputApplicationStatus.IN_FLIGHT)
+
     def test_session_baseline_discards_pre_reset_and_foreign_episode_samples(self):
         ledger = InputApplicationLedger(max_records=3)
         ledger.establish_baseline(SESSION, "episode", movement_tick_id=50)
@@ -410,10 +425,11 @@ class InputProjectionTests(unittest.TestCase):
         self.assertTrue(projected.tick_input.sneak)
         self.assertEqual(projected.tick_input.movement_yaw_radians, math.pi / 3)
 
-    def test_refuses_item_slowdown_until_that_projection_is_supported(self):
-        projected = project_movement_command(state(using_item=True), MovementV1(forward=1))
-        self.assertIs(projected.status, ProjectionStatus.UNSUPPORTED)
-        self.assertEqual(projected.reasons, ("item_slowdown_not_supported",))
+    def test_item_use_leaves_axes_for_physics_to_scale(self):
+        command = MovementV1(forward=1, strafe=-1, jump=True)
+        projected = project_movement_command(state(using_item=True), command)
+        self.assertIs(projected.status, ProjectionStatus.READY)
+        self.assertEqual(projected.tick_input, project_movement_command(state(), command).tick_input)
 
 
 class ValidityTests(unittest.TestCase):

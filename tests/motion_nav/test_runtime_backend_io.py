@@ -106,10 +106,19 @@ class RuntimeBackendIOTests(unittest.TestCase):
         clock, backend, runtime, session, driver, _ = self.fixture()
         for _ in range(10):
             driver.tick(BehaviorProfileV0(), clock[0] + 500_000_000)
+        self.assertIsNone(driver.last_contract_violation)
+
+        def fail_proposal(*args, **kwargs):
+            def fail_innermost(depth):
+                if depth:
+                    fail_innermost(depth - 1)
+                else:
+                    raise ContractViolation("fixed route frame did not advance")
+
+            fail_innermost(9)
+
         with (
-            patch.object(session, "propose", side_effect=ContractViolation(
-                "fixed route frame did not advance",
-            )) as proposal,
+            patch.object(session, "propose", side_effect=fail_proposal) as proposal,
             patch.object(session, "contract_stop_proposal",
                          wraps=session.contract_stop_proposal) as fallback,
         ):
@@ -118,12 +127,22 @@ class RuntimeBackendIOTests(unittest.TestCase):
         self.assertEqual(fallback.call_count, 1)
         self.assertEqual(result.decision.action.movement, MovementV1())
         self.assertIsNone(result.report.failure)
+        violation = driver.last_contract_violation
+        self.assertEqual(violation["type"], "ContractViolation")
+        self.assertEqual(violation["message"], "fixed route frame did not advance")
+        self.assertEqual(len(violation["traceback"]), 8)
+        for entry in violation["traceback"]:
+            filename, line, function = entry.rsplit(":", 2)
+            self.assertTrue(filename.endswith("test_runtime_backend_io.py"))
+            self.assertGreater(int(line), 0)
+            self.assertEqual(function, "fail_innermost")
         for _ in range(40):
             if driver.state in TERMINAL:
                 break
             driver.tick(BehaviorProfileV0(), clock[0] + 500_000_000)
         self.assertEqual(session.report.state, NavigationSessionState.FAILED)
         self.assertEqual(session.report.reason, "navigation_internal_contract_failure")
+        self.assertIs(driver.last_contract_violation, violation)
 
     def test_backend_io_failure_rejects_other_failure_codes(self):
         from mc2p.runtime.backend_v1 import BackendIOFailure

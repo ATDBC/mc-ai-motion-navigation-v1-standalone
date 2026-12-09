@@ -11,8 +11,10 @@ from typing import Mapping
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
+from mc2p.motion_nav.body_state import BODY_STATE_DECLARATIONS, classify_body_state
 from mc2p.motion_nav.environment_identity import MotionEnvironmentIdentity
 from mc2p.motion_nav.ground_motion import GroundMotionProfile
+from mc2p.motion_nav.hand import movement_restriction
 from mc2p.motion_nav.movement_transition import MovementMode
 from mc2p.motion_nav.runtime_adapter import BodyState
 
@@ -21,6 +23,18 @@ _GROUND_MODES = frozenset({
     MovementMode.WALK, MovementMode.SPRINT,
     MovementMode.CROUCH, MovementMode.CRAWL,
 })
+
+
+class NavigationUrgency(StrEnum):
+    """Travel preference owned by the task, independently of scheduler priority."""
+
+    UNHURRIED = "unhurried"
+    DEFAULT = "default"
+    URGENT = "urgent"
+
+    @property
+    def minimum_food_points(self) -> int:
+        return 7 if self is NavigationUrgency.URGENT else 10
 
 
 class ModeReadiness(StrEnum):
@@ -138,6 +152,10 @@ def load_ground_mode_profiles(
 def observed_ground_mode(body: BodyState) -> MovementMode | None:
     if type(body) is not BodyState:
         raise ContractViolation("observed ground mode requires a body state")
+    return BODY_STATE_DECLARATIONS[classify_body_state(body)].observed_mode(body)
+
+
+def _observed_b08_ground_mode(body: BodyState) -> MovementMode | None:
     if body.pose == "swimming" and not body.is_submerged_in_water:
         return MovementMode.CRAWL
     if body.pose == "crouching" and body.is_sneaking:
@@ -149,13 +167,19 @@ def observed_ground_mode(body: BodyState) -> MovementMode | None:
     return None
 
 
+def item_use_allows_sprint(body: BodyState) -> bool:
+    return not body.is_using_item or movement_restriction().sprint_allowed
+
+
 def evaluate_ground_mode(profile: GroundModeProfile, body: BodyState) -> ModeReadiness:
     if type(profile) is not GroundModeProfile or type(body) is not BodyState:
         raise ContractViolation("ground mode evaluation requires profile and body")
     if not body.is_on_ground:
         return ModeReadiness.GROUND_STATE_LOST
-    if (profile.mode is MovementMode.SPRINT and body.game_mode in {"survival", "adventure"}
-            and body.food_points < profile.minimum_food_points):
+    if (profile.mode is MovementMode.SPRINT and (
+            not item_use_allows_sprint(body)
+            or (body.game_mode in {"survival", "adventure"}
+                and body.food_points < profile.minimum_food_points))):
         return ModeReadiness.RESOURCE_UNAVAILABLE
     observed = observed_ground_mode(body)
     if observed is profile.mode and body.pose in profile.poses:

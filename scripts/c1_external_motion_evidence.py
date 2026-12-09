@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
+from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.observation import Vec3V0
 from mc2p.motion_nav.external_motion import (
     DamageKnockbackDetector, ExternalMotionEventV1, ExternalMotionSource,
@@ -14,6 +15,7 @@ from mc2p.motion_nav.motion_residual import (
 )
 from mc2p.motion_nav.physics_types import PhysicsState
 from mc2p.motion_nav.external_motion_recovery import ExternalMotionRecoveryController
+from mc2p.motion_nav.fixed_route import FLAT_KNOCKBACK_MAX_TICKS
 from mc2p.runtime.segmented_trace import iter_segmented_jsonl
 from mc2p.runtime.trace import trace_projection
 from scripts.c1_melee_evidence import _observation_from_record
@@ -82,8 +84,10 @@ def _residual(raw: object) -> MotionResidualResult | None:
 def _replay_rows(rows: list[dict]) -> dict:
     observations, ordered_intents, dispatches, steps = {}, set(), {}, {}
     controllers, lifecycles, detectors, detected_events = {}, {}, {}, {}
-    registered_at, cancelled_at, unregistered_at = {}, {}, {}
-    handoffs = reanchors = replayed = decisions = 0
+    registered_at, cancelled_at, unregistered_at, source_labels = {}, {}, {}, {}
+    continuous, continuous_windows = {}, []
+    handoffs = reanchors = replayed = decisions = continuous_recoveries = 0
+    neutral = trace_projection(MovementV1())
     attack_intents = set()
     engagement_identities = {}
     for row_index, row in enumerate(rows):
@@ -106,6 +110,7 @@ def _replay_rows(rows: list[dict]) -> dict:
             source_id = payload.get("source", {}).get("source_id")
             if type(source_id) is str:
                 registered_at[source_id] = row_index
+                source_labels[source_id] = payload.get("label")
         elif record_type == "source_cancel":
             source_id = payload.get("source_id")
             if type(source_id) is str:
@@ -164,7 +169,67 @@ def _replay_rows(rows: list[dict]) -> dict:
                 continue
             stage = payload.get("stage")
             scope = payload.get("recovery_scope_id")
-            if stage == "parent_handoff":
+            if stage == "navigation_reanchored":
+                detected = detected_events.get(scope)
+                if detected is None or trace_projection(detected) != payload.get("event"):
+                    return _failure("event_identity", "navigation_event_replay_mismatch", replayed)
+                if payload.get("mode") == "flat_airborne_continuous":
+                    source = payload["movement_source_id"]
+                    tick = payload["movement_tick_id"]
+                    sequence = payload["observation_sequence_id"]
+                    previous = continuous.get(scope)
+                    start_tick = tick if previous is None else previous["start_tick"]
+                    if (sequence != detected.observation_sequence_id
+                            or tick != detected.movement_tick_id or detected.is_on_ground
+                            or payload.get("start_movement_tick_id") != start_tick
+                            or not 0 <= tick - start_tick < FLAT_KNOCKBACK_MAX_TICKS
+                            or (previous is not None and (
+                                source != previous["source"]
+                                or detected.generation <= previous["event"].generation))):
+                        return _failure("event_identity", "continuous_admission_mismatch", replayed)
+                    if (source_labels.get(source) != "navigation-session"
+                            or registered_at[source] >= row_index
+                            or unregistered_at.get(source, len(rows)) < row_index
+                            or any(
+                                owner != source and label in {
+                                    "navigation-session", "external-motion-recovery"}
+                                and registered_at[owner] < row_index
+                                < unregistered_at.get(owner, len(rows))
+                                for owner, label in source_labels.items()
+                            )):
+                        return _failure("movement_ownership", "continuous_owner_invalid", replayed)
+                    continuous[scope] = {
+                        "event": detected, "source": source, "start_tick": start_tick,
+                        "start_sequence": sequence if previous is None else previous["start_sequence"],
+                    }
+                    replayed += 1
+            elif stage in {"continuous_recovery_completed", "continuous_recovery_aborted"}:
+                active = continuous.pop(scope, None)
+                tick = payload["movement_tick_id"]
+                sequence = payload["observation_sequence_id"]
+                observation = observations[sequence]
+                completed = stage == "continuous_recovery_completed"
+                elapsed = None if active is None or tick is None else tick - active["start_tick"]
+                if (active is None or payload.get("event_id") != active["event"].event_id
+                        or observation.episode_id != active["event"].episode_id
+                        or observation.self_state.value.movement_tick_id != tick
+                        or sequence < active["event"].observation_sequence_id
+                        or payload.get("elapsed_ticks") != elapsed
+                        or (completed and (not observation.self_state.value.is_on_ground
+                            or elapsed is None or not 1 <= elapsed <= FLAT_KNOCKBACK_MAX_TICKS
+                            or payload.get("resume_mode") not in {
+                                "same_route", "direct_rejoin", "reanchored_route"}))):
+                    return _failure("event_identity", "continuous_end_mismatch", replayed)
+                if completed and unregistered_at.get(active["source"], len(rows)) < row_index:
+                    return _failure("movement_ownership", "continuous_owner_retired", replayed)
+                continuous_windows.append((active["start_sequence"], sequence, active["source"]))
+                if completed:
+                    continuous_recoveries += 1
+                    reanchors += 1
+                replayed += 1
+            elif stage == "parent_handoff":
+                if scope in continuous:
+                    return _failure("movement_ownership", "overlapping_recovery_owners", replayed)
                 old_source = payload.get("old_movement_source_id")
                 recovery_source = payload.get("recovery_source_id")
                 retired_sources = payload.get("retired_source_ids")
@@ -189,6 +254,9 @@ def _replay_rows(rows: list[dict]) -> dict:
                         )):
                     return _failure("route_invalidation", "old_front_not_invalidated", replayed)
                 lifecycle = lifecycles.setdefault(scope, {})
+                if (lifecycle.get("event_id") != payload.get("event_id")
+                        or lifecycle.get("handoff")):
+                    return _failure("event_identity", "external_handoff_event_mismatch", replayed)
                 lifecycle["handoff"] = True
                 lifecycle["recovery_source"] = recovery_source
                 handoffs += 1
@@ -200,10 +268,13 @@ def _replay_rows(rows: list[dict]) -> dict:
                     return _failure(
                         "event_identity", "external_event_replay_mismatch", replayed,
                     )
+                if scope in continuous:
+                    return _failure("movement_ownership", "overlapping_recovery_owners", replayed)
                 controller = controllers.setdefault(scope, ExternalMotionRecoveryController())
                 controller.start(logged_event)
                 lifecycles[scope] = {
                     "generation": logged_event.generation,
+                    "event_id": logged_event.event_id,
                     "decisions": 0,
                     "complete": False,
                     "completed_stage": False,
@@ -235,6 +306,8 @@ def _replay_rows(rows: list[dict]) -> dict:
                 if trace_projection(decision) != payload.get("decision"):
                     return _failure("stability", "recovery_decision_replay_mismatch", replayed)
                 lifecycle = lifecycles[scope]
+                if not lifecycle.get("handoff") or lifecycle["recovery_source"] != owner:
+                    return _failure("incomplete_evidence", "recovery_handoff_missing", replayed)
                 lifecycle["decisions"] += 1
                 decisions += 1
                 if decision.complete:
@@ -264,14 +337,26 @@ def _replay_rows(rows: list[dict]) -> dict:
             return _failure("event_identity", "cannot_reconstruct:" + str(error), replayed)
 
     for request_id, dispatch in dispatches.items():
-        for _, intent_id in dispatch.get("selected_intents", []):
+        for field, intent_id in dispatch.get("selected_intents", []):
             if intent_id not in ordered_intents:
                 return _failure("input_receipts", "selected_intent_missing", replayed)
+            sequence = dispatch["action"].get("observation_sequence_id")
+            if field == "movement" and type(sequence) is int:
+                owners = {source for first, last, source in continuous_windows
+                          if first <= sequence < last}
+                if owners and (len(owners) != 1 or not intent_id.startswith(next(iter(owners)) + "/")):
+                    return _failure("movement_ownership", "continuous_movement_owner_changed", replayed)
+                if owners and dispatch["action"].get("movement") != neutral:
+                    return _failure("stability", "continuous_airborne_input_not_neutral", replayed)
+            if field == "operation" and type(sequence) is int and any(
+                    first <= sequence < last for first, last, _ in continuous_windows):
+                return _failure("attack_responsibility", "operation_during_continuous_recovery", replayed)
         step = steps.get(request_id)
         receipt = None if step is None else step.get("backend_result", {}).get("receipt")
         if type(receipt) is not dict or not receipt.get("status"):
             return _failure("input_receipts", "receipt_missing", replayed)
-    if replayed == 0 or decisions == 0 or handoffs == 0 or reanchors == 0:
+    if (continuous or replayed == 0 or reanchors == 0
+            or handoffs + continuous_recoveries == 0 or (handoffs and not decisions)):
         return _failure("incomplete_evidence", "recovery_chain_missing", replayed)
     return {
         "schema_version": "mc2p.c1-external-motion-replay.v2",
@@ -281,6 +366,7 @@ def _replay_rows(rows: list[dict]) -> dict:
         "reason": "formal_recovery_trace_matched",
         "simulated_server_physics": False,
         "handoffs": handoffs,
+        "continuous_recoveries": continuous_recoveries,
         "reanchors": reanchors,
     }
 

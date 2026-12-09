@@ -1,0 +1,12 @@
+{
+  "files": {
+    "docs/motion_navigation/acceptance/d134-bounded-scheduled-movement-stream.md": "e7ea9d7566d1d374bcdfe0471e8f79eddfb2c3043afa83f08e8cc27bb3694f24",
+    "evidence/motion_navigation/d134-bounded-scheduled-movement-stream-v1/fabric-smoke-v1/README.md": "75df64004c102f27e5a92f5174156e57a4caf433c8e82c864685c9a52b284e54",
+    "scripts/d130_scheduled_trial.py": "90a70be27cb17206906b30bb969670aabe1ad406db3dc5e79850fbc86ee8e250",
+    "tests/motion_nav/test_d130_shared_trial_runner.py": "345a85a9bc7c3a6a7b13fae37419d32f58ad8742a80b4d44a8924ccdac020b25",
+    "tests/motion_nav/test_d134_session_stream_integration.py": "c3c09e70f6c951cdc44b96b52674a42e831c969e727bf6e38a47982e1f991d79"
+  },
+  "normalization": "CRLF_TO_LF",
+  "schema": "mc2p.d134-fabric-deadline-fixture-repair-hashes.v1",
+  "status": "TARGETED_PASS_NOT_FABRIC_RETESTED"
+}

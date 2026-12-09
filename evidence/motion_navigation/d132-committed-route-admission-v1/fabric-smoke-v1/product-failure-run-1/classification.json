@@ -1,0 +1,58 @@
+{
+  "schema": "mc2p.d132-fabric-smoke-product-failure.v1",
+  "status": "PRODUCT_FAILURE",
+  "stage": "remote_dispatch_window",
+  "reason": "window_missed",
+  "base_commit": "397966244092e5743f382615dfea1e2eebb7021f",
+  "counts_as_valid_attempt": true,
+  "counts_as_product_failure": true,
+  "anchor_tick": 25,
+  "scheduled_tick": 37,
+  "scheduled_fixed_proof_solved": true,
+  "committed_route_admission_succeeded": true,
+  "parent_dispatched": true,
+  "parent_request_sequence_id": 16,
+  "exact_first_effect_window": [
+    37,
+    37
+  ],
+  "application_count": 0,
+  "observed_timeline": [
+    {
+      "movement_tick": 37,
+      "applied_request_sequence_id": 15,
+      "state": "neutral",
+      "request_16_status": "window_pending"
+    },
+    {
+      "movement_tick": 38,
+      "applied_request_sequence_id": 15,
+      "state": "neutral",
+      "request_16_status": "window_missed"
+    }
+  ],
+  "terminal": {
+    "status": "scheduled_start_missed",
+    "detail": "remote_window_missed",
+    "safe": true
+  },
+  "safety": {
+    "health_start": 20.0,
+    "health_final": 20.0,
+    "final_grounded": true,
+    "damage_events": []
+  },
+  "cleanup": {
+    "source_released": true,
+    "driver_source_released": false,
+    "session_closed": true,
+    "worker_closed": true,
+    "prewarm_closed": true,
+    "runtime_closed": true
+  },
+  "stop_effect": {
+    "remaining_smokes_run": false,
+    "matrix_run": false,
+    "matrix_authorized": false
+  }
+}

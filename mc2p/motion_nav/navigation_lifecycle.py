@@ -29,6 +29,7 @@ class NavigationSessionState(StrEnum):
 class NavigationSessionEvent(StrEnum):
     START_GOAL = "start_goal"
     REVISE_GOAL = "revise_goal"
+    UPDATE_ROUTE_ADVICE = "update_route_advice"
     CANCEL = "cancel"
     CLOSE = "close"
     PLANNER_RESULT = "planner_result"
@@ -92,6 +93,9 @@ def _policy(state: NavigationSessionState,
         return (SessionEventPolicy.HANDLE
                 if state is NavigationSessionState.READY
                 else SessionEventPolicy.REJECT)
+    if event is NavigationSessionEvent.UPDATE_ROUTE_ADVICE:
+        return (SessionEventPolicy.REJECT if state is NavigationSessionState.READY
+                else SessionEventPolicy.HANDLE)
     if event is NavigationSessionEvent.INTERACTION_CONFIRMED:
         return (SessionEventPolicy.HANDLE
                 if state is NavigationSessionState.REQUIRES_INTERACTION

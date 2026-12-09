@@ -7,8 +7,9 @@ import math
 
 from mc2p.motion_nav.geometry import QueryStatus, query_support
 from mc2p.motion_nav.ground_modes import observed_ground_mode
-from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, ResourceState
+from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode, ResourceState
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
+from mc2p.motion_nav.thin_snow import thin_snow_foundations_along, thin_snow_ground_view
 from mc2p.motion_nav.world_model import BlockPos
 
 
@@ -25,6 +26,7 @@ class ObservedGoal:
     status: ObservedGoalStatus
     missing_cells: tuple[BlockPos, ...] = ()
     heading_delta_degrees: float = 0.0
+    position_only_mismatch: bool = False
 
 
 def evaluate_observed_goal(
@@ -34,6 +36,15 @@ def evaluate_observed_goal(
     if any(name != "food_points" for name, _ in goal.minimum_resources.values):
         return ObservedGoal(ObservedGoalStatus.RESOURCE_UNOBSERVABLE)
     support_query = query_support(frame.body.body_box, frame.world)
+    if (support_query.status is QueryStatus.NEEDS_INFORMATION
+            and frame.body.is_on_ground and frame.body.pose == "standing"
+            and observed_ground_mode(frame.body) in {MovementMode.WALK, MovementMode.SPRINT}
+            and goal.allowed_modes & {MovementMode.WALK, MovementMode.SPRINT}):
+        position = frame.body.position
+        foundations = thin_snow_foundations_along(frame.world, position, position)
+        if foundations:
+            world = thin_snow_ground_view(frame.world, foundations)
+            support_query = query_support(frame.body.body_box, world, vertical_tolerance=.125)
     if support_query.status is QueryStatus.NEEDS_INFORMATION:
         return ObservedGoal(
             ObservedGoalStatus.NEEDS_INFORMATION, support_query.missing_cells,
@@ -85,4 +96,16 @@ def evaluate_observed_goal(
             ObservedGoalStatus.HEADING_ONLY,
             heading_delta_degrees=math.degrees(delta),
         )
-    return ObservedGoal(ObservedGoalStatus.NOT_SATISFIED)
+    # Substitute only the position to identify a local continuation candidate.
+    # Actual completion still requires both observed positions above.
+    center = (
+        (goal.region.min_x + goal.region.max_x) / 2.0,
+        (goal.region.min_y + goal.region.max_y) / 2.0,
+        (goal.region.min_z + goal.region.max_z) / 2.0,
+    )
+    return ObservedGoal(
+        ObservedGoalStatus.NOT_SATISFIED,
+        position_only_mismatch=goal.accepts(
+            **facts, position=center, yaw_radians=frame.body.yaw_radians,
+        ),
+    )

@@ -1,0 +1,25 @@
+{
+  "adjacent_tests": {
+    "passed": 119,
+    "total": 119
+  },
+  "api_adapter_tests": {
+    "passed": 9,
+    "total": 9
+  },
+  "component_matrix": {
+    "k": 11,
+    "passed": 19,
+    "total": 19
+  },
+  "cross_session_replay": "old proof session A -> live proof session B",
+  "fabric_ran": false,
+  "fixed_parent_commands": 26,
+  "fixed_parent_runup_ticks": 14,
+  "next_stage": "D131-3 release gates",
+  "ordinary_revalidation_limit_ticks": 5,
+  "public_api": "revalidate_scheduled_air_transition",
+  "scheduled_prelude_limit_ticks": 20,
+  "schema": "mc2p.d131-component-summary.v1",
+  "status": "COMPONENT_PASS"
+}

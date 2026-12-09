@@ -1,6 +1,13 @@
 """Controlled Fabric acceptance for the B10-B one-cell-gap command solver."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
+from mc2p.motion_nav.motion_risk import TaskDamageBudget
+
 from dataclasses import asdict, dataclass, replace
 import gc
 import json
@@ -25,13 +32,18 @@ from mc2p.contracts.observation_request_v3 import (
 from mc2p.contracts.task import ComparisonOperatorV0, SuccessCriterionV0, TaskIntentV0
 from mc2p.motion_nav.air_motion import load_air_motion_profiles
 from mc2p.motion_nav.async_work import AsyncAdmissionDisposition
-from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
+from mc2p.motion_nav.block_motion_traits import default_block_motion_catalog
 from mc2p.motion_nav.environment_identity import load_frozen_environment
 from mc2p.motion_nav.ground_motion import load_ground_motion_profile
 from mc2p.motion_nav.jump_up import load_jump_up_profile
 from mc2p.motion_nav.motion_solver import (
-    SOLVER_ID, GapSolveRequest, LandingRegion, SolveResult, SolveStatus,
-    load_gap_solver_policy, solve_one_cell_gap,
+    SOLVER_ID,
+    AirTransitionSolveRequest,
+    LandingRegion,
+    SolveResult,
+    SolveStatus,
+    load_air_transition_solver_policies,
+    solve_air_transition,
 )
 from mc2p.motion_nav.motion_coordination import _gap_physics_snapshot
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
@@ -284,13 +296,7 @@ class _DelayedWorkerSubmission:
 
 def _motion_worker_item_key(value) -> tuple[str, object] | None:
     identity = getattr(value, "work_identity", None)
-    if identity is not None:
-        return "identity", identity
-    request = getattr(value, "request", None)
-    token = None if request is None else getattr(request, "job_token", None)
-    if token is None:
-        token = getattr(value, "job_token", None)
-    return None if token is None else ("job_token", token)
+    return None if identity is None else ("identity", identity)
 
 
 class _MovementTickDelayedMotionWorker:
@@ -319,21 +325,18 @@ class _MovementTickDelayedMotionWorker:
 
     def install_read_gate(self, inbox) -> None:
         from mc2p.motion_nav.async_work import AsyncWorkIdentity
-        from mc2p.contracts.common import require_nonnegative_int
         from mc2p.motion_nav.motion_worker import MotionResultInbox
         if type(inbox) is not MotionResultInbox:
             raise TypeError("B10 gate requires the existing typed inbox instance")
         if self._gate_inbox is not None:
             raise RuntimeError("B10 read gate already installed")
         self._gate_inbox = inbox
-        self._gate_originals = {name: getattr(inbox, name) for name in ("peek", "take", "query_prepared")}
+        self._gate_originals = {name: getattr(inbox, name) for name in ("peek", "take")}
 
-        def read(name, identity, **kwargs):
+        def read(name, identity):
             if type(identity) is not AsyncWorkIdentity:
                 # Invoke the public validator before the harness can hide work.
-                return self._gate_originals[name](identity, **kwargs)
-            if name == "query_prepared":
-                require_nonnegative_int(kwargs["movement_tick"], "prepared query movement tick")
+                return self._gate_originals[name](identity)
             with self._lock:
                 record = self._submissions.get(("identity", identity))
                 tick = self._movement_tick
@@ -349,9 +352,8 @@ class _MovementTickDelayedMotionWorker:
                 target = record.target_visible_tick
                 if self._scenario.never_return or tick is None or (target is not None and tick < target):
                     return invisible(name)
-            value = self._gate_originals[name](identity, **kwargs)
-            ready = (value is not None if name == "peek" else bool(value) if name == "take"
-                     else value.status is PreparedQueryStatus.READY_MATCH)
+            value = self._gate_originals[name](identity)
+            ready = value is not None if name == "peek" else bool(value)
             with self._lock:
                 if record.first_control_visible_tick is None:
                     if ready:
@@ -365,13 +367,10 @@ class _MovementTickDelayedMotionWorker:
             return value
 
         def invisible(name):
-            return None if name == "peek" else () if name == "take" else inbox._NOT_READY
+            return None if name == "peek" else ()
 
-        from mc2p.motion_nav.motion_worker import PreparedQueryStatus
         inbox.peek = lambda identity: read("peek", identity)
         inbox.take = lambda identity: read("take", identity)
-        inbox.query_prepared = lambda identity, *, movement_tick: read(
-            "query_prepared", identity, movement_tick=movement_tick)
 
     def _remove_read_gate(self) -> None:
         if self._gate_inbox is not None:
@@ -426,17 +425,11 @@ class _MovementTickDelayedMotionWorker:
                                      else self._movement_tick + self._scenario.worker_delay_ticks),
             )
             self._submissions[key] = record
-            prepared_identity = getattr(getattr(job, "request", None), "async_identity", None)
-            if prepared_identity is not None:
-                self._submissions[("identity", prepared_identity)] = record
-                record.identity = repr(prepared_identity.key)
             self._trial_submissions.append(record)
         submitted = self._worker.submit(job)
         if not submitted:
             with self._lock:
                 self._submissions.pop(key, None)
-                if prepared_identity is not None:
-                    self._submissions.pop(("identity", prepared_identity), None)
                 self._trial_submissions.remove(record)
         return submitted
 
@@ -808,7 +801,6 @@ def _run_b10_formal_driver_scenario(
                 for control in proposals
                 for ordered in control.intents
             }
-            prepared_streams = driver.prepared_streams
             control_started_ns = time.perf_counter_ns()
             backend_started_ns = runtime.backend_elapsed_ns_total
             blocking_started_ns = runtime.backend_blocking_io_ns_total
@@ -818,7 +810,6 @@ def _run_b10_formal_driver_scenario(
                     behavior,
                     owner_deadline,
                     proposals=proposals,
-                    prepared_streams=prepared_streams,
                 )
             except BaseException:
                 driver.discard_prepared()
@@ -1059,7 +1050,10 @@ def _b10_coordinator_never_return_safe(trial: dict) -> bool:
     return bool(
         _b10_coordinator_typed_safe_terminal(trial)
         and trial.get("scenario_kind") == "worker_never_return"
-        and "motion_solver_request_expired" in reason
+        and any(cause in reason for cause in (
+            "motion_solver_request_expired",
+            "motion_inbox_wait_exhausted",
+        ))
         and trial.get("waiting_polls", 0) > 0
         and trial.get("verified_command_count") == 0
         and trial.get("jump_pulses") == 0
@@ -1692,7 +1686,7 @@ def _measure_gap_solve(anchor, world, request) -> tuple[SolveResult, dict]:
     cpu_before = sample("thread_cpu_before", time.thread_time_ns)
     started = time.perf_counter_ns()
     # Do not catch solver errors: diagnostic failures must never replace them.
-    solved = solve_one_cell_gap(anchor, world, request)
+    solved = solve_air_transition(anchor, world, request)
     ended = time.perf_counter_ns()
     solve_ns = ended - started
     cpu_after = sample("thread_cpu_after", time.thread_time_ns)
@@ -2616,7 +2610,7 @@ def _run_b10_gap_solver_runtime(
                 JAVA_1_21_RULESET.state_schema,
                 "mc2p.input-projection.v1", entry_state,
             )
-            solve_request = GapSolveRequest(
+            solve_request = AirTransitionSolveRequest('jump_gap',
                 (dx, dz),
                 LandingRegion(
                     target[0] + .3, target[0] + .7,
@@ -2628,7 +2622,7 @@ def _run_b10_gap_solver_runtime(
                 exit_direction=(turn_directions[direction_index]
                                 if moving_exit else None),
                 exit_motion_ticks=1 if moving_exit else 0,
-            )
+             policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'])
             live_physics_world = PhysicsWorldView(
                 frame.world, JAVA_1_21_RULESET,
             )
@@ -2836,10 +2830,7 @@ def _run_b10_gap_solver_runtime(
                 )
 
     environment = load_frozen_environment(CONFIG / "environment-v1.json")
-    catalog = BlockMotionCatalog.load(
-        CONFIG / "block-motion-traits-v1.json",
-        CONFIG / "vanilla-block-registry-1_21.json",
-    )
+    catalog = default_block_motion_catalog()
     ground_profile = load_ground_motion_profile(
         CONFIG / "ordinary-ground-b07-v1.json",
         environment=environment, catalog=catalog,
@@ -2855,12 +2846,7 @@ def _run_b10_gap_solver_runtime(
         CONFIG / "air-motions-b09-v1.json",
         environment=environment, catalog=catalog,
     )
-    session_profiles = NavigationSessionProfiles(
-        ground_profile, jump_profile, step_profile, air=air_profiles,
-        gap_solver=load_gap_solver_policy(
-            CONFIG / "air-motions-b09-v1.json",
-        ),
-    )
+    session_profiles = NavigationSessionProfiles(ground_profile, ActionProfiles({'jump_up': jump_profile, 'step': step_profile, **{profile.mode.value: profile for profile in air_profiles}}))
     coordinator_trials: list[dict] = []
     def collect_receiver_diagnostics(session: NavigationSession, trial: str) -> None:
         evidence_buffer.collect_receiver(session._motion_result_inbox, trial, episode_id=episode)
@@ -3227,19 +3213,31 @@ def _run_b10_gap_solver_runtime(
                         current_world = PhysicsWorldView(
                             frame.world, JAVA_1_21_RULESET,
                         )
-                        forward_request = GapSolveRequest(
-                            (dx, dz), landing, window,
+                        forward_request = AirTransitionSolveRequest(
+                            'jump_gap',
+                            (dx, dz),
+                            landing,
+                            window,
+                            max_candidates=12,
+                            max_ticks=20,
+                            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
                         )
-                        reverse_request = GapSolveRequest(
-                            (-dx, -dz), landing, window,
+                        reverse_request = AirTransitionSolveRequest(
+                            'jump_gap',
+                            (-dx, -dz),
+                            landing,
+                            window,
+                            max_candidates=12,
+                            max_ticks=20,
+                            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
                         )
                         return (
                             current_anchor,
-                            solve_one_cell_gap(
+                            solve_air_transition(
                                 current_anchor, current_world,
                                 reverse_request,
                             ),
-                            solve_one_cell_gap(
+                            solve_air_transition(
                                 current_anchor, current_world,
                                 forward_request,
                             ),

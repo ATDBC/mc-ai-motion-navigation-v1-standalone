@@ -6,6 +6,9 @@
   "client": ["BehaviorInputMixin", "BehaviorPlayerMixin", "BehaviorKeyboardMixin", "BehaviorMouseMixin",
     "WindowOffScreenMixin", "GameRendererMixin", "HandledScreenRenderMixin", "ScreenHandlerPropertiesMixin",
     "ScreenshotGuardMixin", "NativeImageGuardMixin", "ClientClockTickMixin", "ClientClockWorldMixin", "ClientClockPacketMixin",
-    "ClientDamagePacketMixin", "SurfaceChunkStateMixin"],
+    "ClientDamagePacketMixin", "SurfaceChunkStateMixin", "WorldSoundPlaybackMixin",
+    "ClientSoundObservationMixin",
+    "AbstractSoundInstanceAccessor", "EntityTrackingSoundInstanceAccessor",
+    "WeightedSoundSetAccessor", "SoundEventReferenceAccessor"],
   "injectors": { "defaultRequire": 1 }
 }

@@ -20,6 +20,26 @@ def identity(path):
     return hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:20]
 
 
+def discover_exploration(root, fabric_roots=(), *, simulation_roots=()):
+    """Find replay bundles and Fabric manifests without scanning saves or logs."""
+    sources = Path(root) / 'artifacts/exploration-replay/sources'
+    simulations = [
+        path for base in dict.fromkeys(Path(path).resolve() for path in (sources, *simulation_roots))
+        for path in sorted(base.glob('*.json'))
+        if path.is_file() and not path.is_symlink()
+    ]
+    local_fabric = Path(root) / 'artifacts/fabric-deployment'
+    fabric = []
+    for base in dict.fromkeys(Path(path).resolve() for path in (local_fabric, *fabric_roots)):
+        for path in base.glob('*/client-*/exploration-summary.json'):
+            if (path.is_file() and not path.is_symlink()
+                    and not path.parent.is_symlink() and not path.parent.parent.is_symlink()
+                    and (path.parent / 'trace.jsonl').is_file()):
+                fabric.append(path)
+    fabric.sort(key=lambda path: (path.parent.parent.name, path.parent.name), reverse=True)
+    return simulations, fabric
+
+
 def artifact_roots(root):
     artifacts = Path(root)/'artifacts'
     if not artifacts.is_dir():

@@ -11,6 +11,8 @@ or treated as a required tick-for-tick signature of the behaviour change.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from unittest.mock import patch
 from dataclasses import dataclass
 import math
 import unittest
@@ -33,6 +35,24 @@ PRE_CHANGE_SOUTH = {
     "outcome": "success", "ticks": 68, "jump_tick": 12,
     "final_position": (.55, 64.0, 8.48), "violations": (),
 }
+
+
+@contextmanager
+def observed_walk_view():
+    """Hold Walk's observed view while exercising pre-turn timing fixtures."""
+    from mc2p.motion_nav.actions.walk import FixedRouteController
+    from mc2p.motion_nav.movement_transition import MovementMode
+
+    heading = FixedRouteController._route_heading_look
+
+    def sprint_heading(controller, frame, next_action):
+        mode = controller.mode_profile
+        if mode is not None and mode.mode is MovementMode.SPRINT:
+            return heading(controller, frame, next_action)
+        return None
+
+    with patch.object(FixedRouteController, "_route_heading_look", sprint_heading):
+        yield
 
 
 class _DeliveryWorker(InlineMotionWorker):
@@ -336,6 +356,7 @@ class ActionContinuityFormalTests(unittest.TestCase):
         self._assert_complete(result, metrics)
         self._assert_executed_preparation(result, worker)
 
+    @observed_walk_view()
     def test_cold_first_result_then_hot_revalidation_completes(self):
         result, worker, metrics = self._run(
             _gap_case(), first_delivery_polls=7,
@@ -426,6 +447,10 @@ class ActionContinuityFormalTests(unittest.TestCase):
 
     def test_known_landing_change_rejects_prepared_jump_and_releases_safely(self):
         case = _gap_case()
+        # Keep the original terrain and bottom floor, with known empty space
+        # covering the expanded planning prism and its boundary checks.
+        case.scene = Scene(case.scene.with_floor().solids,
+                           ((-13, 13), (58, 71), (-13, 21)))
         worker = _DeliveryWorker(2)
         changed = []
 
@@ -441,7 +466,7 @@ class ActionContinuityFormalTests(unittest.TestCase):
             lambda context: bool(worker.jobs) and context.backend.state.on_ground,
             block_landing,
         ))
-        result = run(case, motion_factory=lambda: worker)
+        result = run(case, motion_factory=lambda: worker, add_floor=False)
         metrics = _metrics(result, worker)
         self.assertEqual(len(changed), 1)
         self.assertIn(result.outcome, {"failed", "cancelled"}, (result.reason, metrics))

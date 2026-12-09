@@ -1,0 +1,11 @@
+{
+  "schema": "mc2p.d131-invalid-pretrial-run.v1",
+  "status": "INVALID_PRETRIAL_RUN",
+  "subtype": "tool",
+  "cause": "the temporary bound-environment launcher did not place the repository root on sys.path",
+  "fabric_started": false,
+  "parent_dispatched": false,
+  "counts_as_valid_attempt": false,
+  "product_conclusion": null,
+  "repair": "insert the repository root before importing the unchanged D128 binding helper"
+}

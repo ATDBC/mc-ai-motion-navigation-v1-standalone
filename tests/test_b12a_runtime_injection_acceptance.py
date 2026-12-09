@@ -1,10 +1,12 @@
 """Frozen B12-A control-fault matrix; every case starts from a fresh Runtime."""
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
 
 from mc2p.contracts.action import ActionPriorityV0
 from mc2p.contracts.action_v1 import ActionIntentV1, AttackEntityV1
 from mc2p.contracts.behavior import BehaviorProfileV0
+from mc2p.contracts.common import FieldStatusV0
 from mc2p.contracts.intent_source import (
     ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id,
 )
@@ -19,8 +21,45 @@ from mc2p.skills.attack_evidence import (
 from mc2p.skills.fixed_melee import CombatTargetV1
 from mc2p.skills.melee_strike_driver import MeleeStrikeDriver
 from mc2p.skills.attack_evidence_replay import replay_attack_attempt
-from tests.test_fixed_melee_driver import MeleeBackend, TRACK
+from scripts.b12a_fabric_runtime import _refresh_navigation
+from tests.melee_backend_fixtures import MeleeBackend, TRACK
 from tests.test_player_runtime import _RecordingTrace
+
+
+class B12AFabricFixtureTests(unittest.TestCase):
+    def test_fixture_waits_until_player_is_grounded_before_starting_trial(self):
+        zombie = SimpleNamespace(
+            hurt_animation_ticks=0, entity_type="minecraft:zombie", track_id="zombie-new",
+        )
+
+        def observation(on_ground):
+            return SimpleNamespace(
+                perception=SimpleNamespace(
+                    status=FieldStatusV0.VALID,
+                    value=SimpleNamespace(visible_entities=(zombie,)),
+                ),
+                self_state=SimpleNamespace(
+                    status=FieldStatusV0.VALID,
+                    value=SimpleNamespace(is_on_ground=on_ground),
+                ),
+                tracked_entity=SimpleNamespace(value=SimpleNamespace(
+                    track_id="zombie-new", is_dead=False, health_points=20.0,
+                )),
+            )
+
+        class Runtime:
+            def __init__(self):
+                self.observation = observation(False)
+                self.steps = 0
+
+            def step(self, *args, **kwargs):
+                self.steps += 1
+                self.observation = observation(self.steps >= 2)
+                return SimpleNamespace(report=SimpleNamespace(failure=None))
+
+        runtime = Runtime()
+        self.assertIs(_refresh_navigation(runtime, {"trial_id": "timing"}, 10**18), zombie)
+        self.assertEqual(runtime.steps, 3)
 
 
 class B12ARuntimeInjectionAcceptanceTests(unittest.TestCase):

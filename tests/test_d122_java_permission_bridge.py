@@ -121,7 +121,8 @@ class D122JavaPermissionBridgeTests(unittest.TestCase):
     def test_permission_revocation_closes_parent_and_pending_in_python_ledger(self):
         with TemporaryDirectory(prefix="mc2p-d122-permission-") as directory:
             sources = [ACTION / name for name in (
-                "ClientRequestGate.java", "ClientTimingSchedule.java", "ClientBehaviorInput.java")]
+                "ClientRequestGate.java", "ClientTimingSchedule.java",
+                "ClientBehaviorInput.java")]
             built = subprocess.run([
                 str(JAVA / "javac.exe"), "-encoding", "UTF-8", "-d", directory,
                 str(ROOT / "tests/java/stubs/net/minecraft/client/input/Input.java"),

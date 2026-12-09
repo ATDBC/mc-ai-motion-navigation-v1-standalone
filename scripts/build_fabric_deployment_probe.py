@@ -19,13 +19,17 @@ if __package__ in {None, ""}:
 PROJECT = ROOT / "deployment/fabric-observation-probe"
 SHARED_ROOTS = ("mc2p/backends/runtime_overlays/mc121_actions", "mc2p/backends/runtime_overlays/mc121_observation",
                 "mc2p/backends/runtime_overlays/mc121_surface",
-                "mc2p/backends/runtime_overlays/mc121_diagnostics")
+                "mc2p/backends/runtime_overlays/mc121_diagnostics",
+                "deployment/fabric-aggro-protocol/src/main/java")
 ADAPTER_ROOT = "deployment/fabric-observation-probe/src/main/java"
 MIXINS = {"BehaviorInputMixin", "BehaviorPlayerMixin", "BehaviorKeyboardMixin", "BehaviorMouseMixin",
           "WindowOffScreenMixin", "GameRendererMixin", "HandledScreenRenderMixin", "ScreenHandlerPropertiesMixin",
           "ScreenshotGuardMixin", "NativeImageGuardMixin", "ClientClockTickMixin", "ClientClockWorldMixin", "ClientClockPacketMixin"}
 MIXINS.add("ClientDamagePacketMixin")
 MIXINS.add("SurfaceChunkStateMixin")
+MIXINS.update({"WorldSoundPlaybackMixin", "ClientSoundObservationMixin", "AbstractSoundInstanceAccessor",
+               "EntityTrackingSoundInstanceAccessor", "WeightedSoundSetAccessor",
+               "SoundEventReferenceAccessor"})
 EXPLICIT_GRADLE_HOME = "MC2P_FABRIC_PROBE_GRADLE_HOME"
 
 
@@ -158,7 +162,11 @@ def inspect_probe(jar: Path, *, gradle_home: Path | None = None) -> dict[str, ob
         )
         shared_names = {"com/mc2p/" + directory.rsplit("mc121_", 1)[1]
                         + "/" + path.stem + ".class"
-                        for directory in SHARED_ROOTS for path in (ROOT / directory).glob("*.java")}
+                        for directory in SHARED_ROOTS if "mc121_" in directory
+                        for path in (ROOT / directory).glob("*.java")}
+        protocol_root = ROOT / "deployment/fabric-aggro-protocol/src/main/java"
+        shared_names.update(path.relative_to(protocol_root).with_suffix(".class").as_posix()
+                            for path in protocol_root.rglob("*.java"))
         shared_count = len(names & shared_names)
         mixins = json.loads(archive.read("mc2p-deployment.mixins.json"))
         required_mixins = (descriptor.get("mixins") == ["mc2p-deployment.mixins.json"]

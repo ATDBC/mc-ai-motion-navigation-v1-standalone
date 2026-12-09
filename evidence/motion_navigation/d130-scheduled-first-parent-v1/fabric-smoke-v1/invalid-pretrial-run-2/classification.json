@@ -1,0 +1,19 @@
+{
+  "source_run": "D:\\My_project\\mc_ai\\artifacts\\fabric-deployment\\20261022T170413123026Z-3287bbde",
+  "cleanup_passed": true,
+  "health_start": 20.0,
+  "classification": "INVALID_PRETRIAL_RUN/fixture-assembly",
+  "scheduled_tick": 36,
+  "primary_failure": {
+    "type": "InvalidHarnessRun",
+    "message": "fixture/solve/budget_exhausted"
+  },
+  "product_conclusion": null,
+  "parent_dispatched": false,
+  "safe_terminal": true,
+  "schema": "mc2p.d130-invalid-pretrial-run.v1",
+  "health_final": 20.0,
+  "counts_as_valid_attempt": false,
+  "raw_status": "invalid_harness",
+  "anchor_tick": 24
+}

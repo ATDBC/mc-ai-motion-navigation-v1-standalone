@@ -1,0 +1,12 @@
+{
+  "files": {
+    "mc2p/motion_nav/action_route_executor.py": "cccbad7244fcd52aec2fd5927ba3571e4633fb4fd72554ad309efa3bec8c3f6b",
+    "mc2p/motion_nav/motion_coordination.py": "0b80029fefa7cc52bdf41a83e94222ca30fd0817171c5eeab155c3cba0508432",
+    "mc2p/motion_nav/route_admission.py": "4cd7458e403b9e154daec00bdf40746f8e8476a65aa0ecf681deecc0220ba558"
+  },
+  "normalization": "CRLF_TO_LF",
+  "previous_d131_current_record_sha256": "ba082c188e64497ad3f58afacd4a05566ea652c81daf415bcaf7e98fb308bb39",
+  "schema": "mc2p.public-production-semantic-hashes.v1",
+  "scope": "D132 current production semantics after committed route admission",
+  "status": "current"
+}

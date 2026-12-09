@@ -13,18 +13,23 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from copy import deepcopy
+from contextlib import ExitStack
 from pathlib import Path
 import math
 import random
+import sys
 import threading
 from typing import Callable
+from unittest.mock import patch
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.reset import ResetRequestV0
-from mc2p.motion_nav import motion_worker, planner_worker
+from mc2p.motion_nav import motion_worker, physics_1_21, planner_worker
+from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.motion_risk import TaskDamageBudget, TaskRiskLedger
 from mc2p.motion_nav.goal_reach_policy import GoalReachPolicy
+from mc2p.motion_nav.ground_modes import NavigationUrgency
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
 from mc2p.motion_nav.world_model import Aabb
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
@@ -34,6 +39,7 @@ from mc2p.motion_nav.movement_transition import MovementMode
 from tests.test_player_runtime import _RecordingTrace
 from mc2p.motion_nav.runtime_adapter import TEST_ORACLE
 
+from tests.sim.transport import SimTransport, legacy_sim_transport
 from tests.sim.backend import CalculatorBackend, Perturbations, Scene
 from tests.sim.monitor import InvariantMonitor, TickEvidence
 from tests.sim.async_monitor import AsyncCoverageRequirement, ObservedAsyncActivity, VerificationAssessment
@@ -65,10 +71,10 @@ class InlinePlannerWorker:
     def is_alive(self) -> bool:
         return True
 
-    def submit_surface_snapshot(self, snapshot, ground_profile, step_profile, request,
-                                jump_profile=None, *, air_profiles=(), ground_mode_profile=None) -> bool:
-        job = planner_worker._PlanningJob(None, snapshot, ground_profile, ground_mode_profile,
-                                          step_profile, jump_profile, air_profiles, request)
+    def submit_surface_snapshot(self, snapshot, ground_profile, action_profiles, request,
+                                *, ground_mode_profile=None) -> bool:
+        job = planner_worker._PlanningJob(snapshot, ground_profile, ground_mode_profile,
+                                          action_profiles, request)
         if self._job is None:
             self._job = job
         else:
@@ -124,8 +130,6 @@ class InlineMotionWorker:
 
     @staticmethod
     def _job_identity(job):
-        if type(job) is motion_worker.PreparedMotionJob:
-            return job.request.async_identity
         return job.work_identity
 
     def poll_available(self):
@@ -141,6 +145,93 @@ class InlineMotionWorker:
     def close(self) -> None:
         with self._pending_lock:
             self._pending = []
+
+
+class LatencyMotionWorker(InlineMotionWorker):
+    """单进程 FIFO 的模拟：同步计算，按物理步数确定结果送达 tick。"""
+
+    # T19: JumpUp 528 steps / ~65 ms, ControlledDrop 2437 / ~250 ms.
+    # Their per-step estimates (.1231 and .1026 ms) round to .11 ms midway.
+    # Integer microseconds keep ceil at exact 50 ms boundaries deterministic.
+    PHYSICS_STEP_US = 110
+    TICK_US = 50_000
+
+    def __init__(self):
+        super().__init__()
+        self._movement_tick = 0
+        self._last_completion_us = 0
+        self._closed = False
+        self.solve_requests = []
+
+    def observe_simulated_movement_tick(self, movement_tick: int) -> None:
+        with self._pending_lock:
+            self._movement_tick = movement_tick
+
+    @staticmethod
+    def _execute_counted(job):
+        original_step = physics_1_21.step
+        solving_thread = threading.get_ident()
+        physics_steps = 0
+
+        def counted_step(*args, **kwargs):
+            nonlocal physics_steps
+            if threading.get_ident() == solving_thread:
+                physics_steps += 1
+            return original_step(*args, **kwargs)
+
+        # Solver helpers hold `from ... import step` aliases. Replace every
+        # loaded navigation alias of this same function during this job only.
+        # Other threads retain the physics behavior and do not enter the count.
+        with ExitStack() as wrappers:
+            for name, module in tuple(sys.modules.items()):
+                if module is None or not name.startswith("mc2p.motion_nav"):
+                    continue
+                for attribute, value in tuple(vars(module).items()):
+                    if value is original_step:
+                        wrappers.enter_context(patch.object(module, attribute, counted_step))
+            result = motion_worker._execute_job(job)
+        return result, physics_steps
+
+    def submit(self, job) -> bool:
+        with self._pending_lock:
+            if self._closed:
+                raise ContractViolation("motion solver worker is closed")
+            if type(job) is not motion_worker.GapMotionSolveJob:
+                raise ContractViolation("motion worker requires a typed job")
+            if len(self._pending) >= 2:
+                return False
+            submit_tick = self._movement_tick
+            result, physics_steps = self._execute_counted(job)
+            start_us = max(submit_tick * self.TICK_US, self._last_completion_us)
+            completion_us = start_us + physics_steps * self.PHYSICS_STEP_US
+            delivery_tick = (completion_us + self.TICK_US - 1) // self.TICK_US + 1
+            self._last_completion_us = completion_us
+            identity = self._job_identity(job)
+            self.solve_requests.append({
+                "identity": None if identity is None else asdict(identity),
+                "submit_tick": submit_tick,
+                "start_ms": start_us / 1000,
+                "completion_ms": completion_us / 1000,
+                "delivery_tick": delivery_tick,
+                "physics_steps": physics_steps,
+            })
+            self._pending.append((delivery_tick, identity, result))
+            self.activity.append(ObservedAsyncActivity(identity, "submit"))
+        return True
+
+    def poll_available(self):
+        with self._pending_lock:
+            available = []
+            while self._pending and self._pending[0][0] <= self._movement_tick:
+                _, identity, result = self._pending.pop(0)
+                available.append(result)
+                self.activity.append(ObservedAsyncActivity(identity, "poll"))
+            return tuple(available)
+
+    def close(self) -> None:
+        with self._pending_lock:
+            self._closed = True
+            self._pending.clear()
 
 
 @dataclass
@@ -172,6 +263,9 @@ class Scenario:
     landing_support_cells: tuple[tuple[int, int, int], ...] = ()
     async_coverage: AsyncCoverageRequirement = field(default_factory=AsyncCoverageRequirement)
     initial_unknown_cells: frozenset[tuple[int, int, int]] = frozenset()
+    landing_preview: bool = False
+    require_landing_sight: bool = False
+    preload_map: bool = True
 
 
 @dataclass
@@ -263,14 +357,17 @@ class Result:
 
 
 def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
+        transport: SimTransport = legacy_sim_transport,
         trace_sink: Callable[[dict], None] | None = None,
         event_ticks: dict[str, int] | None = None,
         control_step: Callable[[Context], tuple[str, ...] | None] | None = None,
         risk_ledger: TaskRiskLedger | None = None,
         reach_policy: GoalReachPolicy = GoalReachPolicy.COMPLETE_ON_REACH,
+        urgency: NavigationUrgency = NavigationUrgency.DEFAULT,
         backend_factory=CalculatorBackend,
         planner_factory=InlinePlannerWorker,
-        motion_factory=InlineMotionWorker) -> Result:
+        motion_factory=InlineMotionWorker,
+        route_admitter=None, add_floor=True) -> Result:
     events = [replace(event, fired_at=None) for event in scenario.events]
     if event_ticks is not None:
         if set(event_ticks) != {event.name for event in events}:
@@ -281,9 +378,13 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                   for event in events]
     clock = [100_000_000]
     command_activities = {}
-    backend = backend_factory(clock, Scene(dict(scenario.scene.solids), scenario.scene.volume).with_floor(),
+    fixture_scene = Scene(dict(scenario.scene.solids), scenario.scene.volume)
+    if add_floor:
+        fixture_scene = fixture_scene.with_floor()
+    backend = backend_factory(clock, fixture_scene,
                                 scenario.start, scenario.yaw_degrees,
-                                perturbations=deepcopy(scenario.perturbations))
+                                perturbations=deepcopy(scenario.perturbations),
+                                **transport.backend_options())
     if scenario.start_velocity_blocks_per_tick is not None:
         backend.state = replace(
             backend.state,
@@ -293,7 +394,8 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
     reset = runtime.reset(ResetRequestV0("reset-sim", backend.episode, "test", 1, 10_000_000_000))
     if not reset.succeeded:
         raise RuntimeError("reset failed")
-    seed_memory(runtime, backend.scene, exclude=scenario.initial_unknown_cells)
+    if scenario.preload_map:
+        seed_memory(runtime, backend.scene, exclude=scenario.initial_unknown_cells)
     profiles = NavigationSessionProfiles.load(CONFIG)
     planner = planner_factory()
     motion = motion_factory()
@@ -301,6 +403,9 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
     session = NavigationSession("sim", profiles, planner_worker=planner,
                                 motion_worker=motion,
                                 risk_ledger=risk_ledger,
+                                route_admitter=route_admitter,
+                                landing_preview=scenario.landing_preview,
+                                require_landing_sight=scenario.require_landing_sight,
                                 clock_ns=lambda: clock[0])
     if isinstance(motion, InlineMotionWorker):
         # This harness advances a simulated clock without waiting 50 ms. Its
@@ -340,7 +445,7 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
         )
     driver.start("goal", 1, goal, clock[0],
                  damage_budget=TaskDamageBudget(policy, scenario.damage_points),
-                 reach_policy=reach_policy)
+                 reach_policy=reach_policy, urgency=urgency)
     monitor = InvariantMonitor()
     context = Context(0, backend, session, driver, clock,
                       scenario.damage_points, policy, goal, scenario.goal, planner)
@@ -379,7 +484,7 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                 released_ticks += 1
             else:
                 if control_step is None:
-                    driver.tick(BehaviorProfileV0(), clock[0] + 500_000_000)
+                    driver.tick(BehaviorProfileV0(), clock[0] + transport.owner_timeout_ns)
                 else:
                     external_movement_intents = control_step(context) or ()
                     if (type(external_movement_intents) is not tuple
@@ -388,7 +493,10 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                         raise TypeError("control step must return movement intent ids")
             if backend.movement_tick == movement_tick_before:
                 backend.free_tick()
-            if backend.movement_tick != movement_tick_before + 1:
+            client_timing = backend.negotiated_action_schema in {
+                "mc2p.client_action.v2", "mc2p.client_action.v3"}
+            advanced = backend.movement_tick - movement_tick_before
+            if advanced < 1 or (not client_timing and advanced != 1):
                 raise RuntimeError(
                     "one scenario loop advanced multiple physical ticks; "
                     "the event and every application sample must be recorded"
@@ -406,6 +514,12 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                                and backend.applied_commands[-1][0] == backend.movement_tick
                                else None)
             applied_movement = backend.applied[-1]
+            default_sample = None
+            default_parent_record = None
+            if backend.sample_states[-1] == "default_active":
+                from mc2p.contracts.action_receipt import ClientInputApplicationV1
+                default_sample = ClientInputApplicationV1.from_mapping(backend._sample_records[-1])
+                default_parent_record = runtime.input_ledger.record(default_sample.request_sequence_id)
             input_record = (
                 None if frame_diagnostics is None or frame_diagnostics.action_request_sequence is None
                 else runtime.input_ledger.record(frame_diagnostics.action_request_sequence)
@@ -417,14 +531,6 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                 while len(command_activities) > 128:
                     command_activities.pop(next(iter(command_activities)))
             applied_activity = command_activities.get(applied_request)
-            route_control = session._supervisor.route
-            route_executor = (
-                None if route_control is None else route_control.executor
-            )
-            prepared_controller = (
-                None if route_executor is None
-                else route_executor.prepared_controller
-            )
             evidence = TickEvidence(
                 backend.movement_tick, clock[0], backend.state.position, backend.state.on_ground,
                 diagnostics.controller_ids,
@@ -491,18 +597,11 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                 body_control_activities=diagnostics.body_control_activities,
                 recovery_wait_status=diagnostics.recovery_wait_status,
                 session_state=report.state,
-                prepared_successor_required=(
-                    False if route_executor is None
-                    else route_executor.prepared_successor_required
-                ),
-                pending_action_boundary_index=(
-                    None if route_executor is None
-                    else route_executor.pending_action_boundary_index
-                ),
-                prepared_controller_state=(
-                    None if prepared_controller is None
-                    else prepared_controller.state
-                ),
+                applied_input_sample=default_sample,
+                applied_input_record=default_parent_record,
+                task_demand_state=session._retry_ledger.demand_state,
+                goal_motion_active=(session._frame is not None
+                                    and session._goal_motion_is_valid(session._frame)),
             )
             monitor.check(evidence)
             row = {
@@ -581,10 +680,6 @@ def run(scenario: Scenario, *, after_terminal_ticks: int = 20,
                 "route_validation": (
                     None if diagnostics.route_validation is None else
                     asdict(diagnostics.route_validation)
-                ),
-                "local_direct_admission": (
-                    None if diagnostics.local_direct_admission is None else
-                    asdict(diagnostics.local_direct_admission)
                 ),
                 "damage": backend.damage_taken,
                 "damage_spent": diagnostics.damage_spent,

@@ -73,7 +73,8 @@ public record ClientActionRequest(String episode, long sequence, long observatio
                 if (reader.peek() != JsonToken.END_DOCUMENT || !value.isJsonObject())
                     throw new IllegalArgumentException("action root");
                 JsonObject root = value.getAsJsonObject();
-                if (!Set.of("mc2p.client_action.v1", "mc2p.client_action.v2").contains(negotiatedSchema))
+                if (!Set.of("mc2p.client_action.v1", "mc2p.client_action.v2", "mc2p.client_action.v3")
+                        .contains(negotiatedSchema))
                     throw new IllegalArgumentException("negotiated action schema");
                 String schema = string(root, "schema_version");
                 if (!schema.equals(negotiatedSchema))
@@ -83,6 +84,11 @@ public record ClientActionRequest(String episode, long sequence, long observatio
                             "observation_sequence_id", "remaining_budget_ns", "valid_for_ticks",
                             "observation_budget_ns", "movement", "look", "operation",
                             "cancel_request_sequence_id");
+                } else if (schema.equals("mc2p.client_action.v2")) {
+                    keys(root, "schema_version", "episode_id", "request_sequence_id",
+                            "observation_sequence_id", "remaining_budget_ns", "valid_for_ticks",
+                            "observation_budget_ns", "movement", "look", "operation",
+                            "cancel_request_sequence_id", "first_effect_window", "safe_default");
                 } else {
                     keys(root, "schema_version", "episode_id", "request_sequence_id",
                             "observation_sequence_id", "remaining_budget_ns", "valid_for_ticks",
@@ -111,7 +117,7 @@ public record ClientActionRequest(String episode, long sequence, long observatio
                         : integer(root, "cancel_request_sequence_id", 0, Long.MAX_VALUE);
                 FirstEffectWindow window = null;
                 SafeDefault safeDefault = null;
-                if (schema.equals("mc2p.client_action.v2")) {
+                if (!schema.equals("mc2p.client_action.v1")) {
                     if (!root.get("first_effect_window").isJsonNull()) {
                         JsonObject windowValue = object(root, "first_effect_window");
                         keys(windowValue, "earliest_tick", "latest_tick");
@@ -152,7 +158,12 @@ public record ClientActionRequest(String episode, long sequence, long observatio
 
     private static void validateOperation(JsonObject op) {
         switch (string(op, "kind")) {
-            case "open_inventory", "close_screen" -> keys(op, "kind");
+            case "open_inventory", "close_screen", "release_use_item" -> keys(op, "kind");
+            case "use_item" -> {
+                keys(op, "kind", "hand");
+                if (!Set.of("main_hand", "off_hand").contains(string(op, "hand")))
+                    throw new IllegalArgumentException("use hand");
+            }
             case "select_hotbar" -> {
                 keys(op, "kind", "slot"); integer(op, "slot", 0, 8);
             }
@@ -186,7 +197,7 @@ public record ClientActionRequest(String episode, long sequence, long observatio
     }
 
     private static JsonElement read(JsonReader reader, int depth) throws IOException {
-        if (depth > 4) throw new IllegalArgumentException("action nesting");
+        if (depth > 7) throw new IllegalArgumentException("action nesting");
         switch (reader.peek()) {
             case BEGIN_OBJECT:
                 JsonObject result = new JsonObject();
@@ -198,6 +209,15 @@ public record ClientActionRequest(String episode, long sequence, long observatio
                 }
                 reader.endObject();
                 return result;
+            case BEGIN_ARRAY:
+                JsonArray array = new JsonArray();
+                reader.beginArray();
+                while (reader.hasNext()) {
+                    if (array.size() >= 40) throw new IllegalArgumentException("action array size");
+                    array.add(read(reader, depth + 1));
+                }
+                reader.endArray();
+                return array;
             case STRING: return new JsonPrimitive(reader.nextString());
             case NUMBER: return new JsonPrimitive(new java.math.BigDecimal(reader.nextString()));
             case BOOLEAN: return new JsonPrimitive(reader.nextBoolean());

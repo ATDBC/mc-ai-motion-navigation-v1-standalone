@@ -6,10 +6,17 @@ from unittest.mock import patch
 
 from mc2p.backends.client_observation_payload import ClientObservationPayloadError, decode_client_observation_payload
 from mc2p.contracts.common import ContractViolation, FieldStatusV0
-from tests.observation_v2_fixtures import valid_payload_bytes as v2_bytes
+from tests.observation_v2_fixtures import (
+    valid_payload_bytes as v2_bytes, visible_entity_value,
+)
 from tests.observation_v3_fixtures import (
     block_value, encoded, tracked_entity_value, valid_payload_value,
 )
+
+
+def player_nameplate_value(track_id="player-1"):
+    return dict(track_id=track_id, entity_type="minecraft:player", display_name="Player",
+                relative_position=dict(x=1., y=0., z=2.))
 
 
 class ClientObservationPayloadV3Tests(unittest.TestCase):
@@ -31,6 +38,44 @@ class ClientObservationPayloadV3Tests(unittest.TestCase):
         args.update(changes)
         return self.api.snapshot_v3_from_payload(decoded, **args)
 
+    def test_loaded_crossbow_inventory_round_trips_wire_and_traces(self):
+        from mc2p.runtime.trace import trace_projection
+        from scripts.formal_observation_v3_trace import restore_observation_v3_trace
+        from tests.observation_v2_fixtures import valid_payload_value as v2_value
+
+        value = valid_payload_value()
+        inventory = value["inventory"]["value"]
+        self.assertEqual(self.decode(value).inventory.value.main_hand.charged_projectile_count, 0)
+        loaded = dict(inventory["main_hand"], empty=False, item_id="minecraft:crossbow",
+                      count=1, damage=0, max_damage=465, damageable=True,
+                      charged_projectile_count=3)
+        inventory["main"][inventory["selected_hotbar_slot"]] = loaded
+        inventory["main_hand"] = loaded
+        inventory["offhand"] = dict(loaded, charged_projectile_count=1)
+        observation = self.project(self.decode(value))
+        self.assertEqual(observation.inventory.value.main_hand.charged_projectile_count, 3)
+        self.assertEqual(observation.inventory.value.offhand.charged_projectile_count, 1)
+        raw = trace_projection(observation)
+        self.assertNotIn("charged_projectile_count", raw["inventory"]["value"]["head"])
+        self.assertEqual(raw["inventory"]["value"]["main_hand"]["charged_projectile_count"], 3)
+        self.assertEqual(restore_observation_v3_trace(raw), observation)
+        v2 = v2_value()
+        v2["inventory"]["value"] = inventory
+        self.assertEqual(decode_client_observation_payload(encoded(v2)).inventory.value,
+                         observation.inventory.value)
+
+    def test_charged_projectile_count_rejects_wrong_item_or_wire_type(self):
+        value = valid_payload_value()
+        inventory = value["inventory"]["value"]
+        loaded = dict(inventory["main_hand"], empty=False, item_id="minecraft:crossbow",
+                      count=1, damage=0, max_damage=465, damageable=True)
+        for changed in (dict(charged_projectile_count=-1),
+                        dict(charged_projectile_count=True), dict(charged_projectile_count=None),
+                        dict(item_id="minecraft:bow", charged_projectile_count=1)):
+            with self.subTest(changed=changed), self.assertRaises(ClientObservationPayloadError):
+                inventory["offhand"] = loaded | changed
+                self.decode(value)
+
     def test_navigation_decodes_only_minimal_block_data(self):
         value = valid_payload_value()
         value["perception"]["value"]["blocks"] = [block_value()]
@@ -39,6 +84,46 @@ class ClientObservationPayloadV3Tests(unittest.TestCase):
         self.assertEqual(decoded.targeting.reason_code, "not_requested")
         self.assertEqual(decoded.field_profile, "navigation_v1")
         self.assertEqual(self.api.decode_client_observation_value_v3(value), decoded)
+
+    def test_entity_use_and_swell_reject_invalid_wire_values(self):
+        value = valid_payload_value()
+        for changes in (
+            dict(using_item=1), dict(using_item=True), dict(active_hand="off_hand"),
+            dict(creeper_charged=False),
+            dict(entity_type="minecraft:creeper", creeper_swell_direction=0),
+            dict(entity_type="minecraft:creeper", creeper_swell_progress=-1),
+            dict(entity_type="minecraft:creeper", ignited=True),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ClientObservationPayloadError):
+                value["perception"]["value"]["visible_entities"] = [visible_entity_value() | changes]
+                self.decode(value)
+
+    def test_player_nameplates_decode_independently_and_default_to_empty(self):
+        value = valid_payload_value()
+        self.assertEqual(self.decode(value).perception.value.visible_player_nameplates, ())
+        value["perception"]["value"]["visible_player_nameplates"] = [player_nameplate_value()]
+        perception = self.decode(value).perception.value
+        plate, = perception.visible_player_nameplates
+        self.assertEqual((plate.track_id, plate.entity_type, plate.display_name),
+                         ("player-1", "minecraft:player", "Player"))
+        self.assertEqual((plate.relative_position.x, plate.relative_position.y,
+                          plate.relative_position.z), (1., 0., 2.))
+        self.assertEqual(perception.visible_entities, ())
+
+    def test_player_nameplates_reject_extra_fields_and_invalid_collections(self):
+        value = valid_payload_value()
+        perception = value["perception"]["value"]
+        plate = player_nameplate_value()
+        for extra in ("velocity", "health", "pose", "equipment", "server_entity_id"):
+            with self.subTest(extra=extra), self.assertRaises(ClientObservationPayloadError):
+                perception["visible_player_nameplates"] = [plate | {extra: 0}]
+                self.decode(value)
+        for invalid in (None, {}, [plate, plate], [plate | {"entity_type": "minecraft:zombie"}],
+                        [plate | {"display_name": ""}], [plate | {"track_id": ""}],
+                        [player_nameplate_value(f"player-{i}") for i in range(65)]):
+            with self.subTest(invalid_type=type(invalid)), self.assertRaises(ClientObservationPayloadError):
+                perception["visible_player_nameplates"] = invalid
+                self.decode(value)
 
     def test_air_query_failures_are_typed_bounded_and_unique(self):
         value = valid_payload_value()
@@ -348,6 +433,8 @@ class ClientObservationPayloadV3Tests(unittest.TestCase):
 
     def test_target_entity_cannot_reference_a_hidden_entity(self):
         value = valid_payload_value("interaction_v1")
+        value["perception"]["value"]["visible_player_nameplates"] = [player_nameplate_value("hidden")]
+        self.assertEqual(self.decode(value).perception.value.visible_player_nameplates[0].track_id, "hidden")
         value["targeting"]["value"] = dict(hit_kind="entity", block_position=None, entity_ref="hidden",
             face=None, hit_position=dict(x=1,y=64,z=1), distance_blocks=2.)
         with self.assertRaises(ClientObservationPayloadError):

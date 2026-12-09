@@ -1,6 +1,8 @@
 """Measure the formal lazy surface-planning entry on a known flat map."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 import argparse
 import json
 import math
@@ -12,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT))
 
-from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
+from mc2p.motion_nav.block_motion_traits import default_block_motion_catalog
 from mc2p.motion_nav.environment_identity import load_frozen_environment
 from mc2p.motion_nav.ground_motion import load_ground_motion_profile
 from mc2p.motion_nav.known_map_planner import (
@@ -35,10 +37,7 @@ def profiles():
     environment = load_frozen_environment(
         ROOT / "config/motion-navigation/environment-v1.json"
     )
-    catalog = BlockMotionCatalog.load(
-        ROOT / "config/motion-navigation/block-motion-traits-v1.json",
-        ROOT / "config/motion-navigation/vanilla-block-registry-1_21.json",
-    )
+    catalog = default_block_motion_catalog()
     ground = load_ground_motion_profile(
         ROOT / "config/motion-navigation/ordinary-ground-b07-v1.json",
         environment=environment, catalog=catalog,
@@ -97,9 +96,7 @@ def run_benchmark(*, size: int = 100, runs: int = 20,
         case_ms: list[float] = []
         for _ in range(runs):
             started = time.perf_counter_ns()
-            result = plan_known_surface_snapshot(
-                progress.snapshot, ground, step, request,
-            )
+            result = plan_known_surface_snapshot(progress.snapshot, ground, ActionProfiles({'step': step}), request)
             elapsed_ms = (time.perf_counter_ns() - started) / 1e6
             case_ms.append(elapsed_ms)
             planning_ms.append(elapsed_ms)
@@ -165,9 +162,7 @@ def run_benchmark(*, size: int = 100, runs: int = 20,
         maze_result = None
         for _ in range(min(runs, 5)):
             started = time.perf_counter_ns()
-            maze_result = plan_known_surface_snapshot(
-                maze_progress.snapshot, ground, step, maze_request,
-            )
+            maze_result = plan_known_surface_snapshot(maze_progress.snapshot, ground, ActionProfiles({'step': step}), maze_request)
             elapsed_ms = (time.perf_counter_ns() - started) / 1e6
             maze_ms.append(elapsed_ms)
             planning_ms.append(elapsed_ms)

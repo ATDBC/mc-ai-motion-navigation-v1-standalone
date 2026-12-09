@@ -21,11 +21,15 @@ Sensor model (deliberately simple, documented limits):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+import json
 import math
 from typing import Callable
 
-from mc2p.contracts.action_receipt import behavior_receipt_from_mapping
+from mc2p.contracts.action_receipt import (
+    behavior_receipt_from_mapping,
+)
+from mc2p.contracts.common import ContractViolation
 from mc2p.contracts.action_v1 import ActionSnapshotV1, MovementV1
 from mc2p.contracts.reset import ResetResultV0
 from mc2p.motion_nav.online_motion import ProjectionStatus, project_movement_command
@@ -39,11 +43,22 @@ from mc2p.motion_nav.world_model import (
 from mc2p.runtime.backend_v1 import BackendStepResultV1
 from tests.follow_v3_fixtures import follow_snapshot, observed_block
 from tests.test_action_receipt import receipt_value
+from tests.sim.event_impulses import EventImpulse
 
 BLOCK_RADIUS = 6
 MAX_DISTANCE = 16.0
 HALF_FOV_RADIANS = math.radians(60.0)
 SLAB_ID = "minecraft:smooth_stone_slab"
+ISOLATED_OAK_FENCE = "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]"
+# The test sensor uses the centered vanilla flower outline before model offset.
+EMPTY_COLLISION_OUTLINES = {
+    "minecraft:short_grass": Aabb(2/16, 0, 2/16, 14/16, 13/16, 14/16),
+    "minecraft:tall_grass": Aabb(0, 0, 0, 1, 1, 1),
+    "minecraft:poppy": Aabb(5/16, 0, 5/16, 11/16, 10/16, 11/16),
+    "minecraft:wither_rose": Aabb(5/16, 0, 5/16, 11/16, 10/16, 11/16),
+    "minecraft:torch": Aabb(6/16, 0, 6/16, 10/16, 10/16, 10/16),
+    "minecraft:snow": Aabb(0, 0, 0, 1, 1/8, 1),
+}
 
 
 def _block_state(block_id: str) -> tuple[str, dict[str, str]]:
@@ -61,7 +76,7 @@ def _block_state(block_id: str) -> tuple[str, dict[str, str]]:
 
 @dataclass(frozen=True, slots=True)
 class Scene:
-    """Solid blocks of a small test world; everything else in `volume` is air."""
+    """Blocks of a small test world; everything else in `volume` is air."""
 
     solids: dict[tuple[int, int, int], str]
     volume: tuple[tuple[int, int], tuple[int, int], tuple[int, int]]   # (x0,x1),(y0,y1),(z0,z1) inclusive
@@ -90,6 +105,8 @@ class Scene:
             )
         if material == "minecraft:snow":
             layers = int(state.get("layers", "1"))
+            if layers == 1:
+                return BlockGeometry.empty(material)
             if not 2 <= layers <= 8:
                 raise ValueError(f"invalid simulated snow layers: {block_id}")
             return BlockGeometry(
@@ -97,6 +114,8 @@ class Scene:
                     Aabb(0, 0, 0, 1, (layers - 1) / 8, 1),
                 ),
             )
+        if block_id == ISOLATED_OAK_FENCE:
+            return BlockGeometry(material, "boxes", (Aabb(.375, 0., .375, .625, 1.5, .625),))
         if material == "minecraft:oak_stairs":
             if state.get("half", "bottom") != "bottom" or state.get(
                     "shape", "straight") != "straight":
@@ -115,6 +134,8 @@ class Scene:
                 key=Aabb.as_tuple,
             ))
             return BlockGeometry(material, "boxes", boxes)
+        if material in EMPTY_COLLISION_OUTLINES:
+            return BlockGeometry.empty(material)
         return BlockGeometry.full_cube(material)
 
     def air_cells(self) -> tuple[tuple[int, int, int], ...]:
@@ -133,6 +154,50 @@ class Perturbations:
     impulses: dict[int, tuple[float, float, float]] = field(default_factory=dict)   # tick -> added velocity (b/tick)
     world_edits: dict[int, dict[tuple[int, int, int], str | None]] = field(default_factory=dict)
     omitted_receipt_ticks: frozenset[int] = frozenset()
+    rejected_ticks: frozenset[int] = frozenset()              # reject at admission, retain old input
+    event_impulses: EventImpulse | None = None
+    # Tick -> normalized horizontal direction x/z and vanilla knockback strength.
+    knockbacks: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    report_hurt_animation: bool = False
+
+
+@dataclass(slots=True)
+class HungerManager:
+    """Vanilla 1.21 food ticking for the normal-difficulty survival fixtures."""
+
+    food_level: int = 20
+    saturation: float = 5.0
+    exhaustion: float = 0.0
+    timer: int = 0
+    natural_regeneration: bool = True
+
+    def add_exhaustion(self, amount: float) -> None:
+        self.exhaustion = min(40.0, self.exhaustion + amount)
+
+    def tick(self, health: float) -> float:
+        if self.exhaustion > 4.0:
+            self.exhaustion -= 4.0
+            if self.saturation > 0.0:
+                self.saturation = max(0.0, self.saturation - 1.0)
+            else:
+                self.food_level = max(0, self.food_level - 1)
+        if self.natural_regeneration and 0.0 < health < 20.0 and self.food_level >= 18:
+            fast = self.food_level == 20 and self.saturation > 0.0
+            self.timer += 1
+            if self.timer >= (10 if fast else 80):
+                fuel = min(self.saturation, 6.0) if fast else 6.0
+                self.add_exhaustion(fuel)
+                self.timer = 0
+                return min(20.0, health + fuel / 6.0)
+        elif self.food_level == 0:
+            self.timer += 1
+            if self.timer >= 80:
+                self.timer = 0
+                if health > 1.0:
+                    return max(0.0, health - 1.0)
+        else:
+            self.timer = 0
+        return health
 
 
 class CalculatorBackend:
@@ -141,13 +206,20 @@ class CalculatorBackend:
 
     def __init__(self, clock: list[int], scene: Scene, start: tuple[float, float, float],
                  yaw_degrees: float = 0.0, *, perturbations: Perturbations | None = None,
-                 episode: str = "episode-sim", action_timing_v2: bool = False) -> None:
+                 episode: str = "episode-sim", action_timing_v2: bool = False,
+                 action_timing_v3: bool = False, natural_regeneration: bool = False) -> None:
+        if action_timing_v2 and action_timing_v3:
+            raise ValueError("calculator client timing schema is ambiguous")
         self.clock = clock
         from tests.sim.client_timing import ClientTimingSampler
-        self._client_timing = ClientTimingSampler(episode) if action_timing_v2 else None
-        self.negotiated_action_schema = ("mc2p.client_action.v2" if action_timing_v2
-                                         else "mc2p.client_action.v1")
+        self._client_timing = ClientTimingSampler(episode) if (action_timing_v2 or action_timing_v3) else None
+        self.negotiated_action_schema = (
+            "mc2p.client_action.v3" if action_timing_v3 else
+            "mc2p.client_action.v2" if action_timing_v2 else
+            "mc2p.client_action.v1"
+        )
         self._timing_event_cursor = 0
+        self._timing_rejections: dict[int, str] = {}
         self.response_timing = []
         self.scene = scene
         self.episode = episode
@@ -157,7 +229,9 @@ class CalculatorBackend:
         self.sequence = 0
         self.movement_tick = 1
         self.health = 20.0
+        self.hunger = HungerManager() if natural_regeneration else None
         self.damage_taken = 0.0
+        self.hurt_animation_ticks = 0
         self.actions: list[ActionSnapshotV1] = []
         self.applied: list[MovementV1] = []
         self.sampled_inputs: list[TickInput] = []
@@ -325,8 +399,7 @@ class CalculatorBackend:
                 "observer_distance_blocks": distance,
                 "lower_region_visible": lower_visible}
 
-    def observation(self, *, request_sequence_id=None, air_positions=()):
-        s = self.state
+    def _observe_blocks_and_air(self, air_positions):
         blocks = self._nearby_blocks()
         air_results = []
         for cell in sorted(set(tuple(p) for p in air_positions)):
@@ -345,9 +418,16 @@ class CalculatorBackend:
             if result["status"] == "visible_air":
                 # The V3 contract pairs every visual-air success with a resolved air cell.
                 blocks.append(observed_block(cell, "minecraft:air", kind="empty", sources=("air_query",)))
+        return blocks, air_results
+
+    def observation(self, *, request_sequence_id=None, air_positions=()):
+        s = self.state
+        blocks, air_results = self._observe_blocks_and_air(air_positions)
         snapshot = follow_snapshot(
             sequence=self.sequence, received=self.clock[0], position=s.position,
             blocks=tuple(blocks), episode=self.episode,
+            full_view_air=getattr(self, "full_view_air", False),
+            visible_air_cells=getattr(self, "visible_air_cells", None),
             yaw=math.degrees(s.yaw_radians), pitch=math.degrees(s.pitch_radians),
             self_changes={
                 "movement_tick_id": self.movement_tick,
@@ -361,6 +441,8 @@ class CalculatorBackend:
                 "horizontal_collision": s.horizontal_collision,
                 "vertical_collision": s.vertical_collision,
                 "health_points": self.health,
+                **({"hurt_animation_ticks": self.hurt_animation_ticks}
+                   if self.perturbations.report_hurt_animation else {}),
             },
         )
         if air_results:
@@ -373,10 +455,19 @@ class CalculatorBackend:
     def reset(self, request):
         if self._client_timing is not None:
             self._client_timing.reset(request.episode_id)
+            self._timing_event_cursor = 0
+            self._timing_rejections.clear()
             self.episode = request.episode_id
             self._pending_actions.clear()
         return ResetResultV0(request.request_id, request.episode_id, True,
                              replace(self.observation(), episode_id=request.episode_id))
+
+    def apply_damage(self, damage: float) -> None:
+        """Apply fixture damage and the optional client hurt animation."""
+        self.health -= damage
+        self.damage_taken += damage
+        if self.perturbations.report_hurt_animation:
+            self.hurt_animation_ticks = 10
 
     def advance(self, movement: MovementV1, look_yaw: float = 0.0, look_pitch: float = 0.0) -> None:
         """One game tick with the given (already arbitrated) input."""
@@ -386,6 +477,8 @@ class CalculatorBackend:
                 "inject changes through Perturbations.world_edits"
             )
         tick = self.movement_tick + 1
+        if self.perturbations.report_hurt_animation:
+            self.hurt_animation_ticks = max(0, self.hurt_animation_ticks - 1)
         perturbations_enabled = self._external_perturbations_enabled()
         world_edits = (
             self.perturbations.world_edits.get(tick, {})
@@ -417,6 +510,20 @@ class CalculatorBackend:
             pitch_radians=max(-math.pi / 2, min(math.pi / 2,
                               self.state.pitch_radians + math.radians(look_pitch))),
         )
+        if (tick in self.perturbations.knockbacks and self._external_impulses_enabled()):
+            self._record_perturbation_dispatch("knockback", tick)
+            direction_x, direction_z, strength = self.perturbations.knockbacks[tick]
+            vx, vy, vz = state.velocity_blocks_per_tick
+            velocity = (
+                vx / 2 + direction_x * strength,
+                min(.4, vy / 2 + .4) if state.on_ground else vy,
+                vz / 2 + direction_z * strength,
+            )
+            # EntityVelocityUpdateS2CPacket encodes the complete server velocity.
+            state = replace(state, velocity_blocks_per_tick=tuple(
+                math.trunc(max(-3.9, min(3.9, component)) * 8000) / 8000
+                for component in velocity))
+            self._record_perturbation("knockback", tick)
         projected = project_movement_command(state, movement)
         if projected.status is not ProjectionStatus.READY or projected.tick_input is None:
             projected = project_movement_command(state, MovementV1())
@@ -428,6 +535,17 @@ class CalculatorBackend:
         if result.next_state is None:
             raise RuntimeError(f"calculator stopped: {result.status} {getattr(result, 'reasons', ())}")
         next_state = result.next_state
+        if self.perturbations.event_impulses is not None:
+            impulse = self.perturbations.event_impulses.observe(
+                tick, state, next_state, enabled=self._external_impulses_enabled(),
+            )
+            if impulse is not None:
+                impulse_kind = "external_push" if impulse[2] >= 0.0 else "external_push_backward"
+                self._record_perturbation_dispatch(impulse_kind, tick)
+                next_state = replace(next_state, velocity_blocks_per_tick=tuple(
+                    velocity + added for velocity, added in zip(next_state.velocity_blocks_per_tick, impulse)
+                ))
+                self._record_perturbation(impulse_kind, tick)
         if self._external_impulses_enabled() and tick in self.perturbations.impulses:
             impulse_kind = (
                 "external_push"
@@ -443,6 +561,14 @@ class CalculatorBackend:
             damage = max(0.0, math.ceil(max(falling_from, next_state.fall_distance_blocks) - 3.0))
             self.health -= damage
             self.damage_taken += damage
+        if self.hunger is not None:
+            if "takeoff" in result.events:
+                self.hunger.add_exhaustion(.2 if next_state.sprinting else .05)
+            if next_state.on_ground and next_state.sprinting:
+                dx = next_state.position[0] - state.position[0]
+                dz = next_state.position[2] - state.position[2]
+                self.hunger.add_exhaustion(.001 * math.floor(100 * math.hypot(dx, dz) + .5))
+            self.health = self.hunger.tick(self.health)
         self.state = next_state
         self.movement_tick = tick
         self.applied.append(movement)
@@ -476,7 +602,8 @@ class CalculatorBackend:
             self.response_timing.append({"request_sequence_id": action.request_sequence_id,
                 "waited_ticks": self.movement_tick - response_start_tick,
                 "waited_ns": (self.movement_tick - response_start_tick) * 50_000_000})
-        return self._step_response(action, observation_request, sample_state)
+        result = self._step_response(action, observation_request, sample_state)
+        return result
 
     def _step_response(
         self,
@@ -538,17 +665,43 @@ class CalculatorBackend:
             receipt_value_mapping["reason"] = reason
         if self._client_timing is not None:
             from dataclasses import asdict
-            receipt_value_mapping.update(schema_version="mc2p.client_action_receipt.v4",
-                timing_events=[asdict(event) for event in
-                    self._client_timing.events[self._timing_event_cursor:]])
+            events = self._client_timing.events[self._timing_event_cursor:]
+            receipt_value_mapping.update(schema_version=(
+                "mc2p.client_action_receipt.v5" if self.negotiated_action_schema == "mc2p.client_action.v3"
+                else "mc2p.client_action_receipt.v4"),
+                timing_events=[asdict(event) for event in events])
+            if status is None:
+                rejection = self._timing_rejections.pop(action.request_sequence_id, None)
+                if rejection is not None:
+                    receipt_value_mapping.update(status="rejected", reason=rejection)
+                elif any(event.request_sequence_id == action.request_sequence_id
+                        and event.status.value == "window_missed" for event in events):
+                    # Schedule expiry does not call the executor's rejection
+                    # observer. Its pending status survives; WINDOW_MISSED is
+                    # the ledger's real termination fact for this request.
+                    receipt_value_mapping.update(status="pending_confirmation", reason="window_pending")
             self._timing_event_cursor = len(self._client_timing.events)
         receipt = behavior_receipt_from_mapping(receipt_value_mapping)
         return BackendStepResultV1(observation, 0, False, False, receipt)
+
 
     def free_tick(self) -> None:
         """Advance client physics with any accepted in-flight lease after release."""
         self.clock[0] += 50_000_000
         self._sample_command(None)
+
+    def stall_python(self, ticks: int) -> None:
+        """Stop driver calls while the client keeps sampling and simulating."""
+        if type(ticks) is not int or ticks < 0:
+            raise ValueError("Python stall ticks must be a nonnegative integer")
+        for _ in range(ticks):
+            self.free_tick()
+
+    def stall_client(self, milliseconds: int) -> None:
+        """Advance wall time without consuming any movement sample."""
+        if type(milliseconds) is not int or milliseconds < 0:
+            raise ValueError("client stall milliseconds must be a nonnegative integer")
+        self.clock[0] += milliseconds * 1_000_000
 
     def stop_external_perturbations(self) -> None:
         """Stop future test disturbances without discarding accepted commands.
@@ -619,6 +772,7 @@ class CalculatorBackend:
         active_look = active if ready and sample_state in {"neutral", "leased"} else None
         look_yaw = 0.0 if active_look is None else active_look.look.yaw_delta_degrees
         look_pitch = 0.0 if active_look is None else active_look.look.pitch_delta_degrees
+        self.apply_sampled_operation(active_look, look_yaw, look_pitch)
         self.advance(movement, look_yaw, look_pitch)
         self.applied_commands.append((tick, applied_request if sample_state in {"neutral", "leased"} else None, movement))
         self.sample_states.append(sample_state)
@@ -652,6 +806,9 @@ class CalculatorBackend:
     def timing_admissions(self):
         return 0 if self._client_timing is None else self._client_timing.admissions
 
+    def apply_sampled_operation(self, action, look_yaw, look_pitch):
+        """Entity fixtures dispatch accepted one-shot effects before movement."""
+
     def _sample_timed_command(self, action):
         tick = self.movement_tick + 1
         if action is not None:
@@ -666,8 +823,21 @@ class CalculatorBackend:
         ready = [item for item in self._pending_actions if item[0] <= tick]
         self._pending_actions = [item for item in self._pending_actions if item[0] > tick]
         for _, request in sorted(ready, key=lambda item: item[1].request_sequence_id):
-            self._client_timing.admit(request, tick, self.clock[0], self.sequence - 1)
+            try:
+                if (self._external_perturbations_enabled()
+                        and tick in self.perturbations.rejected_ticks):
+                    self._client_timing.reject_admission(request, tick, self.clock[0], self.sequence - 1)
+                    self._timing_rejections[request.request_sequence_id] = "injected_admission_rejection"
+                    self._record_perturbation("reject_input", tick)
+                else:
+                    self._client_timing.admit(request, tick, self.clock[0], self.sequence - 1)
+            except ContractViolation as error:
+                self._client_timing.report_rejection(request, tick)
+                self._timing_rejections[request.request_sequence_id] = str(error)
         selected = self._client_timing.sample(tick, self.clock[0])
+        self.apply_sampled_operation(
+            selected.owner if selected.state in {"neutral", "leased"} else None,
+            selected.look.yaw_delta_degrees, selected.look.pitch_delta_degrees)
         self.advance(selected.movement, selected.look.yaw_delta_degrees, selected.look.pitch_delta_degrees)
         sequence = None if selected.owner is None else selected.owner.request_sequence_id
         active = selected.state in {"neutral", "leased", "default_active"}

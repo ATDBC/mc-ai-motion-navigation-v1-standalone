@@ -1,0 +1,49 @@
+..FEFE
+======================================================================
+ERROR: test_public_subset_recomputes_without_private_logs_and_rejects_missing_file (tests.motion_nav.test_d129_invalid_harness.D129InvalidHarnessTests.test_public_subset_recomputes_without_private_logs_and_rejects_missing_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d129_invalid_harness.py", line 175, in test_public_subset_recomputes_without_private_logs_and_rejects_missing_file
+    manifest = json.loads((RUN10 / "classification-manifest.json").read_text("utf-8"))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\.venv\Lib\pathlib.py", line 1058, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors) as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\My_project\mc_ai\.venv\Lib\pathlib.py", line 1044, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: 'evidence\\motion_navigation\\d123-proof-and-transport-v1\\d128\\smoke-run-10\\classification-manifest.json'
+
+======================================================================
+ERROR: test_source_checkout_can_additionally_verify_the_full_manifest (tests.motion_nav.test_d129_invalid_harness.D129InvalidHarnessTests.test_source_checkout_can_additionally_verify_the_full_manifest)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d129_invalid_harness.py", line 156, in test_source_checkout_can_additionally_verify_the_full_manifest
+    evidence = validator.load_invalid_harness_evidence(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: load_invalid_harness_evidence() got an unexpected keyword argument 'verify_full_manifest'
+
+======================================================================
+FAIL: test_public_manifest_hash_mismatch_stops_before_evidence_parsing (tests.motion_nav.test_d129_invalid_harness.D129InvalidHarnessTests.test_public_manifest_hash_mismatch_stops_before_evidence_parsing)
+----------------------------------------------------------------------
+ValueError: D129 run-10 manifest hash differs: source-run/client-0/trace.jsonl
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d129_invalid_harness.py", line 171, in test_public_manifest_hash_mismatch_stops_before_evidence_parsing
+    with self.assertRaisesRegex(ValueError, "classification manifest hash"):
+AssertionError: "classification manifest hash" does not match "D129 run-10 manifest hash differs: source-run/client-0/trace.jsonl"
+
+======================================================================
+FAIL: test_run10_raw_manifest_and_seven_way_conjunction_pass (tests.motion_nav.test_d129_invalid_harness.D129InvalidHarnessTests.test_run10_raw_manifest_and_seven_way_conjunction_pass)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\motion_nav\test_d129_invalid_harness.py", line 28, in test_run10_raw_manifest_and_seven_way_conjunction_pass
+    self.assertEqual(result["manifest"]["verified_file_count"], 4)
+AssertionError: 50 != 4
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.181s
+
+FAILED (failures=2, errors=2)

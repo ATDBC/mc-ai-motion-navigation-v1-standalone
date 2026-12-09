@@ -1,4 +1,11 @@
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
+from mc2p.motion_nav.motion_risk import TaskDamageBudget
+
 from mc2p.motion_nav.async_work import (
     AsyncComputationScope, AsyncWorkIdentity, AsyncWorkKind, AsyncWorkWindow,
 )
@@ -28,10 +35,10 @@ from mc2p.motion_nav.motion_candidate import (
     _state_satisfies_verified_exit,
 )
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
-from mc2p.motion_nav.motion_solver import SolveResult, SolveStatus, solve_one_cell_gap
+from mc2p.motion_nav.motion_solver import SolveResult, SolveStatus, solve_air_transition
 from mc2p.motion_nav.motion_coordination import (
     GapPreparationResult, GapPreparationStatus, MotionRouteCoordinator,
-    _planned_gap_request, prepare_planned_gap_motion,
+    _planned_air_transition_request, prepare_planned_air_transition,
 )
 from mc2p.motion_nav.motion_worker import (
     GapMotionSolveResult, MotionSolverWorker, _execute_job,
@@ -54,14 +61,18 @@ from mc2p.motion_nav.movement_transition import MovementMode
 
 def solved_candidate():
     anchor, world, target, _ = fixture()
-    from mc2p.motion_nav.motion_solver import GapSolveRequest, LandingRegion
+    from mc2p.motion_nav.motion_solver import AirTransitionSolveRequest, LandingRegion
     from mc2p.motion_nav.online_motion import CandidateExecutionWindow
-    request = GapSolveRequest(
+    request = AirTransitionSolveRequest(
+        kind='jump_gap',
         direction=(0, 1),
         landing=LandingRegion(*target),
         execution_window=CandidateExecutionWindow(11, 12),
+        max_candidates=12,
+        max_ticks=20,
+        policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
     )
-    result = solve_one_cell_gap(anchor, world, request)
+    result = solve_air_transition(anchor, world, request)
     assert result.status is SolveStatus.SOLVED
     candidate = VerifiedMotionCandidate(
         proof=result.proof,
@@ -84,14 +95,14 @@ def solved_candidate():
 
 
 def solve_planned_gap(route, action_index, anchor, world, intended_start_tick):
-    request, reason = _planned_gap_request(
+    request, reason = _planned_air_transition_request(
         route, action_index, anchor,
         CandidateExecutionWindow(
             intended_start_tick, intended_start_tick + 1,
         ),
-    )
+     damage_budget=TaskDamageBudget(), policies=DEFAULT_AIR_TRANSITION_POLICIES)
     assert request is not None, reason
-    return solve_one_cell_gap(anchor, world, request)
+    return solve_air_transition(anchor, world, request)
 
 
 def pending_domain_result(coordinator, connection, revision, result, anchor):
@@ -500,7 +511,7 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
             observation_sequence_id=anchor.observation_sequence_id + 1,
             movement_tick_id=12,
             physics_state=replace(
-                candidate.proof.trajectory[1],
+                candidate.proof.trajectory[2],
                 movement_tick_id=12,
                 on_ground=False,
             ),
@@ -649,7 +660,9 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
 
     def test_observed_neutral_sample_can_confirm_a_missed_neutral_command(self):
         from mc2p.motion_nav.motion_solver import (
-            GapSolveRequest, _prove_delayed_starts, _replay_verified_commands,
+            AirTransitionSolveRequest,
+            _prove_delayed_starts,
+            _replay_verified_commands,
         )
         anchor, candidate = self.admitted()
         commands = list(candidate.proof.commands)
@@ -659,8 +672,15 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
         # Changing a fixed command requires replaying its inputs and states;
         # keep this receipt fixture a complete, internally consistent proof.
         _, world, _, _ = fixture()
-        request = GapSolveRequest(candidate.proof.direction, candidate.proof.landing,
-                                  candidate.proof.execution_window).as_air_transition()
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            candidate.proof.direction,
+            candidate.proof.landing,
+            candidate.proof.execution_window,
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
+        )
         primary, failure = _replay_verified_commands(
             anchor.physics_state, tuple(commands), world, request, start_tick=11)
         self.assertIsNone(failure)
@@ -792,7 +812,7 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
             observation_sequence_id=anchor.observation_sequence_id + 1,
             movement_tick_id=disturbed_tick,
             physics_state=replace(
-                anchor.physics_state,
+                proof.trajectory[disturbed_tick - 10],
                 movement_tick_id=disturbed_tick,
                 on_ground=False,
             ),
@@ -846,7 +866,7 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
             changed_cells=(candidate.proof.world_dependencies[0],),
         )
 
-        self.assertIs(decision.state, VerifiedMotionExecutorState.FAILED)
+        self.assertIs(decision.state, VerifiedMotionExecutorState.INPUT_LOST)
         self.assertEqual(decision.reason, "world_dependency_changed_during_execution")
         self.assertEqual(decision.movement, MovementV1())
 
@@ -899,7 +919,7 @@ class VerifiedMotionExecutorTests(unittest.TestCase):
             ),
         )
         terminal = executor.decide(landed, ledger)
-        self.assertEqual(terminal.state, VerifiedMotionExecutorState.FAILED)
+        self.assertEqual(terminal.state, VerifiedMotionExecutorState.INPUT_LOST)
         self.assertEqual(decision.movement, MovementV1())
 
 
@@ -947,10 +967,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ),)),
             planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         return anchor, physics_world, active, executor
 
     def test_supported_gap_requires_precomputed_result_without_inline_solving(self):
@@ -959,11 +976,11 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         )
 
         with patch(
-            "mc2p.motion_nav.motion_coordination.solve_one_cell_gap",
+            "mc2p.motion_nav.motion_coordination.solve_air_transition",
             side_effect=AssertionError("control path must not solve inline"),
             create=True,
         ):
-            prepared = prepare_planned_gap_motion(
+            prepared = prepare_planned_air_transition(
                 active, 0, anchor, physics_world,
                 candidate_revision=1, intended_start_tick=11,
             )
@@ -974,6 +991,42 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         self.assertEqual(prepared.reason, "precomputed_required")
         self.assertIsNone(prepared.solve_result)
         self.assertIsNone(prepared.candidate)
+
+    def unstarted_verified_gap(self, route_id):
+        anchor, physics_world, active, executor = self.coordinator_fixture(route_id)
+        solved = solve_planned_gap(active, 0, anchor, physics_world, 11)
+        prepared = prepare_planned_air_transition(
+            active, 0, anchor, physics_world,
+            candidate_revision=1, intended_start_tick=11, precomputed=solved,
+        )
+        self.assertIs(prepared.status, GapPreparationStatus.READY)
+        frame = self.frame(physics_world._world, anchor.physics_state, 1)
+        executor.start(active.action_route, frame, verified_motion=(prepared.candidate,))
+        self.assertFalse(executor.current_verified_action_started())
+        return anchor, executor, frame
+
+    def test_discard_unstarted_input_lost_proof_returns_to_waiting_for_motion(self):
+        anchor, executor, frame = self.unstarted_verified_gap("discard-input-lost")
+        executor.state = ActionRouteState.INPUT_LOST
+
+        self.assertTrue(executor.discard_unstarted_verified_motion())
+
+        self.assertIs(executor.state, ActionRouteState.RUNNING)
+        self.assertFalse(executor.has_verified_motion(0))
+        decision = executor.decide(frame, state_anchor=anchor,
+            input_ledger=InputApplicationLedger())
+        self.assertIs(decision.state, ActionRouteState.RUNNING)
+        self.assertEqual(decision.reason_code, "awaiting_verified_motion")
+        self.assertFalse(decision.submit_input)
+
+    def test_discard_unstarted_failed_proof_preserves_failed_state(self):
+        _, executor, _ = self.unstarted_verified_gap("discard-failed")
+        executor.state = ActionRouteState.FAILED
+
+        self.assertTrue(executor.discard_unstarted_verified_motion())
+
+        self.assertIs(executor.state, ActionRouteState.FAILED)
+        self.assertFalse(executor.has_verified_motion(0))
 
     def test_motion_coordinator_requires_explicit_task_ledger(self):
         _, _, active, executor = self.coordinator_fixture("explicit-ledger")
@@ -1068,7 +1121,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             coordinator.start(frame)
             connection = coordinator._connection_id(1)
             with patch(
-                "mc2p.motion_nav.motion_coordination.prepare_planned_gap_motion",
+                "mc2p.motion_nav.motion_coordination.prepare_planned_air_transition",
                 return_value=rejected,
             ):
                 for revision in (1, 2, 3):
@@ -1145,6 +1198,34 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
                 "motion_solver_retry_exhausted",
             )
             self.assertEqual(ledger.total_recovery_starts, 0)
+
+    def test_async_missing_cells_require_a_current_result(self):
+        missing = ((0, 63, 3),)
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                anchor, world, active, executor = self.coordinator_fixture()
+                clock = [1]
+                retry = RetryLedger(active.goal_id)
+                frame = self.frame(world._world, anchor.physics_state, 1)
+                worker = MotionSolverWorker(max_pending=1)
+                self.addCleanup(worker.close)
+                coordinator = MotionRouteCoordinator(
+                    active, executor, worker, retry_ledger=retry, clock_ns=lambda: clock[0],
+                    computation_scope=AsyncComputationScope(active.world_session, retry.task_id, 1),
+                )
+                coordinator.start(frame)
+                result = pending_domain_result(coordinator, coordinator._connection_id(0), 1,
+                    SolveResult(SolveStatus.NEEDS_WORLD, missing_cells=missing), anchor)
+                if expired:
+                    clock[0] += 1_100_000_000
+                self.assertFalse(coordinator._accept_result(result, anchor, world, (),
+                                 current_scope=coordinator.computation_scope))
+                if expired:
+                    self.assertIsNone(coordinator.terminal_failure)
+                else:
+                    decision = coordinator.decide(frame, anchor, InputApplicationLedger(),
+                        world, changed_cells=(), current_scope=coordinator.computation_scope)
+                    self.assertEqual(decision.missing_cells, missing)
 
     def test_entry_change_before_submission_shares_one_local_chain(self):
         anchor, physics_world, active, executor = self.coordinator_fixture(
@@ -1378,10 +1459,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         )
         _, physics_world, _, _ = fixture()
         world = physics_world._world
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         executor.start(
             route, self.frame(world, anchor.physics_state, 1),
             verified_motion=(admitted,),
@@ -1487,16 +1565,13 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             action_route, planning_generation=2,
         )
         solved = solve_planned_gap(active, 1, anchor, physics_world, 11)
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 1, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
             precomputed=solved,
         )
         self.assertIs(prepared.status, GapPreparationStatus.READY)
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         current_frame = self.frame(
             physics_world._world, anchor.physics_state, 1,
         )
@@ -1549,10 +1624,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ),),
         )
         _, physics_world, _, _ = fixture()
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         with self.assertRaises(ContractViolation):
             executor.start(
                 route, self.frame(physics_world._world, anchor.physics_state, 1),
@@ -1585,15 +1657,12 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             action_route, planning_generation=2,
         )
         solved = solve_planned_gap(active, 0, anchor, physics_world, 11)
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
             precomputed=solved,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         frame = self.frame(physics_world._world, anchor.physics_state, 1)
         executor.start(action_route, frame)
 
@@ -1605,10 +1674,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         self.assertFalse(waiting.submit_input)
         self.assertEqual(waiting.reason_code, "awaiting_verified_motion")
 
-        cancelled_executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        cancelled_executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         cancelled_executor.start(action_route, frame)
         cancelled_executor.cancel()
         for _ in range(3):
@@ -1655,10 +1721,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.0, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         frame = self.frame(physics_world._world, anchor.physics_state, 1)
         ledger = InputApplicationLedger(max_records=64)
         with MotionSolverWorker(max_pending=4) as worker:
@@ -1731,10 +1794,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.0, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         frame = self.frame(physics_world._world, misaligned_state, 1)
         ledger = InputApplicationLedger(max_records=64)
         with MotionSolverWorker(max_pending=4) as worker:
@@ -1825,10 +1885,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.3, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         current_frame = self.frame(
             physics_world._world, anchor.physics_state, 1,
         )
@@ -1939,10 +1996,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.0, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         frame = self.frame(physics_world._world, anchor.physics_state, 1)
         ledger = InputApplicationLedger(max_records=64)
         worker = MotionSolverWorker(max_pending=4)
@@ -1991,10 +2045,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.0, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         worker = MotionSolverWorker(max_pending=4)
         ledger = InputApplicationLedger(max_records=64)
         try:
@@ -2075,10 +2126,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             ExecutableCorridor((start_id, end_id), (), 2.0, end_id),
             action_route, planning_generation=2,
         )
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         current_frame = self.frame(
             physics_world._world, anchor.physics_state, 1,
         )
@@ -2101,7 +2149,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
                 retryable=True,
             )
             with patch(
-                "mc2p.motion_nav.motion_coordination.prepare_planned_gap_motion",
+                "mc2p.motion_nav.motion_coordination.prepare_planned_air_transition",
                 return_value=rejected,
             ):
                 for revision in (1, 2):
@@ -2158,7 +2206,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         _, physics_world, _, _ = fixture()
         solved = solve_planned_gap(active, 0, anchor, physics_world, 11)
 
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
             precomputed=solved,
@@ -2171,7 +2219,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         from mc2p.motion_nav.motion_solver import SOLVER_ID
         self.assertEqual(prepared.candidate.proof.solver_id, SOLVER_ID)
 
-        changed = prepare_planned_gap_motion(
+        changed = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=2, intended_start_tick=11,
             changed_cells=(prepared.candidate.proof.world_dependencies[0],),
@@ -2180,7 +2228,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         self.assertIs(changed.status, GapPreparationStatus.ADMISSION_REJECTED)
         self.assertEqual(changed.reason, "world_dependency_changed")
 
-        wrong_connection = prepare_planned_gap_motion(
+        wrong_connection = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=3, intended_start_tick=11,
             precomputed=SolveResult(
@@ -2218,7 +2266,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             action_route, planning_generation=3,
         )
         solved = solve_planned_gap(active, 0, anchor, physics_world, 11)
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
             precomputed=solved,
@@ -2243,11 +2291,19 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         self.assertIs(admission.status, MotionCandidateStatus.NEEDS_REVALIDATION)
         self.assertIsNone(admission.candidate)
         from mc2p.motion_nav.motion_worker import GapMotionSolveJob, MotionJobOperation
-        from mc2p.motion_nav.motion_solver import GapSolveRequest
+        from mc2p.motion_nav.motion_solver import AirTransitionSolveRequest
         from mc2p.motion_nav.online_motion import CandidateExecutionWindow
         refreshed = _execute_job(GapMotionSolveJob(
             "delayed-route/action-0", 1, later, physics_world,
-            GapSolveRequest((0, 1), reusable.proof.landing, CandidateExecutionWindow(14, 15)),
+            AirTransitionSolveRequest(
+                'jump_gap',
+                (0, 1),
+                reusable.proof.landing,
+                CandidateExecutionWindow(14, 15),
+                max_candidates=12,
+                max_ticks=20,
+                policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
+            ),
             operation=MotionJobOperation.REVALIDATE, proof=reusable.proof,
         ))
         rebound = replace(reusable, proof=refreshed.solve_result.proof)
@@ -2294,7 +2350,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
         )
 
         solved = solve_planned_gap(active, 0, anchor, physics_world, 11)
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
             precomputed=solved,
@@ -2309,10 +2365,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             prepared.candidate.proof.exit_state.velocity_blocks_per_tick[0], 0,
         )
 
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         executor.start(
             action_route,
             self.frame(physics_world._world, anchor.physics_state, 1),
@@ -2379,7 +2432,7 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             action_route, planning_generation=1,
         )
 
-        prepared = prepare_planned_gap_motion(
+        prepared = prepare_planned_air_transition(
             active, 0, anchor, physics_world,
             candidate_revision=1, intended_start_tick=11,
         )
@@ -2388,6 +2441,98 @@ class VerifiedMotionRouteIntegrationTests(unittest.TestCase):
             prepared.status, GapPreparationStatus.UNSUPPORTED_ROUTE_ACTION,
         )
         self.assertEqual(prepared.reason, "landing_region_narrower_than_body")
+
+
+class VerifiedStartConditionTests(unittest.TestCase):
+    def setUp(self):
+        self.state = fixture()[0].physics_state
+
+    def test_field_policy_covers_each_physics_field_once(self):
+        from collections import Counter
+        from dataclasses import fields
+        from mc2p.motion_nav.motion_candidate import _VERIFIED_START_FIELDS
+        from mc2p.motion_nav.physics_types import PhysicsState
+
+        entries = [entry for group in _VERIFIED_START_FIELDS.values() for entry in group]
+        self.assertEqual(Counter(name for name, _ in entries),
+                         Counter(field.name for field in fields(PhysicsState)))
+        self.assertTrue(all(reason.strip() for _, reason in entries))
+
+    def test_nonmovement_changes_and_food_with_same_sprint_eligibility_pass(self):
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+
+        for changes in ({"pitch_radians": .5}, {"saturation_points": 4.99},
+                        {"food_points": 19}):
+            with self.subTest(changes=changes):
+                self.assertTrue(verified_start_state_matches(
+                    replace(self.state, **changes), self.state))
+        self.assertTrue(verified_start_state_matches(
+            replace(self.state, food_points=0), replace(self.state, food_points=6)))
+        self.assertFalse(verified_start_state_matches(
+            replace(self.state, food_points=6), replace(self.state, food_points=7)))
+
+    def test_effect_identity_is_a_multiset_and_ignores_duration(self):
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+        from mc2p.motion_nav.physics_types import PhysicsEffect
+
+        effect = PhysicsEffect("minecraft:blindness", 0, 10)
+        expected = replace(self.state, status_effects=(effect,))
+        self.assertTrue(verified_start_state_matches(
+            replace(expected, status_effects=(replace(effect, duration_ticks=0),)), expected))
+        for effects in ((), (effect, effect), (replace(effect, amplifier=1),),
+                        (PhysicsEffect("minecraft:resistance", 0, 10),)):
+            with self.subTest(effects=effects):
+                self.assertFalse(verified_start_state_matches(
+                    replace(expected, status_effects=effects), expected))
+
+    def test_strict_conditions_reject_each_material_change(self):
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+        from mc2p.motion_nav.world_model import WorldSessionId
+
+        changes = dict(
+            ruleset_id="other-rules", state_schema="other-schema",
+            session=WorldSessionId("other-session"), pose="crouching",
+            body_width=.61, body_height=1.7, on_ground=False,
+            supporting_block_pos=(0, 63, 0),
+            horizontal_collision=True, vertical_collision=False,
+            sprinting=True, sneaking=True, jumping_cooldown_ticks=1,
+            fall_distance_blocks=.01, movement_speed_attribute=.11,
+            step_height_blocks=.7, gravity_attribute=.09,
+            jump_strength_attribute=.43, game_mode="creative", swimming=True,
+            submerged_in_water=True, climbing=True, fall_flying=True,
+            flying=True, allow_flying=True, is_using_item=True,
+        )
+        for name, value in changes.items():
+            with self.subTest(field=name):
+                self.assertNotEqual(value, getattr(self.state, name))
+                self.assertFalse(verified_start_state_matches(
+                    replace(self.state, **{name: value}), self.state))
+
+    def test_strict_float_conditions_keep_four_ulp_boundary(self):
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+
+        value = self.state.body_height
+        self.assertTrue(verified_start_state_matches(
+            replace(self.state, body_height=value + 4 * math.ulp(value)), self.state))
+        self.assertFalse(verified_start_state_matches(
+            replace(self.state, body_height=value + 5 * math.ulp(value)), self.state))
+
+    def test_continuous_angle_and_tick_boundaries_remain_unchanged(self):
+        from mc2p.motion_nav.motion_candidate import verified_start_state_matches
+
+        for name in ("position", "velocity_blocks_per_tick"):
+            values = getattr(self.state, name)
+            with self.subTest(field=name):
+                self.assertTrue(verified_start_state_matches(replace(
+                    self.state, **{name: (values[0] + 5e-8, *values[1:])}), self.state))
+                self.assertFalse(verified_start_state_matches(replace(
+                    self.state, **{name: (values[0] + 2e-7, *values[1:])}), self.state))
+        self.assertTrue(verified_start_state_matches(replace(
+            self.state, yaw_radians=2 * math.pi + 5e-8), self.state))
+        self.assertFalse(verified_start_state_matches(replace(
+            self.state, yaw_radians=2e-7), self.state))
+        self.assertFalse(verified_start_state_matches(replace(
+            self.state, movement_tick_id=self.state.movement_tick_id + 1), self.state))
 
 
 if __name__ == "__main__":

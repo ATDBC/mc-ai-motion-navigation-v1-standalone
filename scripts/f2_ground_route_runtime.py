@@ -29,7 +29,7 @@ from mc2p.motion_nav.action_route_executor import ActionRouteState
 from mc2p.motion_nav.body_control import StopCause
 from mc2p.motion_nav.segment_entry import SegmentEntryWindow
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue
 from scripts.control_probe_core import append_jsonl, write_json_atomic
 from scripts.continuous_height_runtime import _self_health
 from scripts.f2_ground_route_evidence import terminal_controller_evidence, timing_summary, digest
@@ -716,7 +716,8 @@ def run_f2_ground_route_runtime(runtime, backend, episode, directory, deadline_n
                             entry_late_gate["maximum_entry_speed_blocks_per_second"]
                         )
                     append_jsonl(directory/"f2-frames.jsonl",{"trial":row["id"],**sample})
-                    if result.report.failure is not None:
+                    if (result.report.failure is not None
+                            and not remote_rejection_can_continue(runtime, result)):
                         raise RuntimeError(str(result.report.failure))
                 frame = runtime.navigation_observation_adapter.latest_frame
                 formal_goal = evaluate_observed_goal(frame,current_goal,current_goal.risk_policy_id)

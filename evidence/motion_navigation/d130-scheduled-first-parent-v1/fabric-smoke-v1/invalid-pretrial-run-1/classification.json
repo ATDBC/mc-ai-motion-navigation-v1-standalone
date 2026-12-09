@@ -1,0 +1,13 @@
+{
+  "classification": "INVALID_PRETRIAL_RUN/fixture-assembly",
+  "sessions": 0,
+  "counts_as_valid_attempt": false,
+  "primary_failure": {
+    "message": "Fabric trial environment has no movement tick",
+    "type": "RuntimeError"
+  },
+  "source_run": "D:\\My_project\\mc_ai\\artifacts\\fabric-deployment\\20261022T165013985796Z-037cadd8",
+  "cleanup_passed": true,
+  "schema": "mc2p.d130-invalid-pretrial-run.v1",
+  "product_conclusion": null
+}

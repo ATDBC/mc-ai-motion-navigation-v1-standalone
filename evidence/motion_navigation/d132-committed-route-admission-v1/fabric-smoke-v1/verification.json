@@ -1,0 +1,31 @@
+{
+  "schema": "mc2p.d132-fabric-smoke-verification.v1",
+  "status": "PASS",
+  "checks": {
+    "formal_d128_jdk_entry_used": true,
+    "harness_semantic_hashes_recorded": true,
+    "production_raw_hashes_recorded": true,
+    "offline_preflight_pass": true,
+    "product_failure_typed": true,
+    "fixed_proof_solved": true,
+    "committed_route_admission_succeeded": true,
+    "parent_dispatched": true,
+    "request_never_applied": true,
+    "body_safe": true,
+    "cleanup_tail_recorded": true,
+    "fabric_valid_completed_zero": true,
+    "remaining_smokes_not_run": true,
+    "matrix_not_run": true,
+    "targeted_regression_83_of_83": true
+  },
+  "targeted_regression": {
+    "passed": 83,
+    "total": 83,
+    "modules": [
+      "tests.motion_nav.test_d132_committed_route_admission",
+      "tests.motion_nav.test_d131_scheduled_revalidation",
+      "tests.motion_nav.test_d122_fabric_timing",
+      "tests.motion_nav.test_standalone_export"
+    ]
+  }
+}

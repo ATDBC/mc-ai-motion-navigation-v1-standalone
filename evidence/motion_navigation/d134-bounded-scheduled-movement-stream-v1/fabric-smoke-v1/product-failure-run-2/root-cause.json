@@ -1,0 +1,54 @@
+{
+  "artifact_run": "20261023T185437585363Z-fd74a830",
+  "classification": "PRODUCT_PROTOCOL_FAILURE",
+  "counts_as_attempt": true,
+  "decision": {
+    "matrix": "NOT_RUN",
+    "next": "new decision and RED through DeploymentStepV3 formal decoder",
+    "remaining_smoke": "STOPPED"
+  },
+  "observed": {
+    "client_exception": "IllegalArgumentException",
+    "java_receipt_returned": false,
+    "last_on_ground": true,
+    "last_physics_tick": 32,
+    "last_position": [
+      0.5,
+      64.0,
+      -5.17
+    ],
+    "message_class": "deployment step nesting",
+    "python_dispatched_stream": true,
+    "source": "DeploymentStepV3.java:76",
+    "stream_applications": 0
+  },
+  "request": {
+    "command_count": 26,
+    "default_activation_tick": 62,
+    "default_valid_for_ticks": 9,
+    "encoded_step_bytes": 4026,
+    "first_effect_window": [
+      36,
+      36
+    ],
+    "first_tick": 36,
+    "generation_id": "committed-22c798ffab3d4cdb856187a09965c96b",
+    "last_tick": 61,
+    "request_sequence_id": 12
+  },
+  "root_cause": {
+    "actual_max_depth": 6,
+    "file": "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/DeploymentStepV3.java",
+    "first_rejected_path": "$.action.scheduled_movement_stream.commands[0].movement.forward",
+    "limit": "depth <= 5",
+    "line": 76,
+    "missing_gate": "DeploymentStepV3Test only covered scheduled_movement_stream=null; D134 Java tests decoded ClientActionRequest directly"
+  },
+  "schema": "mc2p.d134-fabric-product-failure-root-cause.v2",
+  "scope": {
+    "fixture_or_environment": false,
+    "movement_algorithm": false,
+    "production_protocol_parser": true,
+    "proof_or_window": false
+  }
+}

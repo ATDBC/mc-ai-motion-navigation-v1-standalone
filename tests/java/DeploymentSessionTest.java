@@ -25,6 +25,10 @@ public class DeploymentSessionTest {
         DeploymentSession v3 = DeploymentSession.decode(bytes(timed), TOKEN);
         if (!v3.actionSchemaVersion().equals("mc2p.client_action.v2"))
             throw new AssertionError("V2 action schema negotiation lost");
+        String streamed = timed.replace("mc2p.client_action.v2", "mc2p.client_action.v3");
+        DeploymentSession v3Stream = DeploymentSession.decode(bytes(streamed), TOKEN);
+        if (!v3Stream.actionSchemaVersion().equals("mc2p.client_action.v3"))
+            throw new AssertionError("V3 action schema negotiation lost");
         reject(bytes(timed.replace("mc2p.client_action.v2", "mc2p.client_action.v1")));
         for (String bad : new String[]{"{}", "[]", good + " {}", good.replace("session.v2", "session.v0"),
                 good.replace("deployment:1", "../bad space"), good.replace("deployment:1", ""),

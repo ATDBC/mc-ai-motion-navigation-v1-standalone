@@ -1,0 +1,29 @@
+{
+  "schema": "mc2p.d130-public-invalid-harness-manifest.v1",
+  "full_manifest": {
+    "path": "manifest.json",
+    "sha256": "0c69ea7f59de5513e62b6c748d6aae0319e2620ac46ef30754273969f36f4f5d"
+  },
+  "files": [
+    {
+      "path": "source-run/client-0/d123-transport/d123-south-0-timely.json",
+      "bytes": 128354,
+      "sha256": "d2ef375f5f37033645b0e0f386ae96552aa4c44163cb739a4cf28fbea4458d34"
+    },
+    {
+      "path": "source-run/client-0/ftick-events/segment-00000000.jsonl",
+      "bytes": 113427,
+      "sha256": "9765a5b8ba4f59da3860e4606063e99d2c19d88e1ecb97259c0f550bc0c6b793"
+    },
+    {
+      "path": "source-run/client-0/physics-tick-events/segment-00000000.jsonl",
+      "bytes": 128939,
+      "sha256": "c6641539c3644f2cd7b6f57d1047e1f4a30cc2dfa17d3e28cf6deedf3c2ae75a"
+    },
+    {
+      "path": "source-run/client-0/trace.jsonl",
+      "bytes": 2400535,
+      "sha256": "08a780a0ec212f04a66ec50164f2febf700fed8280cdd70076edd079a10d7510"
+    }
+  ]
+}

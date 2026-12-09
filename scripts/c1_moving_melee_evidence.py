@@ -4,23 +4,21 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from mc2p.contracts.observation import Vec3V0
 from mc2p.runtime.segmented_trace import iter_segmented_jsonl
 from mc2p.runtime.trace import trace_projection
 from mc2p.skills.engagement_memory import (
-    EngagementEventKind, EngagementStateV1, TargetPositionFactV1,
-    TargetPositionSource, advance_engagement, event_from_observation,
+    EngagementEventKind, EngagementStateV1,
+    advance_engagement, event_from_observation,
     resolve_target_position,
 )
 from mc2p.skills.fixed_melee import CombatTargetV1, MAX_COARSE_ATTACK_DISTANCE_BLOCKS
 from mc2p.skills.moving_melee import MovingMeleePhase, decide_moving_melee
 from mc2p.skills.melee_strike_driver import MeleeStrikeOutcome
-from mc2p.skills.moving_target import decide_moving_goal
 from scripts.c1_melee_evidence import _observation_from_record
 
 
 CAUSAL_LAYERS = (
-    "engagement_memory", "moving_decision", "moving_goal",
+    "engagement_memory", "moving_decision",
     "skill_execution", "arbitration_output", "motion_attack_result",
 )
 MAX_RECORDS = 100_000
@@ -37,19 +35,6 @@ def _failure(layer: str, reason: str, replayed: int) -> dict:
     }
 
 
-def _vec(raw: dict) -> Vec3V0:
-    return Vec3V0(raw["x"], raw["y"], raw["z"])
-
-
-def _fact(raw: dict) -> TargetPositionFactV1:
-    return TargetPositionFactV1(
-        raw["track_id"], TargetPositionSource(raw["source"]),
-        _vec(raw["relative_position"]), _vec(raw["relative_velocity"]),
-        raw["observation_sequence_id"], raw["received_at_monotonic_ns"],
-        raw.get("health_points"), raw.get("max_health_points"), raw.get("is_dead"),
-    )
-
-
 def _target(payload: dict) -> CombatTargetV1:
     return CombatTargetV1(
         payload["task_id"], payload["goal_id"], payload["target_revision"],
@@ -58,14 +43,12 @@ def _target(payload: dict) -> CombatTargetV1:
 
 
 def _replay_rows(rows: list[dict]) -> dict:
-    observations, engagement_states, engagement_facts, moving_goals = {}, {}, {}, {}
+    observations, engagement_states, engagement_facts = {}, {}, {}
     ordered_intents, dispatches, steps = set(), {}, {}
     replayed = 0
-    saw_engagement = saw_goal = saw_dispatch = False
+    saw_engagement = saw_dispatch = False
     if (not any(row.get("record_type") == "moving_engagement" for row in rows)
-            and any(row.get("record_type") in {
-                "moving_melee_decision", "moving_goal_decision",
-            } for row in rows)):
+            and any(row.get("record_type") == "moving_melee_decision" for row in rows)):
         return _failure("incomplete_evidence", "engagement_chain_missing", replayed)
     for row in rows:
         record_type, payload = row.get("record_type"), row.get("payload")
@@ -158,36 +141,8 @@ def _replay_rows(rows: list[dict]) -> dict:
                 if trace_projection(decision) != payload.get("decision"):
                     return _failure("moving_decision", "moving_decision_replay_mismatch", replayed)
                 replayed += 1
-            elif record_type == "moving_goal_decision":
-                target = _target(payload)
-                key = (target.task_id, target.revision)
-                observation = observations[payload["observation_sequence_id"]]
-                fact, fact_sequence, fact_target = engagement_facts[key]
-                own = observation.self_state.value
-                if (fact_sequence != observation.sequence_id
-                        or fact_target != target
-                        or own is None
-                        or trace_projection(fact) != payload.get("fact")
-                        or trace_projection(own.position) != payload.get("self_position")):
-                    return _failure(
-                        "moving_goal", "goal_input_not_from_engagement", replayed,
-                    )
-                previous = moving_goals.get(key)
-                if trace_projection(previous) != payload.get("previous"):
-                    return _failure("moving_goal", "moving_goal_predecessor_mismatch", replayed)
-                decision = decide_moving_goal(
-                    fact, own.position,
-                    payload["scope_id"], payload["deadline_ns"], previous=previous,
-                )
-                if trace_projection(decision) != payload.get("decision"):
-                    return _failure("moving_goal", "moving_goal_replay_mismatch", replayed)
-                if payload.get("adopted") is True:
-                    moving_goals[key] = decision
-                saw_goal = True
-                replayed += 1
         except (KeyError, TypeError, ValueError) as error:
             layer = ("engagement_memory" if record_type == "moving_engagement" else
-                     "moving_goal" if record_type == "moving_goal_decision" else
                      "moving_decision")
             return _failure(layer, "cannot_reconstruct:" + str(error), replayed)
 
@@ -202,7 +157,7 @@ def _replay_rows(rows: list[dict]) -> dict:
         receipt = step.get("backend_result", {}).get("receipt")
         if type(receipt) is not dict or not receipt.get("status"):
             return _failure("motion_attack_result", "receipt_missing", replayed)
-    if replayed == 0 or not saw_engagement or not saw_goal or not saw_dispatch:
+    if replayed == 0 or not saw_engagement or not saw_dispatch:
         return _failure("incomplete_evidence", "decision_or_runtime_chain_missing", replayed)
     return {
         "schema_version": "mc2p.c1-moving-melee-replay.v2",

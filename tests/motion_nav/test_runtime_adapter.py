@@ -81,6 +81,17 @@ class B02RuntimeAdapterTests(unittest.TestCase):
         self.assertEqual(frame.body.food_points, 7)
         self.assertEqual(frame.body.saturation_points, 1.5)
 
+    def test_item_use_and_active_hand_follow_the_latest_observation(self):
+        adapter = NavigationObservationAdapter()
+        for sequence, hand in ((1, "off_hand"), (2, "main_hand"), (3, None)):
+            snapshot = valid_snapshot_v3(sequence=sequence)
+            own = replace(snapshot.self_state.value, is_using_item=hand is not None,
+                          active_hand=hand, item_use_ticks_remaining=10 if hand else 0)
+            observed = adapter.ingest(replace(
+                snapshot, self_state=replace(snapshot.self_state, value=own)))
+            self.assertEqual(observed.body.is_using_item, hand is not None)
+            self.assertEqual(observed.body.active_hand, hand)
+
     def test_new_episode_replaces_world_owner_and_rejects_old_snapshot(self):
         adapter = NavigationObservationAdapter()
         first = adapter.ingest(replace(valid_snapshot_v3(sequence=1), episode_id="one"))

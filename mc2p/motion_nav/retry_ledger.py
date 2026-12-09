@@ -141,6 +141,13 @@ class RecoveryLimitStatus(StrEnum):
     TARGET_ACTIONS_STOPPED = "target_actions_stopped"
 
 
+REOPENABLE_PERSISTENT_LIMIT_STATUSES = frozenset({
+    RecoveryLimitStatus.PERSISTENT_RATE_EXHAUSTED,
+    RecoveryLimitStatus.NO_PROGRESS_EXHAUSTED,
+    RecoveryLimitStatus.SINGLE_RECOVERY_EXHAUSTED,
+})
+
+
 @dataclass(frozen=True, slots=True)
 class RecoveryIdentity:
     """A task-local ordered identity; labels are diagnostic only."""
@@ -311,6 +318,11 @@ class RetryLedger:
     @property
     def active_recovery_id(self) -> RecoveryIdentity | None:
         return self._active_recovery_identity
+
+    @property
+    def demand_state(self) -> TaskDemandState:
+        """Demand witnessed by the current control frame."""
+        return self._demand_state
 
     @property
     def active_recovery_started_ns(self) -> int | None:
@@ -514,6 +526,29 @@ class RetryLedger:
         """Recheck the task clock immediately before a recovery is charged."""
         return self._check_task_limits(self._task_now_ns())
 
+    def reopen_persistent_after_limit(self, *, demand_changed: bool) -> bool:
+        """Reopen a quiescent persistent budget with room in its rate window."""
+        if type(demand_changed) is not bool:
+            raise ContractViolation("retry ledger demand change must be boolean")
+        if (self._policy.kind is not RecoveryBudgetKind.PERSISTENT
+                or self._active_recovery_identity is not None
+                or self._waits
+                or self._progress_capacity_exhausted
+                or self._limit_status not in REOPENABLE_PERSISTENT_LIMIT_STATUSES):
+            return False
+        now_ns = self._task_now_ns()
+        self._prune_recovery_history(now_ns)
+        if len(self._recovery_starts) >= self._policy.maximum_recoveries:
+            return False
+        if (self._limit_status is not RecoveryLimitStatus.PERSISTENT_RATE_EXHAUSTED
+                and not demand_changed):
+            return False
+        self._limit_status = RecoveryLimitStatus.ALLOWED
+        self._last_true_progress_ns = now_ns
+        if self._demand_state is TaskDemandState.TERMINAL_CLEANUP:
+            self._terminal_cleanup_no_progress_elapsed_ns = 0
+        return True
+
     def can_resume_same_task_continuation(self) -> bool:
         """Recheck the task clock before issuing continuation evidence."""
         now_ns = self._task_now_ns()
@@ -574,7 +609,9 @@ class RetryLedger:
                 and now_ns - self._active_recovery_started_ns
                 >= self._policy.maximum_recovery_ns):
             self._limit_status = RecoveryLimitStatus.SINGLE_RECOVERY_EXHAUSTED
-        elif (self._demand_state is TaskDemandState.UNMET
+        # Preserve the existing limit reason while a released task waits to reopen.
+        elif (self._limit_status is RecoveryLimitStatus.ALLOWED
+              and self._demand_state is TaskDemandState.UNMET
               and self._last_true_progress_ns is not None
               and now_ns - self._last_true_progress_ns
               >= self._policy.maximum_no_progress_ns):
@@ -668,6 +705,8 @@ class RetryLedger:
             key = (evidence.kind, evidence.fact_id)
         self._prune_recent_progress(now_ns)
         if key in self._recent_progress:
+            # Repeated passage keeps the identity recent without granting progress.
+            self._recent_progress[key] = now_ns
             return False
         if len(self._recent_progress) >= _MAX_RECENT_PROGRESS_IDENTITIES:
             self._progress_capacity_exhausted = True

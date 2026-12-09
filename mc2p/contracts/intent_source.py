@@ -81,6 +81,8 @@ class ControlFrameProposalV1:
     intents: tuple[OrderedIntentV1, ...] = ()
     observation_request: ObservationRequestV3 | None = None
     task_events: tuple[ControlFrameEventV1, ...] = ()
+    legacy_navigation_window_intent_ids: tuple[str, ...] = ()
+    preloaded_motion_intent_ids: tuple[str, ...] = ()
     schema_version: str = field(default='mc2p.control-frame-proposal.v1', init=False)
 
     def __post_init__(self) -> None:
@@ -89,6 +91,9 @@ class ControlFrameProposalV1:
                 or len(self.intents) > ORDERED_SOURCE_CAPACITY):
             raise ContractViolation('control frame intents must be a bounded ordered tuple')
         identities = tuple(intent.intent.intent_id for intent in self.intents)
+        for names in (self.legacy_navigation_window_intent_ids, self.preloaded_motion_intent_ids):
+            if type(names) is not tuple or any(name not in identities for name in names):
+                raise ContractViolation('control frame transport metadata must name its own intents')
         if len(set(identities)) != len(identities):
             raise ContractViolation('control frame contains duplicate intent identities')
         if (self.observation_request is not None

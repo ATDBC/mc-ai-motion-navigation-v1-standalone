@@ -1,17 +1,18 @@
 """B10-A online motion anchors, applied-input ledger and command projection."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from enum import StrEnum
 import math
 from uuid import uuid4
 
 from mc2p.contracts.action_receipt import (
-    ClientBehaviorReceipt, ClientBehaviorReceiptV2, ClientBehaviorReceiptV3, ClientBehaviorReceiptV4,
-    ClientInputApplicationV1, ClientTimingStatusV1,
+    ClientBehaviorReceipt, ClientBehaviorReceiptV2, ClientBehaviorReceiptV3,
+    ClientBehaviorReceiptV4, ClientBehaviorReceiptV5,
+    ClientInputApplicationV1,
+    ClientTimingStatusV1,
 )
 from mc2p.contracts.action_v1 import ActionSnapshotV1, LookV1, MovementV1
-from mc2p.contracts.motion_activation import InputStreamCommandFact
 from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
 from mc2p.motion_nav.physics_types import PhysicsRuleset, PhysicsState, TickInput
 from mc2p.motion_nav.world_model import WorldSessionId
@@ -45,6 +46,15 @@ class InputResponsibilityDisposition(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class GroundHandoffAnchor:
+    """Observed grounded body identity for the ordinary-route offer gate."""
+
+    session: WorldSessionId
+    observation_sequence_id: int
+    movement_tick_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class InputResponsibilityAssessment:
     disposition: InputResponsibilityDisposition
     blocking_sequences: tuple[int, ...] = ()
@@ -63,10 +73,10 @@ class InputResponsibilityAssessment:
 
 def input_responsibility_status(
     ledger: InputApplicationLedger | None,
-    anchor: StateAnchor | None = None,
+    anchor: StateAnchor | GroundHandoffAnchor | None = None,
     *, previous_sequence_floor: int = 0,
 ) -> InputResponsibilityStatus:
-    """Old ambiguous input is cleared only by a later verified body anchor."""
+    """Old ambiguous input is cleared only by later anchored body evidence."""
     if ledger is None:
         return InputResponsibilityStatus.CLEAR
     ambiguous = False
@@ -104,7 +114,7 @@ def input_responsibility_status(
 
 def assess_input_responsibility(
     ledger: InputApplicationLedger | None,
-    anchor: StateAnchor | None = None,
+    anchor: StateAnchor | GroundHandoffAnchor | None = None,
     *, previous_sequence_floor: int = 0,
 ) -> InputResponsibilityAssessment:
     """Assess present ownership without rewriting an ambiguous past input.
@@ -181,7 +191,6 @@ class InputApplicationRecord:
     applied_ticks: tuple[int, ...] = ()
     samples: tuple[ClientInputApplicationV1, ...] = ()
     resolved_at_tick: int | None = None
-    stream_command: InputStreamCommandFact | None = None
     default_samples: tuple[ClientInputApplicationV1, ...] = ()
     default_resolved_at_tick: int | None = None
 
@@ -205,10 +214,6 @@ class InputApplicationRecord:
             raise ContractViolation("applied ticks must be sorted and unique")
         if len(self.applied_ticks) != len(self.samples):
             raise ContractViolation("applied tick and sample records disagree")
-        if (self.stream_command is not None
-                and (type(self.stream_command) is not InputStreamCommandFact
-                     or self.stream_command.sequence != self.control_sequence)):
-            raise ContractViolation("stream fact must bind this actual command")
 
 
 def input_application_has_finished(record: InputApplicationRecord, *, by_tick: int | None = None) -> bool:
@@ -241,13 +246,17 @@ class InputApplicationLedger:
     """Bounded application history maintained by the eventual MotorGateway."""
 
     def __init__(self, *, max_records: int = 64,
-                 action_timing_v2: bool = False) -> None:
+                 action_timing_v2: bool = False,
+                 action_timing_v3: bool = False) -> None:
         if type(max_records) is not int or max_records < 1:
             raise ContractViolation("input ledger limit must be positive")
         if type(action_timing_v2) is not bool:
             raise ContractViolation("input ledger timing capability must be bool")
+        if type(action_timing_v3) is not bool:
+            raise ContractViolation("input ledger stream capability must be bool")
         self._max_records = max_records
-        self._action_timing_v2 = action_timing_v2
+        self._action_timing_v2 = action_timing_v2 or action_timing_v3
+        self._action_timing_v3 = action_timing_v3
         self._ledger_identity = "ledger-" + uuid4().hex
         self._records: dict[int, InputApplicationRecord] = {}
         self._observed_samples: dict[int, ClientInputApplicationV1] = {}
@@ -273,32 +282,16 @@ class InputApplicationLedger:
         """Whether reset negotiated client-side windows and safe defaults."""
         return self._action_timing_v2
 
-    def bind_stream(self, sequence: int, *, generation_id: str, command_index: int) -> InputStreamCommandFact:
-        """Annotate an actual submitted command; never reserve a future sequence."""
-        record = self.record(sequence)
-        if record is None:
-            raise ContractViolation("stream binding requires an actual input record")
-        fact = InputStreamCommandFact._from_native_references(sequence, generation_id, command_index)
-        if record.stream_command is not None:
-            if record.stream_command != fact:
-                raise ContractViolation("actual command is already bound to another stream")
-            return record.stream_command
-        if any(item.stream_command is not None
-               and item.stream_command.generation_id == generation_id
-               and item.stream_command.command_index == command_index for item in self._records.values()):
-            raise ContractViolation("stream command index already names another actual sequence")
-        self._records[sequence] = replace(record, stream_command=fact)
-        return fact
+    @property
+    def action_timing_v3(self) -> bool:
+        """Whether reset negotiated action v3 and receipt v5."""
+        return self._action_timing_v3
 
-    def stream_command(self, sequence: int) -> InputStreamCommandFact | None:
-        record = self.record(sequence)
-        return None if record is None else record.stream_command
+    @property
+    def last_dropped_input_samples(self) -> int | None:
+        """Cumulative dropped samples reported by the last observed receipt."""
+        return self._last_dropped_input_samples
 
-    def check_submission_capacity(self) -> None:
-        """Read the existing capacity before an activation commit, without eviction."""
-        if (len(self._records) >= self._max_records
-                and not any(input_application_has_finished(item) for item in self._records.values())):
-            raise InputLedgerCapacityExceeded("input ledger is full of unresolved records")
 
     def establish_baseline(
         self,
@@ -396,6 +389,7 @@ class InputApplicationLedger:
             and record.default_resolved_at_tick is None
             and default.activation_tick == at_tick
         )
+
 
     def active_default_response_hold_ns(self, *, next_tick: int) -> int:
         """Nominal time through the installed default's exhaustion boundary."""
@@ -544,14 +538,28 @@ class InputApplicationLedger:
         *,
         confirmed_not_applied_sequence: int | None = None,
     ) -> tuple[InputApplicationRecord, ...]:
-        if type(receipt) not in (ClientBehaviorReceiptV2, ClientBehaviorReceiptV3, ClientBehaviorReceiptV4):
+        if type(receipt) not in (
+                ClientBehaviorReceiptV2, ClientBehaviorReceiptV3,
+                ClientBehaviorReceiptV4, ClientBehaviorReceiptV5):
             raise ContractViolation("input ledger requires a formal behavior receipt")
+        if type(receipt) is ClientBehaviorReceiptV5:
+            if self._records.get(receipt.request_sequence_id) is None:
+                raise ContractViolation("input receipt has no request record")
+            receipt = ClientBehaviorReceiptV4(**{
+                field.name: (
+                    "mc2p.client_action_receipt.v4"
+                    if field.name == "schema_version" else
+                    getattr(receipt, field.name)
+                )
+                for field in fields(ClientBehaviorReceiptV4)
+            })
         if confirmed_not_applied_sequence is not None:
             require_nonnegative_int(
                 confirmed_not_applied_sequence,
                 "confirmed not-applied sequence",
             )
-            if (type(receipt) is not ClientBehaviorReceiptV4
+            if (type(receipt) not in {
+                    ClientBehaviorReceiptV4, ClientBehaviorReceiptV5}
                     or receipt.status != "rejected"
                     or receipt.request_sequence_id != confirmed_not_applied_sequence):
                 raise ContractViolation(
@@ -918,11 +926,6 @@ def project_movement_command(state: PhysicsState, command: MovementV1, *,
     yaw = state.yaw_radians if movement_yaw_radians is None else movement_yaw_radians
     if type(yaw) not in (int, float) or not math.isfinite(float(yaw)):
         raise ContractViolation("movement yaw must be finite")
-    if state.is_using_item:
-        return ProjectionResult(
-            ProjectionStatus.UNSUPPORTED,
-            reasons=("item_slowdown_not_supported",),
-        )
     # ClientBehaviorInput samples the discrete keys after applying the
     # vanilla crouch slowdown. The physics calculator consumes sampled axes.
     sampled_factor = .3 if command.sneak else 1.0

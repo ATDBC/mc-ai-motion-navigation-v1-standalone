@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
+from mc2p.contracts.action_v1 import MovementV1
 from mc2p.contracts.common import ContractViolation, require_identifier
 from mc2p.motion_nav.body_control import (
     HandoffDisposition, HandoffEvidence, StopCause,
@@ -12,7 +13,7 @@ from mc2p.motion_nav.navigation_owners import PendingGoalRevision
 from mc2p.motion_nav.planning_coordinator import (
     PlanningAttemptPermitKind, PlanningCoordinator, PlanningFailure,
 )
-from mc2p.motion_nav.known_map_planner import PlanningRequest, SurfacePlanningRequest
+from mc2p.motion_nav.known_map_planner import SurfacePlanningRequest
 from mc2p.motion_nav.world_model import BlockPos
 from mc2p.motion_nav.retry_ledger import (
     ProgressEvidence, RecoveryFinishEvidence, RecoveryFinishKind,
@@ -305,11 +306,14 @@ class NavigationHandoffCoordinator:
 
     def _stage_limit_failure(
         self, status: RecoveryLimitStatus, *, cause: StopCause | None = None,
+        reason_prefix: str | None = None,
     ) -> None:
         current = self._stop_request
         if self.accepted_ending:
             return
         reason = self._limit_reason(status)
+        if reason_prefix is not None:
+            reason = f"{reason_prefix}_{reason}"
         if current is None:
             self._stop_request = NavigationStopRequest(
                 cause or self._recovery_cause or StopCause.MOTION_UNSOLVABLE, reason,
@@ -388,6 +392,29 @@ class NavigationHandoffCoordinator:
             raise ContractViolation("replanning cannot complete before body handoff")
         self._recovery_cause = None
 
+    def finish_replanning_handoff(
+        self, frame: NavigationFrame, *, handoff: HandoffEvidence,
+        budget: RetryLedger | None,
+    ) -> None:
+        """Finish recovery only after the supervisor transfers real input."""
+        request = self._stop_request
+        if (request is None
+                or request.destination is not HandoffDestination.REPLAN
+                or self._pending_goal is not None):
+            raise ContractViolation("moving recovery handoff requires same-task replanning")
+        if (type(frame) is not NavigationFrame
+                or type(handoff) is not HandoffEvidence
+                or handoff.world_session != frame.session
+                or handoff.observation_sequence_id != frame.body.sequence_id
+                or handoff.disposition is not HandoffDisposition.TRANSFERABLE
+                or handoff.movement == MovementV1()):
+            raise ContractViolation("moving recovery completion requires selected successor evidence")
+        self._finish_recovery_from_handoff(
+            request, budget=budget, handoff=handoff, frame=frame,
+        )
+        self._stop_request = None
+        self._recovery_cause = None
+
     @property
     def stop_request(self) -> NavigationStopRequest | None:
         return self._stop_request
@@ -414,12 +441,12 @@ class NavigationHandoffCoordinator:
 
     def stage_planning_failure(
         self, failure: PlanningFailure,
-        current_request: PlanningRequest | SurfacePlanningRequest,
+        current_request: SurfacePlanningRequest,
         *, planning: PlanningCoordinator,
     ) -> bool:
         """Keep the current request's negative fact until its body owner releases."""
         if (type(failure) is not PlanningFailure
-                or type(current_request) not in {PlanningRequest, SurfacePlanningRequest}
+                or type(current_request) is not SurfacePlanningRequest
                 or type(planning) is not PlanningCoordinator):
             raise ContractViolation("planning handoff requires its typed failure, request and producer")
         if (failure.request_id != current_request.request_id
@@ -484,9 +511,12 @@ class NavigationHandoffCoordinator:
         missing_cells: tuple[BlockPos, ...] = (),
         activity_permit: RecoveryActivityPermit | None = None,
         recovery_identity: RecoveryIdentity | None = None,
+        exhausted_reason_prefix: str | None = None,
     ) -> RecoveryRequestResult:
         require_identifier(request_id, "navigation recovery request")
         require_identifier(reason, "navigation recovery reason")
+        if exhausted_reason_prefix is not None:
+            require_identifier(exhausted_reason_prefix, "recovery exhaustion reason prefix")
         if type(destination) is not HandoffDestination or type(cause) is not StopCause:
             raise ContractViolation("navigation recovery requires typed purpose and cause")
         if (type(retry_cause) is not RetryCause or type(missing_cells) is not tuple
@@ -533,7 +563,9 @@ class NavigationHandoffCoordinator:
             current_limit = budget.current_limit_status()
             if current_limit is not RecoveryLimitStatus.ALLOWED:
                 self._recovery_cause = cause
-                self._stage_limit_failure(current_limit, cause=cause)
+                self._stage_limit_failure(
+                    current_limit, cause=cause, reason_prefix=exhausted_reason_prefix,
+                )
                 self._activity_consumed = True
                 return RecoveryRequestResult(
                     RecoveryRequestStatus.LIMIT_EXHAUSTED,
@@ -544,7 +576,9 @@ class NavigationHandoffCoordinator:
             registration = budget.begin_recovery(recovery_identity, retry_cause)
             if registration.status is not RecoveryLimitStatus.ALLOWED:
                 self._recovery_cause = cause
-                self._stage_limit_failure(registration.status, cause=cause)
+                self._stage_limit_failure(
+                    registration.status, cause=cause, reason_prefix=exhausted_reason_prefix,
+                )
                 return RecoveryRequestResult(
                     RecoveryRequestStatus.LIMIT_EXHAUSTED,
                     registration.status,

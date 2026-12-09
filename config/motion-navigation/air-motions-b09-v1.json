@@ -6,33 +6,12 @@
     "tick_seconds": 0.05,
     "ground_model_id": "ordinary-ground-v1"
   },
-  "verified_gap_solver": {
-    "solver_id": "r4-moving-one-cell-gap-command-search-v1",
-    "maximum_entry_speed_blocks_per_second": 3.0,
-    "direction_check_minimum_speed_blocks_per_second": 0.5,
-    "maximum_velocity_heading_error_degrees": 5.0,
-    "templates": [
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": 1, "post_jump_ticks": 1},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": 0, "post_jump_ticks": 0},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": -1, "post_jump_ticks": 1},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": -1, "post_jump_ticks": 2},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": -1, "post_jump_ticks": 3},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": -1, "post_jump_ticks": 4},
-      {"pre_jump_forward_ticks": 0, "post_jump_axis": -1, "post_jump_ticks": 5},
-      {"pre_jump_forward_ticks": 1, "post_jump_axis": 0, "post_jump_ticks": 0},
-      {"pre_jump_forward_ticks": 1, "post_jump_axis": -1, "post_jump_ticks": 1},
-      {"pre_jump_forward_ticks": 1, "post_jump_axis": -1, "post_jump_ticks": 2},
-      {"pre_jump_forward_ticks": 1, "post_jump_axis": -1, "post_jump_ticks": 3},
-      {"pre_jump_forward_ticks": 1, "post_jump_axis": -1, "post_jump_ticks": 4}
-    ]
-  },
   "profiles": [
     {
       "profile_id": "fabric-1_21-ordinary-gap-one-cell-b09-v1",
       "mode": "jump_gap",
       "horizontal_cells": 2,
       "target_height_delta_blocks": 0.0,
-      "jump_input": true,
       "sprint_input": true,
       "minimum_food_points": 7,
       "entry": {
@@ -64,17 +43,12 @@
           [0.0, 0.0, 1.904449916],
           [0.0, 0.0, 1.926026493],
           [0.0, 0.0, 1.937807306]
-        ],
-        "departure_release_progress_blocks": 0.0,
-        "forward_release_progress_blocks": 0.4,
-        "maximum_departure_wait_ticks": 4,
-        "maximum_airborne_ticks": 16
+        ]
       },
       "landing": {
         "horizontal_radius_blocks": 0.28,
         "level_tolerance_blocks": 0.1,
         "maximum_exit_speed_blocks_per_second": 0.15,
-        "maximum_settle_ticks": 10,
         "recovery_forward_blocks": 0.1
       },
       "maximum_fall_distance_blocks": 0.0,
@@ -93,7 +67,6 @@
       "mode": "controlled_drop",
       "horizontal_cells": 1,
       "target_height_delta_blocks": -1.0,
-      "jump_input": false,
       "sprint_input": false,
       "minimum_food_points": 0,
       "entry": {
@@ -122,17 +95,12 @@
           [0.0, -1.0, 1.200207872],
           [0.0, -1.0, 1.223132985],
           [0.0, -1.0, 1.235650098]
-        ],
-        "departure_release_progress_blocks": 0.7,
-        "forward_release_progress_blocks": 0.72,
-        "maximum_departure_wait_ticks": 8,
-        "maximum_airborne_ticks": 12
+        ]
       },
       "landing": {
         "horizontal_radius_blocks": 0.34,
         "level_tolerance_blocks": 0.1,
         "maximum_exit_speed_blocks_per_second": 0.15,
-        "maximum_settle_ticks": 10,
         "recovery_forward_blocks": 0.1
       },
       "maximum_fall_distance_blocks": 1.0,

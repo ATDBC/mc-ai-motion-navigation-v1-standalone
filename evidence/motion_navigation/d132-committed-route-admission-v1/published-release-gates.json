@@ -1,0 +1,48 @@
+{
+  "date": "2026-10-23",
+  "fabric_run": false,
+  "java": {
+    "source_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "source_overlay": "PASS",
+    "standalone_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "standalone_overlay": "PASS"
+  },
+  "next_gate": "independent_review",
+  "note": "The original stopped d132-3 logs and this rerun's raw logs remain in the source repository but are excluded from the source-only snapshot to prevent self-reference.",
+  "platform": "Windows",
+  "previous_stop_manifest_sha256": "f87ec809233426df783fe948ef925cee40bde4629570f6813ca8f67434995896",
+  "raw_evidence_manifest_file_count": 28,
+  "raw_evidence_manifest_sha256": "9bd719ab802f7dd7f5492593cc454c1eba69bd430edf522c2017f3d3c827e759",
+  "schema": "mc2p.d132-published-release-gates.v1",
+  "smoke_authorized": false,
+  "source": {
+    "forward": {
+      "modules": 221,
+      "tests": 2886
+    },
+    "reverse": {
+      "modules": 221,
+      "tests": 2886
+    }
+  },
+  "standalone": {
+    "forward": {
+      "modules": 220,
+      "tests": 2862
+    },
+    "reverse": {
+      "modules": 220,
+      "tests": 2862
+    },
+    "selected_source_files": 3779,
+    "tree_files": 3781,
+    "verify_files": 3780
+  },
+  "status": "PASS"
+}

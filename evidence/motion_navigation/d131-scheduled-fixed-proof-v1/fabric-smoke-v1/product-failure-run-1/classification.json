@@ -1,0 +1,25 @@
+{
+  "schema": "mc2p.d131-fabric-smoke-product-failure.v1",
+  "status": "PRODUCT_FAILURE",
+  "stage": "local_admission",
+  "reason": "committed_main_suffix_execution_not_enabled",
+  "anchor_tick": 26,
+  "scheduled_tick": 38,
+  "scheduled_fixed_proof_solved": true,
+  "parent_dispatched": false,
+  "counts_as_valid_attempt": true,
+  "counts_as_product_failure": true,
+  "health_start": 20.0,
+  "health_final": 20.0,
+  "final_grounded": true,
+  "close_report": {
+    "source_released": true,
+    "driver_source_released": false,
+    "session_closed": true,
+    "worker_closed": true,
+    "prewarm_closed": true,
+    "runtime_closed": true
+  },
+  "stop_rule": "the formal scheduled proof existed; a later protocol or admission failure is a product result",
+  "next_action": "stop remaining smoke runs and matrix; decide how the formal route admission path supplies the committed executor"
+}

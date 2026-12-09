@@ -22,7 +22,7 @@ class PlanningOwnershipGateTests(unittest.TestCase):
     def test_only_coordinator_calls_planner_submit_and_poll(self):
         offenders = []
         pattern = re.compile(
-            r"\.(?:submit_surface_snapshot|submit_snapshot|poll_latest)\("
+            r"\.(?:submit_surface_snapshot|poll_latest)\("
             r"|\b(?:self\.)?_planner\.poll_available\("
         )
         for path, source in self.production_sources().items():
@@ -61,7 +61,6 @@ class PlanningOwnershipGateTests(unittest.TestCase):
         forbidden = (
             "PlanningPipelineState",
             "submit_surface_snapshot(",
-            "submit_snapshot(",
             "poll_latest(",
             "poll_available(",
             "_snapshot_builder",

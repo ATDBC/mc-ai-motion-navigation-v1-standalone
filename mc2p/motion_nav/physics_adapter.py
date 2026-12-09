@@ -5,18 +5,19 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from mc2p.contracts.common import ContractViolation
+from mc2p.motion_nav.body_state import POSE_HEIGHTS
 from mc2p.motion_nav.physics_types import (
     PhysicsEffect, PhysicsRuleset, PhysicsState, StateBuildResult, StateBuildStatus,
     WorldShapeQuery,
 )
 from mc2p.motion_nav.geometry import (
-    occupied_cells_for_sweep, query_support, required_cells_for_sweep,
-    shape_owner_is_shadowed_by_full_cube,
+    _possible_owner_cells, occupied_cells_for_sweep, query_support,
+    shape_owner_is_fully_covered,
 )
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
 from mc2p.motion_nav.world_model import (
     Aabb, BlockPos, CellKnowledge, WorldQueryCache, WorldSessionId, WorldView,
-    block_section,
+    block_section, _position,
 )
 
 
@@ -90,7 +91,7 @@ def build_physics_state(frame: NavigationFrame, ruleset: PhysicsRuleset,
         key=lambda value: (value.effect_id, value.amplifier, value.duration_ticks),
     ))
     width = body.body_box.max_x - body.body_box.min_x
-    height = body.body_box.max_y - body.body_box.min_y
+    height = POSE_HEIGHTS[body.pose]
     state = PhysicsState(
         ruleset_id=ruleset.ruleset_id, state_schema=ruleset.state_schema,
         session=frame.session, movement_tick_id=0, position=body.position,
@@ -128,13 +129,6 @@ class PhysicsWorldView:
 
     _MAX_SHAPE_CACHE_ENTRIES = 1024
 
-    @classmethod
-    def from_snapshot(cls, snapshot) -> "PhysicsWorldView":
-        from mc2p.motion_nav.world_snapshot import SealedSnapshot
-        if type(snapshot) is not SealedSnapshot:
-            raise ContractViolation("physics snapshot view requires a sealed snapshot")
-        return cls(WorldView.from_sealed_snapshot(snapshot), snapshot.identity.ruleset)
-
     def __init__(self, world: WorldView, ruleset: PhysicsRuleset,
                  *, expected_session: WorldSessionId | None = None,
                  query_cache: WorldQueryCache | None = None) -> None:
@@ -148,17 +142,20 @@ class PhysicsWorldView:
             query_cache.validate_for(world)
         self._world = world
         self.ruleset = ruleset
-        self._query_cache = query_cache
+        # Reuse cells and world-space boxes within this exact view. For a live
+        # view, owned cache hits still validate the queried dependency sections.
+        self._owns_query_cache = query_cache is None
+        self._query_cache = WorldQueryCache(world) if query_cache is None else query_cache
         self._shape_cache: dict[
-            tuple[tuple[BlockPos, ...], tuple[BlockPos, ...]], WorldShapeQuery,
+            tuple[tuple[BlockPos, ...] | None, tuple[BlockPos, ...]], WorldShapeQuery,
         ] = {}
+        self._shape_sections = {}
+
+    def __setstate__(self, state):
+        self.__init__(state["_world"], state["ruleset"])
 
     def __getstate__(self):
-        """Legacy explicit serialization exports facts, never a live world owner.
-
-        Prepared requests use SealedSnapshot instead. This compatibility export
-        is not a control acquisition or submission operation.
-        """
+        """Explicit serialization exports facts, never a live world owner."""
         world = self._world
         if world._owner is not None:
             owner = world._owner
@@ -205,25 +202,41 @@ class PhysicsWorldView:
         return PhysicsWorldView(detached, self.ruleset)
 
     def cell(self, position: BlockPos):
-        return (self._world.cell(position) if self._query_cache is None
-                else self._query_cache.cell(position))
+        if self._owns_query_cache and self._world._owner is None:
+            _position(position)
+        self._validate_owned_dependencies((position,))
+        return self._query_cache.cell(position)
 
     def collision_boxes(self, position: BlockPos) -> tuple[Aabb, ...]:
-        if self._query_cache is not None:
-            return self._query_cache.collision_boxes(position)
-        fact = self._world.cell(position)
-        return () if fact.block is None else fact.block.world_boxes(position)
+        if self._owns_query_cache and self._world._owner is None:
+            _position(position)
+        self._validate_owned_dependencies((position,))
+        return self._query_cache.collision_boxes(position)
+
+    def _validate_owned_dependencies(self, positions):
+        if self._owns_query_cache and self._world._owner is not None:
+            self._world.validate_sections(block_section(position) for position in positions)
 
     def support(self, body: Aabb, *, vertical_tolerance: float = 0.05):
         """Public support query sharing this physics view's fact source."""
-        return query_support(
+        result = query_support(
             body, self._world, vertical_tolerance=vertical_tolerance,
             query_cache=self._query_cache,
         )
+        self._validate_owned_dependencies(result.dependencies)
+        return result
 
     def shapes(self, positions: tuple[BlockPos, ...]) -> WorldShapeQuery:
         """Conservative query when the caller cannot identify direct cells."""
-        return self._shapes(positions, positions)
+        if type(positions) is not tuple:
+            raise ContractViolation("shape positions must be immutable")
+        direct = tuple(sorted(set(positions)))
+        return self._shapes(direct, direct)
+
+    def lower_owner_is_covered(self, position: BlockPos) -> bool:
+        return shape_owner_is_fully_covered(
+            self._world, position, query_cache=self._query_cache,
+        )
 
     def shapes_for_sweeps(
             self,
@@ -232,12 +245,13 @@ class PhysicsWorldView:
         """Query shapes while separating occupied cells from lower owners."""
         if type(sweeps) is not tuple or not sweeps:
             raise ContractViolation("shape sweep query requires immutable sweeps")
+        if len(sweeps) == 1:
+            body, delta = sweeps[0]
+            return self._shapes(None, occupied_cells_for_sweep(body, delta))
         direct: set[BlockPos] = set()
-        broad: set[BlockPos] = set()
         for body, delta in sweeps:
             direct.update(occupied_cells_for_sweep(body, delta))
-            broad.update(required_cells_for_sweep(body, delta))
-        return self._shapes(tuple(sorted(broad)), tuple(sorted(direct)))
+        return self._shapes(None, tuple(sorted(direct)))
 
     def shapes_for_sweep(
             self, body: Aabb, delta: tuple[float, float, float],
@@ -245,34 +259,27 @@ class PhysicsWorldView:
         return self.shapes_for_sweeps(((body, delta),))
 
     def _shapes(
-            self, positions: tuple[BlockPos, ...],
+            self, positions: tuple[BlockPos, ...] | None,
             direct_positions: tuple[BlockPos, ...],
             ) -> WorldShapeQuery:
-        if type(positions) is not tuple:
-            raise ContractViolation("shape positions must be immutable")
-        broad = tuple(sorted(set(positions)))
-        direct = tuple(sorted(set(direct_positions)))
-        if not set(direct).issubset(broad):
-            raise ContractViolation("direct shape cells must belong to the broad query")
-        cache_key = (broad, direct)
+        cache_key = (positions, direct_positions)
         cached = self._shape_cache.get(cache_key)
         if cached is not None:
             # A live WorldView must still reject cached geometry after any
             # dependency section changes. Check section revisions in one
             # batch without rebuilding boxes or rereading cell facts.
             self._world.validate_sections(
-                block_section(position) for position in cached.dependencies
+                self._shape_sections[cache_key]
             )
             return cached
         boxes = []
         missing = []
         unsupported = []
         complete_dependencies: set[BlockPos] = set()
-        direct_set = set(direct)
+        broad = _possible_owner_cells(direct_positions) if positions is None else positions
+        direct_set = set(direct_positions)
         for position in broad:
-            if (position not in direct_set
-                    and shape_owner_is_shadowed_by_full_cube(
-                        self._world, position, query_cache=self._query_cache)):
+            if position not in direct_set and self.lower_owner_is_covered(position):
                 complete_dependencies.add((position[0], position[1] + 1, position[2]))
                 continue
             complete_dependencies.add(position)
@@ -289,7 +296,12 @@ class PhysicsWorldView:
             tuple(boxes), tuple(sorted(complete_dependencies)),
             tuple(missing), tuple(unsupported),
         )
+        self._validate_owned_dependencies(result.dependencies)
         if len(self._shape_cache) >= self._MAX_SHAPE_CACHE_ENTRIES:
             self._shape_cache.clear()
+            self._shape_sections.clear()
         self._shape_cache[cache_key] = result
+        self._shape_sections[cache_key] = (
+            tuple(sorted({block_section(position) for position in result.dependencies}))
+            if self._world._owner is not None else ())
         return result

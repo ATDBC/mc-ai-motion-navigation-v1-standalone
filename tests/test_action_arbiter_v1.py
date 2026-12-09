@@ -30,6 +30,16 @@ class FormalArbiterTests(unittest.TestCase):
         self.assertEqual(first.selected_intents, (("movement", "move"), ("look", "look")))
         self.assertEqual(first.action.valid_for_ticks, 1)
 
+    def test_hold_and_release_proposals_dispatch_once(self):
+        for op in (values.UseItemV1("off_hand"), values.ReleaseUseItemV1()):
+            with self.subTest(operation=op):
+                self.arbiter.clear()
+                self.arbiter.submit(self.intent("use", operation=op, valid_for_ticks=10))
+                first = self.resolve()
+                self.assertEqual(first.action.operation, op)
+                self.assertEqual(first.action.valid_for_ticks, 10)
+                self.assertIsNone(self.resolve(observation=1).action.operation)
+
     def test_verified_movement_window_follows_winner_and_is_consumed_once(self):
         window = values.MovementTickWindowV1(11, 12)
         self.arbiter.submit(self.intent(
@@ -176,7 +186,7 @@ class FormalArbiterTests(unittest.TestCase):
         for kwargs in (
             {"look": values.LookV1()},
             {"movement": values.MovementV1()},
-            {"movement": values.MovementV1(forward=1), "valid_for_ticks": 2},
+            {"movement": values.MovementV1(forward=1), "valid_for_ticks": 3},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ContractViolation):
                 self.intent(
@@ -188,7 +198,7 @@ class FormalArbiterTests(unittest.TestCase):
     def test_observed_yaw_bound_requires_fresh_one_tick_movement(self):
         for kwargs in (
             {"look": values.LookV1(), "movement_observed_yaw_limit_degrees": 5.0},
-            {"movement": values.MovementV1(forward=1), "valid_for_ticks": 2,
+            {"movement": values.MovementV1(forward=1), "valid_for_ticks": 3,
              "movement_observed_yaw_limit_degrees": 5.0},
             {"movement": values.MovementV1(forward=1),
              "movement_observed_yaw_limit_degrees": 5.1},
@@ -209,7 +219,7 @@ class FormalArbiterTests(unittest.TestCase):
 
     def test_heading_binding_requires_both_groups_and_one_tick(self):
         for kwargs in ({"movement": values.MovementV1()}, {"look": values.LookV1()},
-                       {"movement": values.MovementV1(), "look": values.LookV1(), "valid_for_ticks": 2}):
+                       {"movement": values.MovementV1(), "look": values.LookV1(), "valid_for_ticks": 3}):
             with self.assertRaises(ContractViolation):
                 self.intent("invalid", movement_requires_look=True, **kwargs)
 
@@ -275,6 +285,19 @@ class FormalArbiterTests(unittest.TestCase):
         for invalid in (-0.01, 1.01, float("nan"), float("inf"), True):
             with self.subTest(invalid=invalid), self.assertRaises(ContractViolation):
                 values.AttackEntityV1("entity-session-7", invalid)
+
+    def test_item_use_and_release_preserve_winning_look_and_movement(self):
+        for operation in (values.UseItemV1("off_hand"), values.ReleaseUseItemV1()):
+            with self.subTest(operation=operation):
+                self.arbiter.clear()
+                move = values.MovementV1(strafe=1)
+                look = values.LookV1(26, 0)
+                for intent in (self.intent("move", movement=move), self.intent("look", look=look),
+                               self.intent("use", operation=operation)):
+                    self.arbiter.submit(intent)
+                action = self.resolve().action
+                self.assertEqual((action.operation, action.movement, action.look), (operation, move, look))
+                self.assertIsNone(self.resolve(observation=1).action.operation)
 
     def test_targeted_attack_rejects_invalid_identity_and_unknown_operation(self):
         for entity_ref in ("", "x" * 129, True):

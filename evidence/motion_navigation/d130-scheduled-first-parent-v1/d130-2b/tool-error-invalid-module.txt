@@ -1,0 +1,16 @@
+E......
+======================================================================
+ERROR: test_route_admission (unittest.loader._FailedTest.test_route_admission)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_route_admission
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\.venv\Lib\unittest\loader.py", line 162, in loadTestsFromName
+    module = __import__(module_name)
+             ^^^^^^^^^^^^^^^^^^^^^^^
+ModuleNotFoundError: No module named 'tests.motion_nav.test_route_admission'
+
+
+----------------------------------------------------------------------
+Ran 7 tests in 14.755s
+
+FAILED (errors=1)

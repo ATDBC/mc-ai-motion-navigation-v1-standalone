@@ -1,17 +1,23 @@
-"""Bounded B11 planner for the next confirmed full-block bridge placement."""
+"""Compatibility shim delegating B11 bridge planning to terrain_change_planner."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-import heapq
 
 from mc2p.contracts.common import ContractViolation, require_identifier
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.ground_motion import GroundMotionProfile
 from mc2p.motion_nav.known_map_planner import KnownMapSnapshot, SurfacePlanningRequest
-from mc2p.motion_nav.support_surfaces import SurfaceNodeId
-from mc2p.motion_nav.world_interaction import InteractionKind, RequiredInteraction
-from mc2p.motion_nav.world_model import BlockPos, CellKnowledge
+from mc2p.motion_nav.terrain_change_planner import (
+    PlacementPolicy,
+    TerrainChangePlan,
+    TerrainChangePolicy,
+    plan_terrain_change_route,
+)
+from mc2p.motion_nav.world_interaction import PlacementMaterialPolicy
 
 
-_DIRECTIONS = ((-1, 0, "west"), (0, -1, "north"), (0, 1, "south"), (1, 0, "east"))
+# Alias so existing type checks and PlanningUpdate annotations stay uniform.
+BridgeInteractionPlan = TerrainChangePlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,50 +36,42 @@ class BridgePlacementPolicy:
                 or not 1 <= self.maximum_search_nodes <= 65_536):
             raise ContractViolation("bridge search budget is invalid")
 
-
-@dataclass(frozen=True, slots=True)
-class BridgeInteractionPlan:
-    requirement: RequiredInteraction
-    work_node: SurfaceNodeId
-    path: tuple[tuple[int, int, int], ...]
-    required_placements: int
-    expanded_nodes: int
-
-    def __post_init__(self) -> None:
-        if type(self.requirement) is not RequiredInteraction:
-            raise ContractViolation("bridge plan requires an interaction")
-        if type(self.work_node) is not SurfaceNodeId:
-            raise ContractViolation("bridge plan requires a work surface")
-        if type(self.path) is not tuple or len(self.path) < 2:
-            raise ContractViolation("bridge plan requires a bounded path")
-        if type(self.required_placements) is not int or self.required_placements < 1:
-            raise ContractViolation("bridge plan requires at least one placement")
-        if type(self.expanded_nodes) is not int or self.expanded_nodes < 1:
-            raise ContractViolation("bridge plan expansion count is invalid")
+    def to_terrain_change_policy(self) -> TerrainChangePolicy:
+        return TerrainChangePolicy(
+            placement=PlacementPolicy(
+                material=PlacementMaterialPolicy((self.expected_item_id,), reserve_count=0),
+                task_budget=self.maximum_blocks,
+                block_cost_equiv_blocks=8.0,
+                max_chain_blocks=self.maximum_blocks,
+                allow_standing_place=False,
+                allow_sneak_bridge=True,
+                allow_jump_pillar=False,
+                allow_sneak_descend=False,
+            ),
+            mining=None,
+            maximum_search_nodes=self.maximum_search_nodes,
+            allow_shortcut_over_detour=False,
+        )
 
 
-def _cell_kind(snapshot: KnownMapSnapshot, x: int, feet_y: int, z: int) -> str:
-    ground = snapshot.world.cell((x, feet_y - 1, z))
-    lower = snapshot.world.cell((x, feet_y, z))
-    upper = snapshot.world.cell((x, feet_y + 1, z))
-    if (lower.knowledge is not CellKnowledge.AIR
-            or upper.knowledge is not CellKnowledge.AIR):
-        return "blocked"
-    if (ground.knowledge is CellKnowledge.BLOCK
-            and ground.block is not None
-            and ground.block.collision_kind == "full_cube"):
-        return "existing"
-    if ground.knowledge is CellKnowledge.AIR:
-        return "placeable"
-    return "blocked"
+_DEFAULT_BRIDGE_GROUND_PROFILE = GroundMotionProfile(
+    tick_seconds=0.05,
+    acceleration_blocks_per_second2=20.0,
+    velocity_retention_per_tick=0.546,
+    maximum_speed_blocks_per_second=4.317,
+    profile_id="bridge-compat-ground",
+)
 
 
 def plan_next_bridge_interaction(
     snapshot: KnownMapSnapshot,
     request: SurfacePlanningRequest,
     policy: BridgePlacementPolicy,
+    *,
+    ground_profile: GroundMotionProfile | None = None,
+    action_profiles: ActionProfiles | None = None,
 ) -> BridgeInteractionPlan | None:
-    """Return one next placement; never inserts a hypothetical world fact."""
+    """Return one next bridge placement via the unified terrain-change planner."""
     if (type(snapshot) is not KnownMapSnapshot
             or type(request) is not SurfacePlanningRequest
             or type(policy) is not BridgePlacementPolicy):
@@ -84,106 +82,14 @@ def plan_next_bridge_interaction(
             or request.start.surface_index != 0
             or request.goal.surface_index != 0):
         return None
-    feet_y = request.start.vertical_band
-    start = (request.start.column_x, request.start.column_z)
-    goal = (request.goal.column_x, request.goal.column_z)
-    bounds = snapshot.bounds
-    if _cell_kind(snapshot, start[0], feet_y, start[1]) != "existing":
-        return None
-    if _cell_kind(snapshot, goal[0], feet_y, goal[1]) != "existing":
-        return None
-
-    # Cost is lexicographic: avoid changing the world first, then minimize
-    # path length.  The normal surface planner handles the zero-placement path;
-    # this function only returns when at least one confirmed placement is needed.
-    queue: list[tuple[int, int, int, int]] = [(0, 0, start[0], start[1])]
-    best: dict[tuple[int, int], tuple[int, int]] = {start: (0, 0)}
-    previous: dict[tuple[int, int], tuple[int, int]] = {}
-    expanded = 0
-    while queue and expanded < policy.maximum_search_nodes:
-        placements, steps, x, z = heapq.heappop(queue)
-        current = (x, z)
-        if best.get(current) != (placements, steps):
-            continue
-        expanded += 1
-        if current == goal:
-            break
-        for dx, dz, _ in _DIRECTIONS:
-            other = (x + dx, z + dz)
-            if not (bounds.min_x <= other[0] <= bounds.max_x
-                    and bounds.min_z <= other[1] <= bounds.max_z):
-                continue
-            kind = _cell_kind(snapshot, other[0], feet_y, other[1])
-            if kind == "blocked":
-                continue
-            candidate = (placements + (kind == "placeable"), steps + 1)
-            if candidate[0] > policy.maximum_blocks:
-                continue
-            if candidate >= best.get(other, (policy.maximum_blocks + 1, 2**31 - 1)):
-                continue
-            best[other] = candidate
-            previous[other] = current
-            heapq.heappush(queue, (candidate[0], candidate[1], other[0], other[1]))
-    if goal not in best or best[goal][0] == 0:
-        return None
-    required_placements = best[goal][0]
-    path_2d = [goal]
-    while path_2d[-1] != start:
-        path_2d.append(previous[path_2d[-1]])
-    path_2d.reverse()
-    path = tuple((x, feet_y, z) for x, z in path_2d)
-    first_index = next(
-        index for index, (x, _, z) in enumerate(path)
-        if _cell_kind(snapshot, x, feet_y, z) == "placeable"
-    )
-    if first_index == 0:
-        raise ContractViolation("bridge plan cannot place under its start state")
-    work_x, _, work_z = path[first_index - 1]
-    destination_x, _, destination_z = path[first_index]
-    dx, dz = destination_x - work_x, destination_z - work_z
-    face = next(face for direction_x, direction_z, face in _DIRECTIONS
-                if (direction_x, direction_z) == (dx, dz))
-    support = (work_x, feet_y - 1, work_z)
-    destination = (destination_x, feet_y - 1, destination_z)
-    work_position = (
-        # The centre must finish on the far side of the clicked face.  A
-        # smaller offset combined with the endpoint tolerance can accept a
-        # point that is still above the support block; its top face then
-        # occludes the side face needed for placement.
-        work_x + 0.5 + dx * 0.62,
-        float(feet_y),
-        work_z + 0.5 + dz * 0.62,
-    )
-    dependencies: tuple[BlockPos, ...] = tuple(sorted({
-        support,
-        destination,
-        (destination_x, feet_y, destination_z),
-        (destination_x, feet_y + 1, destination_z),
-    }))
-    requirement = RequiredInteraction(
-        interaction_id=(
-            f"{request.request_id}/place/"
-            f"{destination_x}/{feet_y - 1}/{destination_z}"
-        ),
-        request_id=request.request_id,
-        goal_id=request.goal_id,
-        goal_revision=request.goal_revision,
-        world_session=request.world_session,
-        kind=InteractionKind.PLACE_BLOCK,
-        support=support,
-        face=face,
-        destination=destination,
+    return plan_terrain_change_route(
+        snapshot,
+        request,
+        ground_profile or _DEFAULT_BRIDGE_GROUND_PROFILE,
+        action_profiles or ActionProfiles({}),
+        policy.to_terrain_change_policy(),
+        policy.maximum_blocks,
+        use_material_policy=False,
         expected_item_id=policy.expected_item_id,
         expected_block_id=policy.expected_block_id,
-        work_position=work_position,
-        dependencies=dependencies,
-        requires_sneak=True,
-        work_position_tolerance=0.08,
-    )
-    return BridgeInteractionPlan(
-        requirement=requirement,
-        work_node=SurfaceNodeId(work_x, work_z, feet_y, 0),
-        path=path,
-        required_placements=required_placements,
-        expanded_nodes=expanded,
     )

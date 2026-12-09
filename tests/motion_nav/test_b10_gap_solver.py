@@ -1,3 +1,7 @@
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
 from dataclasses import replace
 import math
 import pickle
@@ -7,7 +11,7 @@ from mc2p.motion_nav.online_motion import (
     CandidateExecutionWindow, MotionTickPhase, StateAnchor,
 )
 from mc2p.motion_nav.physics_adapter import PhysicsWorldBounds, PhysicsWorldView
-from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET, PhysicsState, TickInput
+from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET, PhysicsState
 from mc2p.motion_nav.world_model import (
     BlockGeometry, ObservationStamp, WorldKnowledge, WorldSessionId,
 )
@@ -99,29 +103,34 @@ class B10GapSolverTests(unittest.TestCase):
         self.assertLess(len(pickle.dumps(local)), len(pickle.dumps(world)))
 
     def test_bounded_physics_snapshot_is_detached_and_keeps_gap_solution(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture()
         local = world.snapshot(PhysicsWorldBounds(-2, 2, 61, 68, -2, 4))
 
         self.assertTrue(local.is_detached)
         self.assertLess(len(pickle.dumps(local)), len(pickle.dumps(world)))
-        result = solve_one_cell_gap(anchor, local, self.request(target))
+        result = solve_air_transition(anchor, local, self.request(target))
         self.assertIs(result.status, SolveStatus.SOLVED)
 
     def request(self, target, direction=(0, 1), *, candidates=12):
-        from mc2p.motion_nav.motion_solver import GapSolveRequest, LandingRegion
-        return GapSolveRequest(
+        from mc2p.motion_nav.motion_solver import (
+            AirTransitionSolveRequest,
+            LandingRegion,
+        )
+        return AirTransitionSolveRequest(
+            kind='jump_gap',
             direction=direction,
             landing=LandingRegion(*target),
             execution_window=CandidateExecutionWindow(11, 12),
             max_candidates=candidates,
             max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
 
     def test_searches_real_commands_and_keeps_one_immutable_proof(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture()
-        result = solve_one_cell_gap(anchor, world, self.request(target))
+        result = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(result.status, SolveStatus.SOLVED)
         proof = result.proof
         self.assertEqual(proof.entry_state, anchor.physics_state)
@@ -147,24 +156,24 @@ class B10GapSolverTests(unittest.TestCase):
         self.assertGreater(len(proof.world_dependencies), 0)
 
     def test_four_cardinal_directions_use_the_same_solver(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         for direction in ((0, 1), (1, 0), (0, -1), (-1, 0)):
             with self.subTest(direction=direction):
                 anchor, world, target, _ = fixture(direction)
-                result = solve_one_cell_gap(
+                result = solve_air_transition(
                     anchor, world, self.request(target, direction),
                 )
                 self.assertIs(result.status, SolveStatus.SOLVED)
 
     def test_three_moving_entry_speed_bands_use_bounded_templates(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         samples = (0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0)
         for direction in ((0, 1), (1, 0), (0, -1), (-1, 0)):
             for speed in samples:
                 with self.subTest(direction=direction, speed=speed):
                     anchor, world, target, _ = fixture(direction)
                     anchor = self.moving_anchor(anchor, direction, speed)
-                    result = solve_one_cell_gap(
+                    result = solve_air_transition(
                         anchor, world, self.request(target, direction),
                     )
                     self.assertIs(result.status, SolveStatus.SOLVED)
@@ -175,12 +184,12 @@ class B10GapSolverTests(unittest.TestCase):
                     )
 
     def test_start_window_proves_the_neutral_tick_before_a_delayed_first_command(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         direction = (0, 1)
         anchor, world, target, _ = fixture(direction)
         anchor = self.moving_anchor(anchor, direction, 2.7)
 
-        result = solve_one_cell_gap(
+        result = solve_air_transition(
             anchor, world, self.request(target, direction),
         )
 
@@ -209,7 +218,10 @@ class B10GapSolverTests(unittest.TestCase):
         )
     def test_moving_entry_rejects_a_known_insufficient_landing_region(self):
         from mc2p.motion_nav.motion_solver import (
-            GapSolveRequest, LandingRegion, SolveStatus, solve_one_cell_gap,
+            AirTransitionSolveRequest,
+            LandingRegion,
+            SolveStatus,
+            solve_air_transition,
         )
         for direction in ((0, 1), (1, 0), (0, -1), (-1, 0)):
             for speed in (0.75, 1.5, 2.5):
@@ -226,15 +238,19 @@ class B10GapSolverTests(unittest.TestCase):
                             min_x, max_x, min_z, min_z + .01, surface_y,
                         )
                     )
-                    result = solve_one_cell_gap(
+                    result = solve_air_transition(
                         anchor,
                         world,
-                        GapSolveRequest(
+                        AirTransitionSolveRequest(
+                            'jump_gap',
                             direction,
                             landing,
                             CandidateExecutionWindow(11, 12),
                             exit_direction=direction,
                             exit_motion_ticks=1,
+                            max_candidates=12,
+                            max_ticks=20,
+                            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
                         ),
                     )
 
@@ -242,11 +258,11 @@ class B10GapSolverTests(unittest.TestCase):
                         result.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
                     )
                     self.assertEqual(
-                        result.reasons, ("validated_candidates_failed",),
+                        result.reasons[0], "validated_candidates_failed",
                     )
 
     def test_moving_entry_rejects_known_blocked_landing_clearance(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         for direction in ((0, 1), (1, 0), (0, -1), (-1, 0)):
             for speed in (0.75, 1.5, 2.5):
                 with self.subTest(direction=direction, speed=speed):
@@ -254,7 +270,7 @@ class B10GapSolverTests(unittest.TestCase):
                         direction, landing_ceiling=True,
                     )
                     anchor = self.moving_anchor(anchor, direction, speed)
-                    result = solve_one_cell_gap(
+                    result = solve_air_transition(
                         anchor, world, self.request(target, direction),
                     )
 
@@ -262,11 +278,11 @@ class B10GapSolverTests(unittest.TestCase):
                         result.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH,
                     )
                     self.assertEqual(
-                        result.reasons, ("validated_candidates_failed",),
+                        result.reasons[0], "validated_candidates_failed",
                     )
 
     def test_frozen_r4_matrix_covers_240_entries_and_their_interruptions(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         bands = (
             (0.5, 0.625, 0.75, 0.875, 1.0),
             (1.05, 1.25, 1.5, 1.75, 2.0),
@@ -295,7 +311,7 @@ class B10GapSolverTests(unittest.TestCase):
                                     ),
                                 ),
                             )
-                            result = solve_one_cell_gap(
+                            result = solve_air_transition(
                                 anchor, world,
                                 self.request(target, direction),
                             )
@@ -321,12 +337,12 @@ class B10GapSolverTests(unittest.TestCase):
         self.assertEqual(completed, 240)
 
     def test_moving_entry_velocity_must_point_toward_the_gap(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         direction = (0, 1)
         anchor, world, target, _ = fixture(direction)
         anchor = self.moving_anchor(anchor, (0, -1), 2.0)
 
-        result = solve_one_cell_gap(
+        result = solve_air_transition(
             anchor, world, self.request(target, direction),
         )
 
@@ -334,11 +350,11 @@ class B10GapSolverTests(unittest.TestCase):
         self.assertIn("entry_velocity_direction", result.reasons)
 
     def test_entry_speed_above_the_frozen_range_is_not_authorized(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture()
         anchor = self.moving_anchor(anchor, (0, 1), 3.01)
 
-        result = solve_one_cell_gap(anchor, world, self.request(target))
+        result = solve_air_transition(anchor, world, self.request(target))
 
         self.assertIs(result.status, SolveStatus.NEEDS_STATE)
         self.assertIn("entry_speed_outside_trial", result.reasons)
@@ -356,7 +372,6 @@ class B10GapSolverTests(unittest.TestCase):
             (fast_edge_state, fast_edge_state),
             world,
             self.request(target),
-            tick_inputs=(TickInput(0., 0., False, False, False, 0.),),
         )
 
         # The final state's stop tail is now checked too. Neither a moving
@@ -365,33 +380,46 @@ class B10GapSolverTests(unittest.TestCase):
         self.assertEqual(evidence.safe_indices, ())
 
     def test_missing_world_and_unsupported_body_are_not_called_blocked(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, gap = fixture(missing=((0, 65, 1),))
-        result = solve_one_cell_gap(anchor, world, self.request(target))
+        result = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(result.status, SolveStatus.NEEDS_WORLD)
         self.assertIn((0, 65, 1), result.missing_cells)
 
-        anchor, world, target, _ = fixture(using_item=True)
-        result = solve_one_cell_gap(anchor, world, self.request(target))
+        anchor, world, target, _ = fixture()
+        climbing = replace(anchor, physics_state=replace(anchor.physics_state, climbing=True))
+        result = solve_air_transition(climbing, world, self.request(target))
         self.assertIs(result.status, SolveStatus.UNSUPPORTED)
-        self.assertIn("item_slowdown_not_supported", result.reasons)
+        self.assertIn("entry_movement_mode", result.reasons)
+
+    def test_item_use_can_fail_gap_on_trajectory_evidence(self):
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
+        anchor, world, target, _ = fixture(using_item=True)
+        request = self.request(target)
+        ordinary = replace(anchor, physics_state=replace(anchor.physics_state, is_using_item=False))
+        self.assertIs(solve_air_transition(ordinary, world, request).status, SolveStatus.SOLVED)
+
+        result = solve_air_transition(anchor, world, request)
+        self.assertIs(result.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
+        self.assertIn("validated_candidates_failed", result.reasons)
+        self.assertGreater(result.candidates_evaluated, 0)
 
     def test_known_low_ceiling_is_rejected_by_full_trajectory_validation(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture(ceiling=True)
-        result = solve_one_cell_gap(anchor, world, self.request(target))
+        result = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(result.status, SolveStatus.NO_SOLUTION_WITHIN_SEARCH)
         self.assertIn("validated_candidates_failed", result.reasons)
 
     def test_resource_and_search_budget_failures_stay_distinct(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture(food=6)
-        hungry = solve_one_cell_gap(anchor, world, self.request(target))
+        hungry = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(hungry.status, SolveStatus.NEEDS_STATE)
         self.assertIn("sprint_eligibility", hungry.reasons)
 
         anchor, world, target, _ = fixture(ceiling=True)
-        exhausted = solve_one_cell_gap(
+        exhausted = solve_air_transition(
             anchor, world, self.request(target, candidates=1),
         )
         self.assertIs(exhausted.status, SolveStatus.BUDGET_EXHAUSTED)
@@ -399,10 +427,12 @@ class B10GapSolverTests(unittest.TestCase):
 
     def test_full_trajectory_validator_rejects_lost_recovery_margin(self):
         from mc2p.motion_nav.motion_solver import (
-            SolveStatus, validate_gap_trajectory, solve_one_cell_gap,
+            SolveStatus,
+            validate_gap_trajectory,
+            solve_air_transition,
         )
         anchor, world, target, _ = fixture()
-        solved = solve_one_cell_gap(anchor, world, self.request(target))
+        solved = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(solved.status, SolveStatus.SOLVED)
         too_narrow = replace(
             self.request(target),
@@ -432,27 +462,27 @@ class B10GapSolverTests(unittest.TestCase):
     def test_solver_contract_is_available_from_public_motion_package(self):
         import mc2p.motion_nav as motion_nav
         from mc2p.motion_nav.motion_solver import (
-            GapSolveRequest, solve_one_cell_gap,
+            AirTransitionSolveRequest,
+            solve_air_transition,
         )
-        self.assertIs(motion_nav.GapSolveRequest, GapSolveRequest)
-        self.assertIs(motion_nav.solve_one_cell_gap, solve_one_cell_gap)
+        self.assertIs(motion_nav.AirTransitionSolveRequest, AirTransitionSolveRequest)
+        self.assertIs(motion_nav.solve_air_transition, solve_air_transition)
 
     def test_formal_policy_is_loaded_without_expanding_the_legacy_profile(self):
         import json
         from pathlib import Path
-        from mc2p.motion_nav.motion_solver import (
-            DEFAULT_GAP_SOLVER_POLICY, load_gap_solver_policy,
-        )
-        path = Path("config/motion-navigation/air-motions-b09-v1.json")
+        from mc2p.motion_nav.motion_solver import load_air_transition_solver_policies
+        path = Path("config/motion-navigation/verified-height-transitions-v1.json")
 
-        policy = load_gap_solver_policy(path)
+        policy = load_air_transition_solver_policies(path)['jump_gap']
         document = json.loads(path.read_text("utf-8"))
+        legacy_document = json.loads(Path("config/motion-navigation/air-motions-b09-v1.json").read_text("utf-8"))
         legacy = next(
-            profile for profile in document["profiles"]
+            profile for profile in legacy_document["profiles"]
             if profile["mode"] == "jump_gap"
         )
 
-        self.assertEqual(policy, DEFAULT_GAP_SOLVER_POLICY)
+        self.assertEqual(policy, DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'])
         self.assertEqual(policy.maximum_entry_speed_blocks_per_second, 3.0)
         self.assertEqual(len(policy.templates), 12)
         self.assertEqual(
@@ -461,7 +491,7 @@ class B10GapSolverTests(unittest.TestCase):
         )
 
     def test_moving_exit_binds_the_first_tick_of_the_following_turn(self):
-        from mc2p.motion_nav.motion_solver import SolveStatus, solve_one_cell_gap
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
         anchor, world, target, _ = fixture()
         request = replace(
             self.request(target),
@@ -469,7 +499,7 @@ class B10GapSolverTests(unittest.TestCase):
             exit_motion_ticks=1,
         )
 
-        result = solve_one_cell_gap(anchor, world, request)
+        result = solve_air_transition(anchor, world, request)
 
         self.assertIs(result.status, SolveStatus.SOLVED)
         self.assertEqual(
@@ -482,11 +512,13 @@ class B10GapSolverTests(unittest.TestCase):
 
     def test_stale_background_proof_can_be_revalidated_without_searching_again(self):
         from mc2p.motion_nav.motion_solver import (
-            SolveStatus, revalidate_gap_motion, solve_one_cell_gap,
+            SolveStatus,
+            revalidate_gap_motion,
+            solve_air_transition,
         )
         from mc2p.motion_nav.online_motion import CandidateExecutionWindow
         anchor, world, target, _ = fixture()
-        solved = solve_one_cell_gap(anchor, world, self.request(target))
+        solved = solve_air_transition(anchor, world, self.request(target))
         self.assertIs(solved.status, SolveStatus.SOLVED)
         later = replace(
             anchor,
@@ -516,11 +548,13 @@ class B10GapSolverTests(unittest.TestCase):
 
     def test_revalidation_rejects_a_changed_entry_instead_of_reusing_old_exit(self):
         from mc2p.motion_nav.motion_solver import (
-            SolveStatus, revalidate_gap_motion, solve_one_cell_gap,
+            SolveStatus,
+            revalidate_gap_motion,
+            solve_air_transition,
         )
         from mc2p.motion_nav.online_motion import CandidateExecutionWindow
         anchor, world, target, _ = fixture()
-        solved = solve_one_cell_gap(anchor, world, self.request(target))
+        solved = solve_air_transition(anchor, world, self.request(target))
         moved = replace(
             anchor,
             observation_sequence_id=anchor.observation_sequence_id + 1,

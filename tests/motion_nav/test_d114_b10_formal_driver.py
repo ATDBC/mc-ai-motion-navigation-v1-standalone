@@ -1,6 +1,7 @@
 """D114 executes the B10 worker-delay loop through the formal driver."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -212,7 +213,6 @@ class D114B10FormalDriverTests(unittest.TestCase):
                 "held_result_count": 2,
             },
         }
-        self.assertTrue(probe._b10_coordinator_never_return_safe(never))
         mutations = (
             {"terminal_reason": "some_other_typed_failure"},
             {"waiting_polls": 0},
@@ -223,12 +223,21 @@ class D114B10FormalDriverTests(unittest.TestCase):
             {"source_released": False},
             {"worker_injection": {"stale_result_count": 0, "held_result_count": 1}},
         )
-        for mutation in mutations:
-            with self.subTest(mutation=mutation):
-                self.assertFalse(probe._b10_coordinator_never_return_safe({
-                    **never,
-                    **mutation,
-                }))
+        for reason in (
+            "motion_solver_request_expired",
+            "motion_unsolvable:motion_solver_request_expired",
+            "motion_inbox_wait_exhausted",
+            "motion_unsolvable:motion_inbox_wait_exhausted",
+        ):
+            accepted = {**never, "terminal_reason": reason}
+            with self.subTest(reason=reason):
+                self.assertTrue(probe._b10_coordinator_never_return_safe(accepted))
+            for mutation in mutations:
+                with self.subTest(reason=reason, mutation=mutation):
+                    self.assertFalse(probe._b10_coordinator_never_return_safe({
+                        **accepted,
+                        **mutation,
+                    }))
         for reason in (
             "deadline_exceeded",
             "control_unavailable",
@@ -264,6 +273,10 @@ class D114B10FormalDriverTests(unittest.TestCase):
             _narrow_b10_gap_case(turns)
             if narrow_fixture else _gap_case(turns)
         )
+        if not narrow_fixture:
+            # Keep delivery timing separate from the default travel view.
+            x, y, z = case.start
+            case = replace(case, start=(.5, y, z) if turns % 2 == 0 else (x, y, .5))
         clock = [100_000_000]
         backend = CalculatorBackend(
             clock,
@@ -814,10 +827,10 @@ class D114B10FormalDriverTests(unittest.TestCase):
                             for row in submissions
                         ), submissions)
                     elif delay is None:
-                        self.assertIn(
-                            "motion_solver_request_expired",
-                            result.terminal_reason,
-                        )
+                        self.assertIn(result.terminal_reason, {
+                            "motion_unsolvable:motion_solver_request_expired",
+                            "motion_unsolvable:motion_inbox_wait_exhausted",
+                        })
                         self.assertFalse(any(
                             movement.jump for movement in backend.applied
                         ))

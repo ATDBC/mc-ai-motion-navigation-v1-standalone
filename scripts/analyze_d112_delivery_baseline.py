@@ -286,7 +286,10 @@ def _calibration_fixture():
     from mc2p.motion_nav.world_model import (
         BlockGeometry, ObservationStamp, WorldKnowledge, WorldSessionId,
     )
-    from mc2p.motion_nav.motion_solver import GapSolveRequest, LandingRegion
+    from mc2p.motion_nav.motion_solver import (
+        AirTransitionSolveRequest, DEFAULT_AIR_TRANSITION_POLICIES,
+        LandingRegion,
+    )
 
     session = WorldSessionId("d112-reference-calibration")
     stamp = ObservationStamp(session, 0, 0, "d112", 0)
@@ -314,9 +317,14 @@ def _calibration_fixture():
         None, None, JAVA_1_21_RULESET.ruleset_id,
         JAVA_1_21_RULESET.state_schema, "mc2p.input-projection.v1", state,
     )
-    request = GapSolveRequest(
-        (0, 1), LandingRegion(.3, .7, 2.3, 2.7, 64.),
-        CandidateExecutionWindow(11, 12), max_candidates=1, max_ticks=20,
+    request = AirTransitionSolveRequest(
+        'jump_gap',
+        (0, 1),
+        LandingRegion(.3, .7, 2.3, 2.7, 64.),
+        CandidateExecutionWindow(11, 12),
+        max_candidates=1,
+        max_ticks=20,
+        policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
     )
     return anchor, PhysicsWorldView(knowledge.view(), JAVA_1_21_RULESET), request
 
@@ -337,13 +345,13 @@ def run_calibration(*, warmups: int = 3, samples: int = 20, rounds: int = 2) -> 
     """Run fixed R4 work; report drift without accepting or rejecting a device."""
     if min(warmups, samples, rounds) < 0 or samples == 0 or rounds == 0:
         raise ValueError("warmups must be nonnegative; samples and rounds must be positive")
-    from mc2p.motion_nav.motion_solver import solve_one_cell_gap
+    from mc2p.motion_nav.motion_solver import solve_air_transition
 
     anchor, world, request = _calibration_fixture()
     rows = []
     for round_index in range(rounds):
         for _ in range(warmups):
-            solve_one_cell_gap(anchor, world, request)
+            solve_air_transition(anchor, world, request)
         wall_values: list[float] = []
         cpu_values: list[float] = []
         signatures: set[str] = set()
@@ -351,7 +359,7 @@ def run_calibration(*, warmups: int = 3, samples: int = 20, rounds: int = 2) -> 
         last_result = None
         for _ in range(samples):
             wall_start, cpu_start = time.perf_counter_ns(), time.thread_time_ns()
-            result = solve_one_cell_gap(anchor, world, request)
+            result = solve_air_transition(anchor, world, request)
             cpu_end, wall_end = time.thread_time_ns(), time.perf_counter_ns()
             wall_values.append((wall_end - wall_start) / 1_000_000.0)
             cpu_values.append((cpu_end - cpu_start) / 1_000_000.0)

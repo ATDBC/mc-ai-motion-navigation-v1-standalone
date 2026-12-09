@@ -187,7 +187,7 @@ class PlanningDeliveryFactsTests(unittest.TestCase):
         self.assertIsNotNone(session.body_route_snapshot)
 
     def test_propose_is_an_ordered_router_without_query_classification(self):
-        node = ast.parse(textwrap.dedent(inspect.getsource(NavigationSession.propose)))
+        node = ast.parse(textwrap.dedent(inspect.getsource(NavigationSession._propose)))
         calls = [item for item in ast.walk(node) if isinstance(item, ast.Call)
                  and isinstance(item.func, ast.Attribute)]
         def first(name):
@@ -237,7 +237,7 @@ class SameFrameProbeStoppingTests(unittest.TestCase):
                                              scenario="direct_drop_5_budget_2", max_ticks=400)
                 with patch.object(NavigationSession, "_proposal", proposal), patch.object(
                         NavigationSession, "_probe_movement", probe_movement):
-                    outcome = run_sequence(sequence)
+                    outcome = run_sequence(sequence, require_landing_sight=True)
                 self.assertIsNone(outcome.exception)
                 self.assertIsNotNone(outcome.result)
                 self.assertTrue(pending, "must enter same-frame planning-failure/probe-stop path")

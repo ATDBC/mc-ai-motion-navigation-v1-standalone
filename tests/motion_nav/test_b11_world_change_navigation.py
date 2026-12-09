@@ -18,6 +18,8 @@ from mc2p.motion_nav.bridge_planner import BridgePlacementPolicy
 from mc2p.motion_nav.body_control import HandoffDisposition, HandoffEvidence
 from mc2p.motion_nav.movement_transition import GoalState, GoalSupport, MovementMode
 from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSessionProfiles
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+from mc2p.motion_nav.air_motion import AirMotionProfile
 from mc2p.motion_nav.planning_coordinator import PlanningCoordinator, PlanningUpdateKind
 from mc2p.motion_nav.world_model import Aabb
 from mc2p.motion_nav.world_interaction import PlacementState
@@ -31,6 +33,8 @@ from tests.motion_nav.test_jump_up import jump_profile
 from tests.motion_nav.test_navigation_session import _InlinePlanner
 from tests.test_action_receipt import receipt_value
 from tests.test_player_runtime import _RecordingTrace
+from tests.sim.backend import Scene
+from tests.sim.runner import seed_memory
 
 
 class _WorldChangeBackend:
@@ -318,12 +322,21 @@ class WorldChangeNavigationIntegrationTests(unittest.TestCase):
         ))
         self.assertTrue(reset.succeeded, reset.failure)
         self.addCleanup(runtime.close)
-        profiles = replace(
-            NavigationSessionProfiles.load(
-                Path(__file__).resolve().parents[2] / "config/motion-navigation",
-            ),
-            air=(),
+        # This placement fixture starts with a complete corridor map, including
+        # the planning retry's surroundings. Placement changes arrive normally.
+        seed_memory(runtime, Scene(
+            {block.position: block.block_id for block in backend._blocks(False)
+             if block.block_id != "minecraft:air"},
+            ((-9, backend.goal_x + 9), (58, 72), (-9, 9)),
+        ))
+        profiles = NavigationSessionProfiles.load(
+            Path(__file__).resolve().parents[2] / "config/motion-navigation",
         )
+        profiles = replace(profiles, action_profiles=ActionProfiles({
+            name: tuple(profile for profile in profiles.action_profiles.profiles_for(name)
+                        if not isinstance(profile, AirMotionProfile))
+            for name in profiles.action_profiles
+        }))
         session = NavigationSession(
             "b11-runtime-session",
             profiles,

@@ -49,6 +49,14 @@ class D122JavaTimingTests(unittest.TestCase):
                          ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientTimingAdmission.java",
                          ROOT / "tests/java/ClientTimingRejectIsolationTest.java")
 
+    def test_default_requires_actual_parent_sampling_and_consumes_exact_tick_count(self):
+        self.compile_run("CLIENT_DEFAULT_PARENT_SAMPLING_OK",
+                         ROOT / "tests/java/stubs/net/minecraft/client/input/Input.java",
+                         ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientRequestGate.java",
+                         ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientTimingSchedule.java",
+                         ROOT / "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorInput.java",
+                         ROOT / "tests/java/ClientDefaultParentSamplingTest.java")
+
 
 if __name__ == "__main__":
     unittest.main()

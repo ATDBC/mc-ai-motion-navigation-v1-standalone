@@ -1,12 +1,21 @@
 """Preparation consumes real time without consuming first-command slack."""
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.motion_nav.motion_solver import (
-    GapSolveRequest, LandingRegion, MotionCommandTick, SolveStatus,
-    revalidate_air_transition, solve_one_cell_gap, solve_prepared_air_transition,
+    AirTransitionSolveRequest,
+    LandingRegion,
+    MotionCommandTick,
+    SolveStatus,
+    revalidate_air_transition,
+    solve_air_transition,
+    solve_prepared_air_transition,
 )
 from mc2p.motion_nav.motion_worker import (
     GapMotionSolveJob, MotionJobOperation, _execute_job,
@@ -23,10 +32,16 @@ from mc2p.contracts.behavior import BehaviorProfileV0
 class PreparedRevalidationTests(unittest.TestCase):
     def setUp(self):
         self.anchor, self.world, target, _ = fixture()
-        self.request = GapSolveRequest(
-            (0, 1), LandingRegion(*target), CandidateExecutionWindow(11, 12),
+        self.request = AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(11, 12),
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
-        result = solve_one_cell_gap(self.anchor, self.world, self.request)
+        result = solve_air_transition(self.anchor, self.world, self.request)
         self.assertIs(result.status, SolveStatus.SOLVED)
         self.proof = result.proof
         self.prefix = (MotionCommandTick(MovementV1(), self.anchor.physics_state.yaw_radians),)
@@ -125,6 +140,13 @@ class PreparedRevalidationTests(unittest.TestCase):
 
 
 class StartDeliveryFormalTests(unittest.TestCase):
+    def run_strict_drop(self, case, **kwargs):
+        # Keep the original two-block terrain and exercise strict delivery
+        # when the planner has no proof for continuous descent.
+        with patch("mc2p.motion_nav.actions.controlled_drop.prove_low_descent",
+                   return_value=None):
+            return run(case, **kwargs)
+
     def test_complete_solve_samples_once_at_delivery_before_entry_wait(self):
         from mc2p.motion_nav.motion_coordination import MotionRouteCoordinator
         original = MotionRouteCoordinator._sample_solve_delivery
@@ -144,7 +166,7 @@ class StartDeliveryFormalTests(unittest.TestCase):
                                         owner._solve_basis_job.operation, result.solve_result.status))
 
                 with patch.object(MotionRouteCoordinator, '_sample_solve_delivery', record_sample):
-                    result = run(case, motion_factory=lambda: worker)
+                    result = self.run_strict_drop(case, motion_factory=lambda: worker)
                 self.assertTrue(samples)
                 self.assertEqual(samples[0][1], min(5, delay))
                 self.assertEqual(len({sample[0] for sample in samples}), len(samples))
@@ -168,7 +190,8 @@ class StartDeliveryFormalTests(unittest.TestCase):
 
         worker = AlignmentDeliveryWorker()
         case = recovery_cases.MotionBaselineRecoveryTests().scenario(72)
-        case = replace(case, perturbations=replace(case.perturbations, late_ticks=frozenset()))
+        case = replace(case, perturbations=replace(case.perturbations, late_ticks=frozenset()),
+                       require_landing_sight=True)
         stolen = []
         source = None
 
@@ -199,7 +222,8 @@ class StartDeliveryFormalTests(unittest.TestCase):
             driver.adopt_result(result)
             return external
 
-        result = run(case, motion_factory=lambda: worker, control_step=turn_before_delivery)
+        result = self.run_strict_drop(case, motion_factory=lambda: worker,
+                                      control_step=turn_before_delivery)
         self.assertTrue(stolen)
         self.assertGreaterEqual(len(worker.jobs), 3)
         self.assertEqual([job.operation for job in worker.jobs[:3]],
@@ -217,7 +241,9 @@ class StartDeliveryFormalTests(unittest.TestCase):
         from mc2p.contracts.intent_source import ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id
         from tests.test_player_runtime import _task
         case = recovery_cases.MotionBaselineRecoveryTests().scenario(72)
-        case = replace(case, perturbations=replace(case.perturbations, late_ticks=frozenset()))
+        # Keep the initial solve aligned; the injected look is the only turn.
+        case = replace(case, start=(.5, case.start[1], case.start[2]),
+                       perturbations=replace(case.perturbations, late_ticks=frozenset()))
         worker = continuity._DeliveryWorker()
         stolen = []
         source = None
@@ -246,7 +272,8 @@ class StartDeliveryFormalTests(unittest.TestCase):
             grants.append(candidate)
             return original_start(executor, candidate)
         with patch.object(VerifiedMotionExecutor, 'start', record_grant):
-            result = run(case, motion_factory=lambda: worker, control_step=steal_preparation_look)
+            result = self.run_strict_drop(case, motion_factory=lambda: worker,
+                                          control_step=steal_preparation_look)
         self.assertTrue(stolen)
         self.assertIs(worker.results[0].solve_result.status, SolveStatus.SOLVED)
         self.assertTrue(all(candidate.proof.preparation.source_anchor != worker.jobs[0].anchor
@@ -257,7 +284,9 @@ class StartDeliveryFormalTests(unittest.TestCase):
         self.assertTrue(all(row['runtime_failure'] is None for row in result.trace))
 
     def test_first_verified_command_can_apply_one_tick_late(self):
-        for case in (continuity._gap_case(), recovery_cases.MotionBaselineRecoveryTests().scenario(14)):
+        # D139 keeps two starts for gaps and allows three proved drop starts.
+        for case, expected_span in ((continuity._gap_case(), 1),
+                (recovery_cases.MotionBaselineRecoveryTests().scenario(14), 2)):
             with self.subTest(case=case.name):
                 case = replace(case, perturbations=replace(
                     case.perturbations, late_ticks=frozenset()))
@@ -270,14 +299,14 @@ class StartDeliveryFormalTests(unittest.TestCase):
                         for proposal in proposals for envelope in proposal.intents
                         if envelope.intent.movement_tick_window is not None]
                     if windows and not late_at:
-                        self.assertEqual(windows[0].latest_tick - windows[0].earliest_tick, 1)
+                        self.assertEqual(windows[0].latest_tick - windows[0].earliest_tick, expected_span)
                         late_at.append(windows[0].earliest_tick)
                         context.backend.perturbations.late_ticks = frozenset(late_at)
                     result = driver.runtime.control_frame(
                         driver._task(deadline), BehaviorProfileV0(), deadline, proposals=proposals)
                     driver.adopt_result(result)
                     return ()
-                result = run(case, control_step=late_first)
+                result = self.run_strict_drop(case, control_step=late_first)
                 self.assertTrue(late_at)
                 self.assertEqual(result.outcome, "success", result.reason)
                 self.assertFalse(result.violations)
@@ -286,7 +315,7 @@ class StartDeliveryFormalTests(unittest.TestCase):
         worker = continuity._DeliveryWorker(delivery_polls=7)
         case = recovery_cases.MotionBaselineRecoveryTests().scenario(72)
         case = replace(case, perturbations=replace(case.perturbations, late_ticks=frozenset()))
-        result = run(case, motion_factory=lambda: worker)
+        result = self.run_strict_drop(case, motion_factory=lambda: worker)
         self.assertEqual(result.outcome, "failed")
         self.assertFalse(result.violations)
         self.assertEqual(result.damage, 0.)
@@ -308,13 +337,16 @@ class StartDeliveryFormalTests(unittest.TestCase):
                 case = replace(case, perturbations=replace(
                     case.perturbations, late_ticks=frozenset()))
                 with patch.object(VerifiedMotionExecutor, "start", recorded_start):
-                    result = run(case, motion_factory=lambda: worker)
+                    result = self.run_strict_drop(case, motion_factory=lambda: worker)
                 self.assertEqual(result.outcome, "success", result.reason)
                 self.assertFalse(result.violations)
                 self.assertTrue(grants)
                 for candidate in grants:
-                    self.assertEqual(candidate.proof.execution_window.latest_start_tick
-                                     - candidate.intended_start_tick, 1)
+                    # D139: a three-tick drop window can retain two ticks of
+                    # slack; delayed admission must still retain at least one.
+                    self.assertIn(candidate.proof.execution_window.latest_start_tick
+                                  - candidate.intended_start_tick, (1, 2))
+                    self.assertIsNotNone(candidate.proof.start_variant(candidate.intended_start_tick))
                     self.assertIsNotNone(candidate.proof.preparation)
                 self.assertTrue(all(1 <= len(job.entry_prefix) <= 5 for job in worker.jobs))
 

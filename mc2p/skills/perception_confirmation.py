@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 from mc2p.contracts.common import ContractViolation, require_finite, require_nonnegative_int
 from mc2p.skills.navigation_evidence import EvidenceStamp, NavigationEvidence
-from mc2p.skills.perception_needs import MotionEvidenceReport, PerceptionNeed
+from mc2p.skills.perception_needs import PerceptionNeed
 
 
 FRESHNESS_NS = 500_000_000
@@ -46,7 +45,7 @@ def _actual_filtered_sample(evidence: NavigationEvidence) -> bool:
 def need_met(
     need: PerceptionNeed,
     evidence: NavigationEvidence,
-    motion_report: MotionEvidenceReport | None,
+    motion_report,
 ) -> bool:
     """Check common post-evidence predicates, never authorize movement.
 
@@ -60,8 +59,6 @@ def need_met(
         raise ContractViolation("confirmation need must be PerceptionNeed")
     if type(evidence) is not NavigationEvidence:
         raise ContractViolation("confirmation evidence must be NavigationEvidence")
-    if motion_report is not None and type(motion_report) is not MotionEvidenceReport:
-        raise ContractViolation("confirmation motion report must be MotionEvidenceReport or null")
     if not _actual_filtered_sample(evidence) or not _lawful_post(need, evidence):
         return False
 
@@ -75,22 +72,6 @@ def need_met(
         from mc2p.skills.targeting import block_target_matches
         return block_target_matches(evidence.field_profile,evidence.targeting,
                                     block_position=need.block,face=need.face)
-    if need.condition == "motion_guard":
-        if motion_report is None or evidence.pose is None:
-            return False
-        expected_floor = round(evidence.pose.position.y) - 1
-        return (
-            motion_report.scope_id == need.scope_id
-            and motion_report.based_on == evidence.stamp
-            and motion_report.reason is None
-            and not motion_report.guard.gaps
-            and motion_report.guard.inspected_steps > 0
-            and abs(_wrap(motion_report.checked_yaw_degrees - evidence.pose.yaw)) <= 1e-6
-            and motion_report.floor == expected_floor
-            and bool(motion_report.evidence)
-            and motion_report.earliest_expiry_ns is not None
-            and motion_report.earliest_expiry_ns >= evidence.stamp.received_at_ns
-        )
     return False
 
 
@@ -158,13 +139,11 @@ class PerceptionConfirmation:
         evidence: NavigationEvidence,
         now_ns: int,
         *,
-        motion_report: MotionEvidenceReport | None = None,
+        motion_report=None,
     ) -> bool:
         if type(evidence) is not NavigationEvidence:
             raise ContractViolation("confirmation evidence must be NavigationEvidence")
         require_nonnegative_int(now_ns, "confirmation consume time")
-        if motion_report is not None and type(motion_report) is not MotionEvidenceReport:
-            raise ContractViolation("confirmation motion report must be MotionEvidenceReport or null")
         candidate = self._candidate
         if candidate is None or evidence != candidate.evidence:
             return False
@@ -180,9 +159,6 @@ class PerceptionConfirmation:
             or evidence.pose is None
             or abs(_wrap(evidence.pose.yaw - candidate.request.yaw)) > YAW_TOLERANCE_DEGREES
             or abs(evidence.pose.pitch - candidate.request.pitch) > PITCH_TOLERANCE_DEGREES
-            or (candidate.request.need.condition == "motion_guard"
-                and (motion_report is None or motion_report.earliest_expiry_ns is None
-                     or now_ns > motion_report.earliest_expiry_ns))
         ):
             return False
         return need_met(candidate.request.need, evidence, motion_report)

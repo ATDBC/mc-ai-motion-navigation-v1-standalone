@@ -1,6 +1,8 @@
 """Fabric B07 calibration for observed half-block StepUp and StepDown."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import asdict
 import math
 from pathlib import Path
@@ -14,7 +16,7 @@ from mc2p.contracts.observation_request_v3 import ObservationRequestV3
 from mc2p.contracts.task import ComparisonOperatorV0, SuccessCriterionV0, TaskIntentV0
 from mc2p.motion_nav.action_route_executor import ActionRouteExecutor, ActionRouteState
 from mc2p.motion_nav.environment_identity import load_frozen_environment
-from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
+from mc2p.motion_nav.block_motion_traits import default_block_motion_catalog
 from mc2p.motion_nav.fixed_route import (
     FixedRoute, FixedRouteController, FixedRouteState, RoutePoint,
 )
@@ -170,10 +172,7 @@ def run_step_transition_runtime(
         ROOT / "config/motion-navigation/step-b07-v1.json",
         environment=environment,
     )
-    catalog = BlockMotionCatalog.load(
-        ROOT / "config/motion-navigation/block-motion-traits-v1.json",
-        ROOT / "config/motion-navigation/vanilla-block-registry-1_21.json",
-    )
+    catalog = default_block_motion_catalog()
     ground = load_ground_motion_profile(
         ROOT / "config/motion-navigation/ordinary-ground-b07-v1.json",
         environment=environment, catalog=catalog,
@@ -368,10 +367,7 @@ def run_step_transition_runtime(
     if (continuity_snapshot.status is not SnapshotBuildStatus.COMPLETE
             or continuity_snapshot.snapshot is None):
         raise RuntimeError("B10 Step continuity snapshot did not complete")
-    continuity_graph = build_surface_graph(
-        continuity_snapshot.snapshot.world, continuity_snapshot.snapshot.bounds,
-        ground, profile,
-    )
+    continuity_graph = build_surface_graph(continuity_snapshot.snapshot.world, continuity_snapshot.snapshot.bounds, ground, ActionProfiles({'step': profile}))
     continuity_start = surface_at((x + .5, float(feet_y), z - .5)).node_id
     continuity_goal = surface_at((x + .5, float(feet_y + 1), z + 3.5)).node_id
     continuity_request = SurfacePlanningRequest(
@@ -409,7 +405,7 @@ def run_step_transition_runtime(
         )
     for repetition in range(10):
         teleport(continuity_start_position, 0.0)
-        executor = ActionRouteExecutor(ground, jump_profile, profile)
+        executor = ActionRouteExecutor(ground, ActionProfiles({'jump_up': jump_profile, 'step': profile}))
         executor.start(continuity_admission.route.action_route, frame)
         input_confirmed = True
         last_input_applications: list[dict] = []

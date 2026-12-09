@@ -1,0 +1,21 @@
+{
+  "schema": "mc2p.d130-2d-summary.v1",
+  "status": "IMPLEMENTED_PENDING_REVIEW",
+  "targeted": {
+    "passed": 13,
+    "failed": 0
+  },
+  "py_compile": "PASS",
+  "source_diff_check": "PASS",
+  "net_code_lines": 400,
+  "fabric_run_count": 0,
+  "historical_adjacent_runs": [
+    "INTERRUPTED_90S",
+    "INTERRUPTED_30S"
+  ],
+  "next": "independent_review_then_d130_3",
+  "combined_d130": {
+    "passed": 24,
+    "failed": 0
+  }
+}

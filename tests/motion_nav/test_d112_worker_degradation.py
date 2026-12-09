@@ -7,6 +7,7 @@ is used only to choose fault-injection ticks; it never decides the outcome.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 import unittest
 from unittest.mock import patch
@@ -30,7 +31,7 @@ _DELAYS = (0, 2, 5, 10)
 _GAP_EXTRA_TURNS = (1, 2, 3)
 _BOUNDARIES = ("first", "middle", "last")
 
-# 12 action/delay + 9 rotated-gap/delay + 3 alive/no-result +
+# 12 background-action/delay + 9 rotated-gap/delay + 3 alive/no-result +
 # 9 action/release-safe-boundary command-loss cases.
 _MATRIX_CASES = (
     3 * len(_DELAYS)
@@ -52,18 +53,25 @@ def _action_cases() -> dict[str, Scenario]:
     height = {case.name: case for case in height_action_scenarios()}
     return {
         "gap": _gap_case(),
-        "jump_up": height["jump_up_1"],
+        "gap_rotated": _gap_case(1),
         "drop": height["direct_drop_2"],
     }
 
 
 class D112WorkerDegradationTests(unittest.TestCase):
     def _run(self, case: Scenario, worker: _DeliveryWorker, **kwargs) -> Result:
-        return run(
-            replace(case, max_ticks=max(case.max_ticks, 500)),
-            motion_factory=lambda: worker,
-            **kwargs,
+        # Keep the low-drop fixture on the strict fallback when a continuous
+        # ground traversal could bypass the background worker under test.
+        strict_drop = (
+            patch("mc2p.motion_nav.actions.controlled_drop.prove_low_descent", return_value=None)
+            if case.name == "direct_drop_2" else nullcontext()
         )
+        with strict_drop:
+            return run(
+                replace(case, max_ticks=max(case.max_ticks, 500)),
+                motion_factory=lambda: worker,
+                **kwargs,
+            )
 
     def _assert_bounded_and_safe(self, result: Result) -> None:
         self.assertEqual(result.damage, 0.0, result.reason)
@@ -123,7 +131,7 @@ class D112WorkerDegradationTests(unittest.TestCase):
     def test_matrix_has_exactly_thirty_three_scenarios(self):
         self.assertEqual(_MATRIX_CASES, 33)
 
-    def test_three_action_families_degrade_by_delivery_ticks(self):
+    def test_background_cases_degrade_by_delivery_ticks(self):
         for action, case in _action_cases().items():
             for delay in _DELAYS:
                 with self.subTest(action=action, delay=delay):
@@ -149,7 +157,7 @@ class D112WorkerDegradationTests(unittest.TestCase):
                 self.assertEqual(result.outcome, "failed", result.reason)
                 self.assertEqual(
                     result.reason,
-                    "motion_unsolvable:motion_solver_request_expired",
+                    "motion_unsolvable:motion_inbox_wait_exhausted",
                 )
                 self.assertEqual(worker.observed_deliveries, [])
                 self.assertEqual(len(worker.jobs), 2)

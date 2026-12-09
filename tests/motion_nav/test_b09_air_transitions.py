@@ -1,26 +1,22 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
-import math
 from pathlib import Path
 import time
 import unittest
 from unittest.mock import patch
 
 import mc2p.motion_nav as motion_nav
-from mc2p.contracts.action_v1 import MovementV1
-from mc2p.motion_nav.air_motion import (
-    AirMotionController, AirMotionProfile, AirMotionState,
-    load_air_motion_profiles, query_air_motion,
-)
+from mc2p.motion_nav.air_motion import AirMotionProfile, load_air_motion_profiles, query_air_motion
 from mc2p.motion_nav.block_motion_traits import BlockMotionCatalog
 from mc2p.motion_nav.action_route import (
     ControlledDropSegment, JumpGapSegment, WalkSegment,
 )
-from mc2p.motion_nav.action_route_executor import ActionRouteExecutor, ActionRouteState
+from mc2p.motion_nav.action_route_executor import ActionRouteExecutor
 from mc2p.motion_nav.controlled_drop import ControlledDropEdge
 from mc2p.motion_nav.geometry import QueryStatus
-from mc2p.motion_nav.ground_motion import PlanarBodyState
 from mc2p.motion_nav.jump_gap import JumpGapEdge
 from mc2p.motion_nav.known_map_planner import (
     KnownMapBounds, KnownMapSnapshotBuilder, SnapshotBuildStatus,
@@ -51,7 +47,7 @@ def air_profile(mode: MovementMode) -> AirMotionProfile:
         return AirMotionProfile(
             "test-jump-gap", "fabric-1_21-motion-v1", mode,
             horizontal_cells=2, target_height_delta_blocks=0.0,
-            jump_input=True, sprint_input=True,
+            sprint_input=True,
             minimum_entry_speed_blocks_per_second=0.0,
             maximum_entry_speed_blocks_per_second=.1,
             entry_center_tolerance_blocks=.15,
@@ -65,13 +61,10 @@ def air_profile(mode: MovementMode) -> AirMotionProfile:
                 (0.0, .75, .8), (0.0, .85, 1.25),
                 (0.0, .55, 1.7), (0.0, 0.0, 2.0),
             ),
-            departure_release_progress_blocks=0.0,
-            forward_release_progress_blocks=.4,
-            maximum_departure_wait_ticks=4, maximum_airborne_ticks=16,
             landing_horizontal_radius_blocks=.28,
             landing_level_tolerance_blocks=.1,
             maximum_exit_speed_blocks_per_second=.15,
-            maximum_settle_ticks=10, recovery_forward_blocks=.1,
+            recovery_forward_blocks=.1,
             maximum_fall_distance_blocks=0.0, cost_seconds=.9,
             support_materials=frozenset({"minecraft:grass_block"}),
             minimum_food_points=7,
@@ -80,7 +73,7 @@ def air_profile(mode: MovementMode) -> AirMotionProfile:
         return AirMotionProfile(
             "test-controlled-drop", "fabric-1_21-motion-v1", mode,
             horizontal_cells=1, target_height_delta_blocks=-1.0,
-            jump_input=False, sprint_input=False,
+            sprint_input=False,
             minimum_entry_speed_blocks_per_second=0.0,
             maximum_entry_speed_blocks_per_second=.1,
             entry_center_tolerance_blocks=.12,
@@ -96,13 +89,10 @@ def air_profile(mode: MovementMode) -> AirMotionProfile:
                 (0.0, -.72, 1.0),
                 (0.0, -1.0, 1.0),
             ),
-            departure_release_progress_blocks=.7,
-            forward_release_progress_blocks=.72,
-            maximum_departure_wait_ticks=8, maximum_airborne_ticks=12,
             landing_horizontal_radius_blocks=.34,
             landing_level_tolerance_blocks=.1,
             maximum_exit_speed_blocks_per_second=.15,
-            maximum_settle_ticks=10, recovery_forward_blocks=.1,
+            recovery_forward_blocks=.1,
             maximum_fall_distance_blocks=1.0, cost_seconds=.7,
             support_materials=frozenset({"minecraft:grass_block"}),
         )
@@ -153,11 +143,7 @@ class B09AirTransitionTests(unittest.TestCase):
             (0, 0, 1): BlockGeometry.full_cube("minecraft:grass_block"),
             (0, 0, 3): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, 0, 1, 0, 3, True),
-            ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 3, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         start = next(node.node_id for node in graph.nodes
                      if node.node_id.column_z == 0)
         goal = next(node.node_id for node in graph.nodes
@@ -201,11 +187,7 @@ class B09AirTransitionTests(unittest.TestCase):
             (0, 0, 1): BlockGeometry.full_cube("minecraft:grass_block"),
             (0, 0, 3): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, 0, 1, 0, 3, True),
-            ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 3, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         start = next(node.node_id for node in graph.nodes
                      if node.node_id.column_z == 0)
         goal = next(node.node_id for node in graph.nodes
@@ -234,13 +216,9 @@ class B09AirTransitionTests(unittest.TestCase):
         self.assertEqual(actions[gap_index].entry_window.maximum_speed_blocks_per_second,
                          .1)
 
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        executor = ActionRouteExecutor(ground_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         executor.start(
             admitted.route.action_route, initial,
-            require_verified_motion_actions=frozenset({gap_index}),
         )
         self.assertIsInstance(executor._controller, motion_nav.FixedRouteController)
         effective = executor._controller.config.handoff_entry_window
@@ -251,57 +229,12 @@ class B09AirTransitionTests(unittest.TestCase):
             .1,
         )
 
-    def test_prepare_releases_input_when_the_previous_input_was_not_confirmed(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        controller = AirMotionController(air_profile(MovementMode.JUMP_GAP))
-        initial = frame(world, 1, start.position, (0, 0, 0), on_ground=True)
-        controller.start(start, end, initial)
 
-        decision = controller.decide(initial, input_confirmed=False)
-
-        self.assertIs(decision.state, AirMotionState.INPUT_LOST)
-        self.assertEqual(decision.movement, MovementV1())
-        self.assertEqual(decision.reason_code, "input_lost_before_departure")
-
-    def test_sprint_gap_requires_seven_food_points_before_departure(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        profile = air_profile(MovementMode.JUMP_GAP)
-
-        low = AirMotionController(profile)
-        low_frame = frame(
-            world, 1, start.position, (0, 0, 0), on_ground=True,
-            food_points=6,
-        )
-        low.start(start, end, low_frame)
-        rejected = low.decide(low_frame)
-
-        self.assertIs(rejected.state, AirMotionState.UNSUPPORTED)
-        self.assertEqual(rejected.movement, MovementV1())
-        self.assertEqual(rejected.reason_code, "sprint_resource_unavailable")
-
-        enough = AirMotionController(profile)
-        enough_frame = frame(
-            world, 2, start.position, (0, 0, 0), on_ground=True,
-            food_points=7,
-        )
-        enough.start(start, end, enough_frame)
-        accepted = enough.decide(enough_frame)
-
-        self.assertIs(accepted.state, AirMotionState.REQUEST_DEPARTURE)
-        self.assertTrue(accepted.movement.sprint)
 
     def test_public_motion_navigation_entry_exports_b09_contracts(self) -> None:
         expected = {
-            "AirMotionController", "AirMotionDecision", "AirMotionProfile",
-            "AirMotionQuery", "AirMotionState", "ControlledDropEdge",
+            "AirMotionProfile",
+            "AirMotionQuery", "ControlledDropEdge",
             "JumpGapEdge", "SurfaceControlledDropEdge", "SurfaceJumpGapEdge",
             "load_air_motion_profiles", "query_air_motion",
             "query_controlled_drop", "query_jump_gap",
@@ -317,7 +250,7 @@ class B09AirTransitionTests(unittest.TestCase):
             root / "config/motion-navigation/environment-v1.json"
         )
         catalog = BlockMotionCatalog.load(
-            root / "config/motion-navigation/block-motion-traits-v1.json",
+            root / "config/motion-navigation/block-motion-facts-1_21.json",
             root / "config/motion-navigation/vanilla-block-registry-1_21.json",
         )
         profiles = load_air_motion_profiles(
@@ -389,177 +322,26 @@ class B09AirTransitionTests(unittest.TestCase):
             query_air_motion(world.view(), start, end, profile).status,
             QueryStatus.FEASIBLE,
         )
-        controller = AirMotionController(profile)
-        controller.start(start, end, frame(world, 1, start.position, (0, 0, 0), on_ground=True))
-        request = controller.decide(
-            frame(world, 2, start.position, (0, 0, 0), on_ground=True)
-        )
-        self.assertIs(request.state, AirMotionState.REQUEST_DEPARTURE)
-        self.assertFalse(request.movement.jump)
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
+        from tests.motion_nav.test_continuous_descent import ContinuousDescentTests, world_and_anchor
+        anchor, physics_world = world_and_anchor(direct_height=1)
+        helper = ContinuousDescentTests()
+        solved = solve_air_transition(anchor, physics_world, helper.request(anchor, 1))
+        self.assertIs(solved.status, SolveStatus.SOLVED)
+        self.assertTrue(all(not command.movement.jump for command in solved.proof.commands))
 
-    def test_controlled_drop_releases_forward_before_leaving_support(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, -1, 1): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 1, 0.0)
-        controller = AirMotionController(air_profile(MovementMode.CONTROLLED_DROP))
-        controller.start(
-            start, end, frame(world, 1, start.position, (0, 0, 0), on_ground=True),
-        )
-        controller.decide(
-            frame(world, 2, start.position, (0, 0, 0), on_ground=True),
-        )
 
-        release = controller.decide(
-            frame(world, 3, (0.5, 1.0, 1.22), (0, 0, 2.0), on_ground=True),
-        )
 
-        self.assertIs(release.state, AirMotionState.REQUEST_DEPARTURE)
-        self.assertEqual(release.movement, MovementV1())
-        self.assertEqual(release.reason_code, "coasting_to_drop_edge")
 
-    def test_controlled_drop_entry_distinguishes_forward_and_backward_offset(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, -1, 1): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 1, 0.0)
-        profile = air_profile(MovementMode.CONTROLLED_DROP)
 
-        accepted = AirMotionController(profile)
-        accepted.start(
-            start, end,
-            frame(world, 1, (0.5, 1.0, .57), (0, 0, 0), on_ground=True),
-        )
-        self.assertIs(
-            accepted.decide(
-                frame(world, 2, (0.5, 1.0, .57), (0, 0, 0), on_ground=True)
-            ).state,
-            AirMotionState.REQUEST_DEPARTURE,
-        )
 
-        rejected = AirMotionController(profile)
-        rejected.start(
-            start, end,
-            frame(world, 3, (0.5, 1.0, .48), (0, 0, 0), on_ground=True),
-        )
-        decision = rejected.decide(
-            frame(world, 4, (0.5, 1.0, .48), (0, 0, 0), on_ground=True)
-        )
-        self.assertIs(decision.state, AirMotionState.UNSUPPORTED)
-        self.assertEqual(decision.reason_code, "entry_position_out_of_range")
-
-    def test_controller_advances_only_from_observed_departure_and_landing(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        profile = air_profile(MovementMode.JUMP_GAP)
-        controller = AirMotionController(profile)
-        controller.start(start, end, frame(world, 1, start.position, (0, 0, 0), on_ground=True))
-
-        request = controller.decide(frame(world, 2, start.position, (0, 0, 0), on_ground=True))
-        self.assertIs(request.state, AirMotionState.REQUEST_DEPARTURE)
-        self.assertTrue(request.movement.jump)
-        still_grounded = controller.decide(
-            frame(world, 3, (0.5, 1.0, .62), (0, 0, 2.0), on_ground=True)
-        )
-        self.assertIs(still_grounded.state, AirMotionState.REQUEST_DEPARTURE)
-        airborne = controller.decide(
-            frame(world, 4, (0.5, 1.4, 1.0), (0, 5.0, 3.0), on_ground=False)
-        )
-        self.assertIs(airborne.state, AirMotionState.AIRBORNE)
-        landed = controller.decide(
-            frame(world, 5, end.position, (0, 0, 0), on_ground=True)
-        )
-        self.assertIs(landed.state, AirMotionState.COMPLETE)
-
-    def test_airborne_cancel_keeps_the_calibrated_safe_tracking_input(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        controller = AirMotionController(air_profile(MovementMode.JUMP_GAP))
-        controller.start(
-            start, end, frame(world, 1, start.position, (0, 0, 0), on_ground=True),
-        )
-        controller.decide(
-            frame(world, 2, start.position, (0, 0, 0), on_ground=True),
-        )
-        controller.cancel()
-
-        cancelling = controller.decide(
-            frame(world, 3, (0.5, 1.42, .8274), (0, 5.0, 3.5), on_ground=False),
-        )
-
-        self.assertIs(cancelling.state, AirMotionState.CANCELLING)
-        self.assertEqual(cancelling.movement.forward, 1)
-        landed = controller.decide(
-            frame(world, 4, end.position, (0, 0, 0), on_ground=True),
-        )
-        self.assertIs(landed.state, AirMotionState.CANCELLED)
-
-    def test_airborne_progress_is_measured_from_the_observed_entry_position(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        profile = air_profile(MovementMode.JUMP_GAP)
-        controller = AirMotionController(profile)
-        entry = (start.position[0], start.position[1], start.position[2] + .08)
-        controller.start(
-            start, end, frame(world, 1, entry, (0, 0, 0), on_ground=True),
-        )
-        controller.decide(frame(world, 2, entry, (0, 0, 0), on_ground=True))
-
-        airborne = controller.decide(frame(
-            world, 3, (entry[0], entry[1] + .42, entry[2] + .3274),
-            (0, 5.0, 3.5), on_ground=False,
-        ))
-
-        self.assertIs(airborne.state, AirMotionState.AIRBORNE)
-        self.assertEqual(airborne.movement.forward, 1)
-
-    def test_airborne_input_loss_keeps_safe_tracking_then_reports_input_lost(self):
-        world = known_world({
-            (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
-            (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
-        })
-        start, end = surface(world, 0, 0, 1.0), surface(world, 0, 2, 1.0)
-        controller = AirMotionController(air_profile(MovementMode.JUMP_GAP))
-        controller.start(
-            start, end, frame(world, 1, start.position, (0, 0, 0), on_ground=True),
-        )
-        controller.decide(
-            frame(world, 2, start.position, (0, 0, 0), on_ground=True),
-        )
-
-        recovering = controller.decide(
-            frame(world, 3, (0.5, 1.42, .8274), (0, 5.0, 3.5), on_ground=False),
-            input_confirmed=False,
-        )
-
-        self.assertIs(recovering.state, AirMotionState.CANCELLING)
-        self.assertEqual(recovering.movement.forward, 1)
-        landed = controller.decide(
-            frame(world, 4, end.position, (0, 0, 0), on_ground=True),
-        )
-        self.assertIs(landed.state, AirMotionState.INPUT_LOST)
 
     def test_surface_planning_preserves_goal_and_rejects_a_hungry_sprint_gap(self):
         world = known_world({
             (0, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
             (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 0, 0, 1, 0, 2, True),
-            ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 2, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         gap = next(edge for edge in graph.edges if type(edge) is SurfaceJumpGapEdge)
         end = next(node for node in graph.nodes if node.node_id == gap.end)
         goal = GoalState(
@@ -629,12 +411,8 @@ class B09AirTransitionTests(unittest.TestCase):
             (0, 0, 2): BlockGeometry.full_cube("minecraft:grass_block"),
             (1, -1, 2): BlockGeometry.full_cube("minecraft:grass_block"),
         })
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 2, True),
-            ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),
-                          air_profile(MovementMode.CONTROLLED_DROP)),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 2, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),
+                          air_profile(MovementMode.CONTROLLED_DROP))}}))
         gap = next(edge for edge in graph.edges if type(edge) is SurfaceJumpGapEdge)
         drop = next(edge for edge in graph.edges if type(edge) is SurfaceControlledDropEdge)
         self.assertIs(type(gap.air_edge), JumpGapEdge)
@@ -673,35 +451,6 @@ class B09AirTransitionTests(unittest.TestCase):
             (JumpGapSegment, ControlledDropSegment),
         )
 
-        executor = ActionRouteExecutor(
-            ground_profile(), jump_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),
-                          air_profile(MovementMode.CONTROLLED_DROP)),
-        )
-        executor.start(
-            admitted.route.action_route, start_frame,
-            require_verified_gap_motion=False,
-        )
-        first = executor.decide(start_frame)
-        self.assertTrue(first.movement.jump)
-        executor.decide(frame(
-            world, 2, (0.5, 1.4, 1.1), (0, 4.0, 3.0), on_ground=False,
-        ))
-        handoff = executor.decide(frame(
-            world, 3, (0.5, 1.0, 2.5), (0, 0, 0), on_ground=True,
-            yaw_radians=-math.pi / 2,
-        ))
-        self.assertEqual(handoff.action_index, 1)
-        self.assertFalse(handoff.movement.jump)
-        executor.decide(frame(
-            world, 4, (1.0, .6, 2.5), (2.0, -4.0, 0), on_ground=False,
-            yaw_radians=-math.pi / 2,
-        ))
-        completed = executor.decide(frame(
-            world, 5, (1.5, 0.0, 2.5), (0, 0, 0), on_ground=True,
-            yaw_radians=-math.pi / 2,
-        ))
-        self.assertIs(completed.state, ActionRouteState.COMPLETE)
 
     def test_formal_snapshot_planner_considers_step_and_drop_for_same_surfaces(self):
         world = known_world({
@@ -713,14 +462,10 @@ class B09AirTransitionTests(unittest.TestCase):
             world.view(), 10_000,
         )
         self.assertIs(progress.status, SnapshotBuildStatus.COMPLETE)
-        graph = build_surface_graph(
-            world.view(), bounds, ground_profile(),
-            replace(
+        graph = build_surface_graph(world.view(), bounds, ground_profile(), ActionProfiles({'step': replace(
                 step_profile(), maximum_down_height_blocks=1.0,
                 cost_seconds=1.0,
-            ),
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+            ), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}))
         start = next(node.node_id for node in graph.nodes
                      if node.node_id.column_x == 0)
         goal = next(node.node_id for node in graph.nodes
@@ -730,15 +475,10 @@ class B09AirTransitionTests(unittest.TestCase):
             start, goal,
         )
 
-        candidate = plan_known_surface_snapshot(
-            progress.snapshot, ground_profile(),
-            replace(
+        candidate = plan_known_surface_snapshot(progress.snapshot, ground_profile(), ActionProfiles({'step': replace(
                 step_profile(), maximum_down_height_blocks=1.0,
                 cost_seconds=1.0,
-            ),
-            request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+            ), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         self.assertIs(type(candidate.segments[0]), SurfaceControlledDropEdge)
@@ -754,11 +494,7 @@ class B09AirTransitionTests(unittest.TestCase):
             "mc2p.motion_nav.known_map_planner.query_jump_gap",
             side_effect=AssertionError("flat support must reject JumpGap early"),
         ):
-            graph = build_surface_graph(
-                world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True),
-                ground_profile(), step_profile(),
-                air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-            )
+            graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 1, 1, 0, 2, True), ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
 
         self.assertFalse(any(type(edge) is SurfaceJumpGapEdge
                              for edge in graph.edges))
@@ -785,11 +521,7 @@ class B09AirTransitionTests(unittest.TestCase):
                 "a walkable shallow depression must reject JumpGap early"
             ),
         ):
-            graph = build_surface_graph(
-                world.view(), KnownMapBounds(0, 0, 0, 1, 0, 2, True),
-                motion, step_profile(),
-                air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-            )
+            graph = build_surface_graph(world.view(), KnownMapBounds(0, 0, 0, 1, 0, 2, True), motion, ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
 
         self.assertFalse(any(type(edge) is SurfaceJumpGapEdge
                              for edge in graph.edges))
@@ -814,10 +546,7 @@ class B09AirTransitionTests(unittest.TestCase):
             SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 2, 1, 0),
         )
 
-        candidate = plan_known_surface_snapshot(
-            progress.snapshot, ground_profile(), step_profile(), request,
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        candidate = plan_known_surface_snapshot(progress.snapshot, ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.UNSUPPORTED)
         self.assertEqual(candidate.reasons,
@@ -832,10 +561,7 @@ class B09AirTransitionTests(unittest.TestCase):
         })
         bounds = KnownMapBounds(0, 0, 1, 1, -1, 3, True,
                                 extra_top_clearance_cells=2)
-        graph = build_surface_graph(
-            world.view(), bounds, ground_profile(), step_profile(),
-            air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-        )
+        graph = build_surface_graph(world.view(), bounds, ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}))
         start = next(node.node_id for node in graph.nodes
                      if node.node_id.column_z == -1)
         goal = next(node.node_id for node in graph.nodes
@@ -871,10 +597,7 @@ class B09AirTransitionTests(unittest.TestCase):
         self.assertIs(progress.status, SnapshotBuildStatus.COMPLETE)
         worker = PlannerWorker()
         try:
-            worker.submit_surface_snapshot(
-                progress.snapshot, ground_profile(), step_profile(), request,
-                air_profiles=(air_profile(MovementMode.JUMP_GAP),),
-            )
+            worker.submit_surface_snapshot(progress.snapshot, ground_profile(), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.JUMP_GAP),)}}), request)
             result = None
             deadline = time.perf_counter() + 3
             while result is None and time.perf_counter() < deadline:

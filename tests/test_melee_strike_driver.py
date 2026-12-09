@@ -1,20 +1,28 @@
 """Shared one-strike core has no navigation and preserves causal attack evidence."""
+from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 from mc2p.contracts.action import ActionPriorityV0
-from mc2p.contracts.action_v1 import ActionIntentV1, AttackEntityV1
+from mc2p.contracts.action_v1 import ActionIntentV1, AttackEntityV1, LookV1
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.reset import ResetRequestV0
 from mc2p.contracts.intent_source import (
     ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id,
 )
+from mc2p.contracts.observation import Vec3V0
+from mc2p.contracts.observation_v3 import TargetingStateV3
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
+from mc2p.runtime.player_runtime_v1 import RuntimeStateV1
 from mc2p.skills.attack_evidence import (
     AttackAttemptOutcome, AttackAttemptPhase, AttackEvidenceGrade,
 )
 from mc2p.skills.fixed_melee import CombatTargetV1
-from mc2p.skills.melee_strike_driver import MeleeStrikeDriver, MeleeStrikeOutcome
-from tests.test_fixed_melee_driver import MeleeBackend, TRACK
+from mc2p.skills.melee_strike_driver import (
+    MAX_AIM_ATTEMPTS, MeleeStrikeDriver, MeleeStrikeOutcome, MeleeStrikeYield,
+)
+from tests.follow_v3_fixtures import observed_block
+from tests.melee_backend_fixtures import MeleeBackend, TRACK
 from tests.test_player_runtime import _RecordingTrace
 
 
@@ -37,6 +45,79 @@ class MeleeStrikeDriverTests(unittest.TestCase):
 
     def driver(self):
         return MeleeStrikeDriver(self.runtime, clock_ns=lambda: self.clock[0])
+
+    def test_attack_supplies_current_target_look_in_the_same_envelope(self):
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        supplied = []
+
+        def supplier(envelope):
+            if envelope is not None and isinstance(envelope.intent.operation, AttackEntityV1):
+                supplied.append(envelope)
+            return ()
+
+        with patch('mc2p.skills.melee_strike_driver.combat_aim_angles',
+                   return_value=(5., 2.)) as aim:
+            for _ in range(6):
+                driver.tick(self.profile, self.clock[0] + 2_000_000_000,
+                            additional_proposal_supplier=supplier)
+                if driver.report.attack_submitted:
+                    break
+        self.assertEqual(len(supplied), 1)
+        self.assertIsInstance(supplied[0].intent.look, LookV1)
+        self.assertGreater(supplied[0].intent.look.yaw_delta_degrees, 0.)
+        self.assertGreater(supplied[0].intent.look.pitch_delta_degrees, 0.)
+        self.assertEqual(supplied[0].intent.operation, AttackEntityV1(TRACK))
+        self.assertTrue(aim.called)
+        self.assertEqual(driver.report.attack_submissions, 1)
+
+    def test_navigation_yield_does_not_consume_aim_attempts(self):
+        self.backend.targeted = False
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        state = (driver.report.state, driver.report.reason, driver._phase,
+                 driver._generation, driver._gate.pending)
+        for _ in range(MAX_AIM_ATTEMPTS + 3):
+            before = len(self.backend.actions)
+            result = driver.tick(self.profile, self.clock[0] + 2_000_000_000,
+                                 additional_proposal_supplier=lambda _: MeleeStrikeYield(()))
+            self.assertEqual(len(self.backend.actions), before + 1)
+            self.assertNotIn('look', dict(result.decision.selected_intents))
+            self.assertIsNone(self.backend.actions[-1].operation)
+        self.assertEqual(driver._aim_attempts, 0)
+        self.assertFalse(driver.report.terminal)
+        self.assertEqual(driver.strike_yield_frames, MAX_AIM_ATTEMPTS + 3)
+        self.assertEqual((driver.report.state, driver.report.reason, driver._phase,
+                          driver._generation, driver._gate.pending), state)
+
+    def test_navigation_yield_defers_attack_and_confirmation_state(self):
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        phase = driver._attempt_phase
+        for _ in range(3):
+            driver.tick(self.profile, self.clock[0] + 2_000_000_000,
+                        additional_proposal_supplier=lambda _: MeleeStrikeYield(()))
+            self.assertIsNone(self.backend.actions[-1].operation)
+            self.assertIsNone(driver._confirmation_deadline_ns)
+            self.assertEqual(driver._attempt_phase, phase)
+            self.assertEqual(driver.report.attack_submissions, 0)
+        self.assertEqual(driver.strike_yield_frames, 3)
+        driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        self.assertEqual(driver.report.attack_submissions, 1)
+
+    def test_cancel_runtime_failure_stops_without_writing_task_events(self):
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        while not driver.report.attack_submitted:
+            driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        with patch.object(self.backend, 'step', side_effect=ConnectionError('cancel transport lost')), \
+                patch.object(self.runtime, 'record_task_event', wraps=self.runtime.record_task_event) as record:
+            result = driver.cancel(self.profile, 'cancel')
+        self.assertEqual(self.runtime.state, RuntimeStateV1.FAILED)
+        self.assertIsNotNone(result.report.failure)
+        self.assertEqual(record.call_count, 0)
 
     def test_far_target_requests_approach_without_creating_navigation(self):
         self.runtime.close()
@@ -66,17 +147,72 @@ class MeleeStrikeDriverTests(unittest.TestCase):
         self.assertFalse(any(type(action.operation) is AttackEntityV1
                              for action in self.backend.actions))
 
+    def test_cancel_during_aim_releases_combat_source_without_attack(self):
+        self.backend.targeted = False
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        for _ in range(2):
+            driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        self.assertEqual(driver.report.state, "aligning")
+        self.assertIsNotNone(self.backend.actions[-1].look)
+        self.assertEqual(self.runtime.ordered_source_stats["active_sources"], 1)
+
+        result = driver.cancel(self.profile, "test_cancel")
+
+        self.assertEqual((driver.report.state, driver.report.reason),
+                         ("cancelled", "cancelled_before_submit"))
+        self.assertEqual(driver.report.attack_submissions, 0)
+        self.assertFalse(any(isinstance(action.operation, AttackEntityV1)
+                             for action in self.backend.actions))
+        self.assertEqual(result.decision.selected_intents, ())
+        self.assertEqual(self.runtime.ordered_source_stats["active_sources"], 0)
+
     def test_submitted_attack_cancel_keeps_actual_hit_result_without_resend(self):
+        self.backend.confirm_hit = False
+        self.backend.damage_event_source = "self"
         driver = self.driver()
         driver.start(self.target, self.clock[0])
         while not driver.report.attack_submitted:
             driver.tick(self.profile, self.clock[0] + 2_000_000_000)
-        driver.cancel(self.profile, "test_cancel")
+        self.assertEqual(self.runtime.observation.damage_events, ())
+
+        step = self.backend.step
+
+        def step_with_hit_evidence(*args, **kwargs):
+            self.backend.hurt = 10
+            self.backend.health = 15.0
+            return step(*args, **kwargs)
+
+        with patch.object(self.backend, "step", side_effect=step_with_hit_evidence):
+            result = driver.cancel(self.profile, "test_cancel")
+
         attacks = [action for action in self.backend.actions
                    if type(action.operation) is AttackEntityV1]
         self.assertEqual(len(attacks), 1)
-        self.assertEqual(driver.report.state, "cancelled")
+        self.assertEqual((driver.report.state, driver.report.reason),
+                         ("cancelled", "cancelled_after_submit"))
         self.assertTrue(driver.report.hit_observed)
+        self.assertIs(driver.attempt_report.outcome, AttackAttemptOutcome.SOURCE_CONFIRMED_HIT)
+        self.assertIs(driver.attempt_report.evidence_grade, AttackEvidenceGrade.SOURCE_CONFIRMED)
+        self.assertEqual(driver.attempt_report.receipt_status, "pending_confirmation")
+        self.assertEqual(result.decision.selected_intents, ())
+        self.assertEqual(self.runtime.ordered_source_stats["active_sources"], 0)
+
+    def test_target_revision_before_submit_cannot_attack_the_previous_entity(self):
+        driver = self.driver()
+        driver.start(self.target, self.clock[0])
+        driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+        self.assertEqual(self.runtime.observation.targeting.value.entity_ref, TRACK)
+
+        driver.replace_target(replace(self.target, revision=2, track_id="entity-other"),
+                              self.clock[0])
+        driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+
+        self.assertEqual(driver.attempt_report.key.target_revision, 2)
+        self.assertEqual(driver.attempt_report.key.track_id, "entity-other")
+        self.assertEqual(driver.report.attack_submissions, 0)
+        self.assertFalse(any(isinstance(action.operation, AttackEntityV1)
+                             for action in self.backend.actions))
 
     def test_target_revision_after_submit_closes_old_attempt_without_reusing_hit(self):
         self.backend.confirm_hit = False
@@ -129,6 +265,49 @@ class MeleeStrikeDriverTests(unittest.TestCase):
         self.assertEqual(driver.report.state, "unconfirmed")
         self.assertEqual(driver.report.outcome, MeleeStrikeOutcome.UNCONFIRMED)
         self.assertEqual(driver.report.attack_submissions, 1)
+
+    def test_wrong_entity_and_block_crosshair_never_submit_attack(self):
+        hit_position = Vec3V0(.5, 65., 2.)
+        for target in (
+            TargetingStateV3("entity", None, "entity-other", None, hit_position, 1.5),
+            TargetingStateV3("block", (0, 65, 2), None, "north", hit_position, 1.5),
+        ):
+            with self.subTest(hit_kind=target.hit_kind):
+                observation = self.backend.observation
+
+                def wrong_crosshair():
+                    snapshot = observation()
+                    perception = snapshot.perception.value
+                    if target.hit_kind == "entity":
+                        entity, = perception.visible_entities
+                        decoy = replace(entity, track_id=target.entity_ref,
+                                        relative_position=Vec3V0(0., 0., 1.5))
+                        perception = replace(perception, visible_entities=(decoy, entity))
+                    else:
+                        block = observed_block(target.block_position, sources=("current_target",))
+                        blocks = sorted((*perception.blocks, block), key=lambda item: item.position)
+                        perception = replace(perception, blocks=tuple(blocks))
+                    return replace(snapshot,
+                                   perception=replace(snapshot.perception, value=perception),
+                                   targeting=replace(snapshot.targeting, value=target))
+
+                driver = self.driver()
+                driver.start(self.target, self.clock[0])
+                with patch.object(self.backend, "observation", wrong_crosshair):
+                    for _ in range(MAX_AIM_ATTEMPTS + 2):
+                        if driver.report.terminal:
+                            break
+                        result = driver.tick(self.profile, self.clock[0] + 2_000_000_000)
+                        if result is not None:
+                            self.assertIsNone(result.report.failure)
+
+                self.assertEqual(self.runtime.observation.targeting.value, target)
+                self.assertEqual((driver.report.state, driver.report.reason),
+                                 ("failed", "aim_not_confirmed"))
+                self.assertEqual(driver.report.attack_submissions, 0)
+                self.assertFalse(any(isinstance(action.operation, AttackEntityV1)
+                                     for action in self.backend.actions))
+                self.assertEqual(self.runtime.ordered_source_stats["active_sources"], 0)
 
     def test_operation_rejection_is_retryable_without_failing_runtime(self):
         self.backend.operation_reject_reason = "entity_target_mismatch"

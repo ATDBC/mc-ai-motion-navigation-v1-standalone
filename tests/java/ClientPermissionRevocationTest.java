@@ -29,9 +29,10 @@ public final class ClientPermissionRevocationTest {
         var events = input.drainTimingEvents();
         var sample = samples.getFirst();
         yes(reasons.equals(java.util.List.of("permission_revoked")));
-        yes(events.size() == 3 && events.get(0).status().equals("window_pending")
+        yes(events.size() == 4 && events.get(0).status().equals("window_pending")
                 && events.get(1).status().equals("window_missed")
-                && events.get(2).status().equals("not_applied"));
+                && events.get(2).status().equals("not_applied") && events.get(2).requestSequenceId() == 25
+                && events.get(3).status().equals("not_applied") && events.get(3).requestSequenceId() == 26);
         yes(sample.state().equals("disallowed") && sample.requestSequenceId() == 25);
         yes(input.timingResponseReady());
         var encodedEvents = new StringBuilder();

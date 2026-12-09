@@ -1,0 +1,164 @@
+{
+  "schema_version": "mc2p.weapons.v1",
+  "default": {
+    "attack_damage": 1.0,
+    "attack_speed": 4.0,
+    "sources": [
+      "Minecraft 1.21 mapped jar: PlayerEntity.createPlayerAttributes (attack_damage=1.0, attack_speed=4.0)"
+    ]
+  },
+  "weapons": [
+    {
+      "item_id": "minecraft:wooden_sword",
+      "attack_damage": 4.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.WOODEN_SWORD, ToolMaterials.WOOD (bonus=0), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:golden_sword",
+      "attack_damage": 4.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.GOLDEN_SWORD, ToolMaterials.GOLD (bonus=0), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:stone_sword",
+      "attack_damage": 5.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.STONE_SWORD, ToolMaterials.STONE (bonus=1), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:iron_sword",
+      "attack_damage": 6.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.IRON_SWORD, ToolMaterials.IRON (bonus=2), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:diamond_sword",
+      "attack_damage": 7.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.DIAMOND_SWORD, ToolMaterials.DIAMOND (bonus=3), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:netherite_sword",
+      "attack_damage": 8.0,
+      "attack_speed": 1.6,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.NETHERITE_SWORD, ToolMaterials.NETHERITE (bonus=4), SwordItem.createAttributeModifiers(material, 3, -2.4f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:wooden_axe",
+      "attack_damage": 7.0,
+      "attack_speed": 0.8,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.WOODEN_AXE, ToolMaterials.WOOD (bonus=0), AxeItem.createAttributeModifiers(material, 6.0f, -3.2f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:stone_axe",
+      "attack_damage": 9.0,
+      "attack_speed": 0.8,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.STONE_AXE, ToolMaterials.STONE (bonus=1), AxeItem.createAttributeModifiers(material, 7.0f, -3.2f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:iron_axe",
+      "attack_damage": 9.0,
+      "attack_speed": 0.9,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.IRON_AXE, ToolMaterials.IRON (bonus=2), AxeItem.createAttributeModifiers(material, 6.0f, -3.1f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:golden_axe",
+      "attack_damage": 7.0,
+      "attack_speed": 1.0,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.GOLDEN_AXE, ToolMaterials.GOLD (bonus=0), AxeItem.createAttributeModifiers(material, 6.0f, -3.0f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:diamond_axe",
+      "attack_damage": 9.0,
+      "attack_speed": 1.0,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.DIAMOND_AXE, ToolMaterials.DIAMOND (bonus=3), AxeItem.createAttributeModifiers(material, 5.0f, -3.0f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:netherite_axe",
+      "attack_damage": 10.0,
+      "attack_speed": 1.0,
+      "sources": [
+        "Minecraft 1.21 mapped jar: Items.NETHERITE_AXE, ToolMaterials.NETHERITE (bonus=4), AxeItem.createAttributeModifiers(material, 5.0f, -3.0f)"
+      ]
+    },
+    {
+      "item_id": "minecraft:shield",
+      "blocking": {
+        "warmup_ticks": 5,
+        "movement_multiplier": 0.2,
+        "sprint_allowed": false,
+        "facing_half_angle_degrees": 90.0
+      },
+      "sources": [
+        "Minecraft 1.21 mapped jar: LivingEntity.isBlocking, LivingEntity.blockedByShield, ClientPlayerEntity.tickMovement"
+      ]
+    }
+  ],
+  "ranged_weapons": [
+    {
+      "item_id": "minecraft:bow",
+      "full_draw_ticks": 20,
+      "min_launch_ticks": 3,
+      "full_launch_speed": 3.0,
+      "base_damage": 2.0,
+      "divergence": 1.0,
+      "movement_multiplier": 0.2,
+      "sprint_allowed": false,
+      "ammo_item_ids": [
+        "minecraft:arrow",
+        "minecraft:tipped_arrow",
+        "minecraft:spectral_arrow"
+      ],
+      "sources": [
+        "Minecraft 1.21 Yarn jar: BowItem.getPullProgress and BowItem.onStoppedUsing (20 ticks, pull >= 0.1, speed 3.0 * pull, divergence 1.0)",
+        "Minecraft 1.21 Yarn jar: PersistentProjectileEntity constructor and onEntityHit (base damage multiplier 2.0)",
+        "Minecraft 1.21 Yarn jar: ClientPlayerEntity.tickMovement and canStartSprinting (use input multiplier 0.2 and sprint restriction)",
+        "Minecraft 1.21 Yarn jar: BowItem.getProjectiles, RangedWeaponItem.BOW_PROJECTILES and data/minecraft/tags/item/arrows.json"
+      ]
+    },
+    {
+      "item_id": "minecraft:crossbow",
+      "fire_mode": "charged",
+      "full_draw_ticks": 25,
+      "min_launch_ticks": 25,
+      "full_launch_speed": 3.15,
+      "base_damage": 2.0,
+      "divergence": 1.0,
+      "movement_multiplier": 0.2,
+      "sprint_allowed": false,
+      "ammo_item_ids": [
+        "minecraft:arrow",
+        "minecraft:tipped_arrow",
+        "minecraft:spectral_arrow"
+      ],
+      "sources": [
+        "Minecraft 1.21 Yarn jar: CrossbowItem.getPullTime, onStoppedUsing, use and getSpeed (ordinary arrows)",
+        "Minecraft 1.21 Yarn jar: RangedWeaponItem.createArrowEntity and PersistentProjectileEntity.onEntityHit",
+        "Minecraft 1.21 Yarn jar: ClientPlayerEntity.tickMovement and canStartSprinting (new sprint blocked during use)"
+      ]
+    }
+  ]
+}

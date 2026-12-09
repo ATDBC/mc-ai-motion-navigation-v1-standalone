@@ -1,0 +1,13 @@
+F
+======================================================================
+FAIL: test_unaccepted_cancel_does_not_retire_default (tests.test_d122_python_timing_repair.TimingRepairTests.test_unaccepted_cancel_does_not_retire_default)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\.tmp\d130-head-baseline\tests\test_d122_python_timing_repair.py", line 142, in test_unaccepted_cancel_does_not_retire_default
+    self.assertTrue(input_application_has_finished(ledger.record(26)))
+AssertionError: False is not true
+
+----------------------------------------------------------------------
+Ran 1 test in 0.024s
+
+FAILED (failures=1)

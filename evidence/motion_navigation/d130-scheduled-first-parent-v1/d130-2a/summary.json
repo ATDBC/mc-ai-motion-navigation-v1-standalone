@@ -1,0 +1,24 @@
+{
+  "schema_version": "mc2p.d130-realtime-calculator-summary.v1",
+  "status": "passed",
+  "scope": "calculator_realtime_adapter_only",
+  "old_launch_runtime_results": {
+    "zero_delay": "window_applied_at_tick_2",
+    "delay_380_ms": "window_missed_at_tick_9",
+    "delay_1400_ms": "window_missed_at_tick_30"
+  },
+  "checks": {
+    "direct": {"passed": 4, "failed": 0},
+    "green_adjacent": {"passed": 50, "failed": 0},
+    "expanded_adjacent": {"passed": 64, "failed": 1, "baseline_failure": true},
+    "standalone_config": {"passed": 39, "failed": 0}
+  },
+  "properties": {
+    "uses_manual_monotonic_clock": true,
+    "starts_background_thread": false,
+    "manufactures_observations": false,
+    "samples_existing_lease_or_default": true,
+    "changes_general_calculator_backend": false
+  },
+  "fabric_run": false
+}

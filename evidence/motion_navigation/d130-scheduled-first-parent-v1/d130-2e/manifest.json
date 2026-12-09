@@ -1,0 +1,67 @@
+{
+  "files": [
+    {
+      "bytes": 103,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/green-delivery-wait.txt",
+      "sha256": "1a52ff93b2b7c8bc576900f70c9062f5baedb573cf55507ec33070c999cd9b12"
+    },
+    {
+      "bytes": 120,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/green-shared-runner.txt",
+      "sha256": "4266bd125afcc8f4be4f0eaca11fe1c2a00b0ad3674fd264cfaeb5dc4d193047"
+    },
+    {
+      "bytes": 131,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/green-targeted.txt",
+      "sha256": "f5984ec23de7b0bac30fc0cb24cd0861ae4ffa2f1868205847d89cb41de9640f"
+    },
+    {
+      "bytes": 317,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/mutation-calculator-wait.txt",
+      "sha256": "0c7603e44225a334360ed6ca14a811d9de1cf44cbe5c15e570f5bbd424a132d6"
+    },
+    {
+      "bytes": 881,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/README.md",
+      "sha256": "064e97c517c95249378a428a2a50cc3937d8a3e69e14a817df9d863ed5cf5cae"
+    },
+    {
+      "bytes": 869,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/red-delivery-wait.txt",
+      "sha256": "844d8a30637c2221c8ad23a314728bed6bff08edc278c266c8234c556c1924bc"
+    },
+    {
+      "bytes": 499,
+      "path": "evidence/motion_navigation/d130-scheduled-first-parent-v1/d130-2e/summary.json",
+      "sha256": "ff75f10a69f412df8f405dad5808f0f17495dcae216f56403c045e653c858a59"
+    }
+  ],
+  "implementation": [
+    {
+      "bytes": 41093,
+      "path": "scripts/d130_scheduled_trial.py",
+      "sha256": "e28e5ca500905a9b25447fa2001908c9d03b0804999aa511f1447542af7e1279"
+    },
+    {
+      "bytes": 9825,
+      "path": "tests/motion_nav/test_d130_shared_trial_runner.py",
+      "sha256": "45ed73429394b51cb244a7df5c729ae3dbe17be77dfaf3309f9ac7b08d33190e"
+    },
+    {
+      "bytes": 102123,
+      "path": "AGENTS.md",
+      "sha256": "bb0d379c05954eef894d5698f4f4b8a4f755473a04ee5e23aaeeacae0224e2e5"
+    },
+    {
+      "bytes": 9878,
+      "path": "docs/motion_navigation/stages/d130-scheduled-first-parent-plan.md",
+      "sha256": "b68de9a27feccf9b0c9a9d37c693749f7c3023cad220c19013c4a8b2378e3d82"
+    },
+    {
+      "bytes": 11578,
+      "path": "docs/motion_navigation/acceptance/d130-scheduled-first-parent.md",
+      "sha256": "8d41f9758cb8ef1a2cbe0a13319c0eb2babdfd1a85819b418a16a0791fbbb8a2"
+    }
+  ],
+  "schema": "mc2p.d130-2e-manifest.v1"
+}

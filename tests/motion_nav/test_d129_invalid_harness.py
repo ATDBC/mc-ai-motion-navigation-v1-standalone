@@ -1,6 +1,10 @@
 """D129 post-submit INVALID_HARNESS_RUN must be recomputed from raw evidence."""
 from copy import deepcopy
+import hashlib
+import json
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +26,11 @@ class D129InvalidHarnessTests(unittest.TestCase):
         result = validator.evaluate_invalid_harness_evidence(self.evidence)
         self.assertEqual(result["status"], "PASS", result)
         self.assertTrue(result["eligible_for_invalid_harness"])
-        self.assertEqual(result["manifest"]["verified_file_count"], 50)
+        self.assertEqual(result["manifest"]["verified_file_count"], 4)
+        self.assertEqual(
+            result["manifest"]["full_manifest_sha256"],
+            "0c69ea7f59de5513e62b6c748d6aae0319e2620ac46ef30754273969f36f4f5d",
+        )
         self.assertEqual(set(result["conjunction"]), {
             "fixture_or_tool_causally_broke_registered_precondition",
             "raw_request_receipt_ftick_physics_identity_is_unique",
@@ -145,16 +153,77 @@ class D129InvalidHarnessTests(unittest.TestCase):
         self.assertFalse(result["eligible_for_invalid_harness"])
         self.assertTrue(result["disqualifiers"]["transport_fact"])
 
-    def test_manifest_hash_mismatch_stops_before_evidence_parsing(self):
+    def test_full_manifest_mode_is_strict_and_source_checkout_verifies_all(self):
+        private_log = RUN10 / "source-run/client-0/console.log"
+        if private_log.is_file():
+            evidence = validator.load_invalid_harness_evidence(
+                RUN10,
+                verify_full_manifest=True,
+            )
+            self.assertEqual(evidence["manifest"]["verified_file_count"], 4)
+            self.assertEqual(evidence["manifest"]["full_verified_file_count"], 50)
+        else:
+            with self.assertRaisesRegex(ValueError, "run-10 manifest hash"):
+                validator.load_invalid_harness_evidence(
+                    RUN10,
+                    verify_full_manifest=True,
+                )
+
+    def test_public_manifest_hash_mismatch_stops_before_evidence_parsing(self):
         original = validator._sha256
 
         def changed(path):
             value = original(path)
-            return "0" * 64 if path.name == "summary.json" else value
+            return "0" * 64 if path.name == "trace.jsonl" else value
 
         with patch.object(validator, "_sha256", side_effect=changed):
-            with self.assertRaisesRegex(ValueError, "manifest hash"):
+            with self.assertRaisesRegex(ValueError, "classification manifest hash"):
                 validator.load_invalid_harness_evidence(RUN10)
+
+    def test_public_subset_recomputes_without_private_logs_and_rejects_missing_file(self):
+        manifest = json.loads((RUN10 / "classification-manifest.json").read_text("utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copy2(RUN10 / "manifest.json", root / "manifest.json")
+            shutil.copy2(
+                RUN10 / "classification-manifest.json",
+                root / "classification-manifest.json",
+            )
+            for item in manifest["files"]:
+                source = RUN10 / item["path"]
+                target = root / item["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+
+            result = validator.validate_invalid_harness_run(root)
+            self.assertEqual(result["status"], "PASS", result)
+            self.assertFalse((root / "source-run/client-0/console.log").exists())
+
+            missing = root / manifest["files"][0]["path"]
+            missing.unlink()
+            with self.assertRaisesRegex(ValueError, "classification manifest hash"):
+                validator.load_invalid_harness_evidence(root)
+
+    def test_public_manifest_cannot_redefine_a_full_manifest_file(self):
+        manifest = json.loads((RUN10 / "classification-manifest.json").read_text("utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shutil.copy2(RUN10 / "manifest.json", root / "manifest.json")
+            for item in manifest["files"]:
+                source = RUN10 / item["path"]
+                target = root / item["path"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            changed = root / manifest["files"][0]["path"]
+            changed.write_bytes(changed.read_bytes() + b"\n")
+            manifest["files"][0]["bytes"] = changed.stat().st_size
+            manifest["files"][0]["sha256"] = hashlib.sha256(changed.read_bytes()).hexdigest()
+            (root / "classification-manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "does not match full manifest"):
+                validator.load_invalid_harness_evidence(root)
 
     def test_interval_physics_and_observations_are_complete(self):
         missing_tick = deepcopy(self.evidence)

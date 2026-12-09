@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "<stdin>", line 6, in <module>
+  File "D:\Admin\Programs\Python\Python3\Lib\unittest\mock.py", line 947, in assert_not_called
+    raise AssertionError(msg)
+AssertionError: Expected 'wait_for_receiver' to not have been called. Called 1 times.
+Calls: [call(timeout=10)].

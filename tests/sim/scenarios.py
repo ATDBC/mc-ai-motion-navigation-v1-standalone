@@ -119,6 +119,8 @@ SCENARIOS = [
     ),
     Scenario("direct_drop_2_goal_revised_during_probe", drop_ledge(2), (.5, 64.0, .5), (.5, 62.0, 4.5),
              events=[Event("revise_goal_back", probe_active, revise_goal_back)]),
+    Scenario("direct_drop_5_goal_revised_during_probe", drop_ledge(5), (.5, 64.0, .5), (.5, 59.0, 4.5),
+             damage_points=2.0, events=[Event("revise_goal_back", probe_active, revise_goal_back)]),
     Scenario("direct_drop_2_cancel_in_air", drop_ledge(2), (.5, 64.0, .5), (.5, 62.0, 4.5),
              events=[Event("cancel_in_air", airborne_in_drop, cancel_task)], expect="cancelled"),
     Scenario("direct_drop_2_20pct_late", drop_ledge(2), (.5, 64.0, .5), (.5, 62.0, 4.5),

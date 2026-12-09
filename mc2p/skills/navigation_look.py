@@ -5,6 +5,10 @@ from mc2p.contracts.action_v1 import LookV1
 from mc2p.contracts.common import ContractViolation, require_finite, require_nonnegative_int
 
 
+OBSERVATION_AIM_YAW_DEGREES_PER_TICK = 15.0
+OBSERVATION_AIM_PITCH_DEGREES_PER_TICK = 10
+
+
 def wrap(angle):
     return (angle+180)%360-180
 
@@ -30,7 +34,8 @@ class ObservationGate:
         self._confirmed = None
 
     def request(self, view, yaw, pitch, now_ns, *, gaze=None,
-                yaw_tolerance=8.0, pitch_tolerance=6.0):
+                yaw_tolerance=8.0, pitch_tolerance=6.0,
+                yaw_cap=OBSERVATION_AIM_YAW_DEGREES_PER_TICK):
         require_nonnegative_int(now_ns,'look request time')
         require_finite(yaw,'look yaw'); require_finite(pitch,'look pitch')
         require_finite(yaw_tolerance, 'look yaw tolerance')
@@ -49,8 +54,9 @@ class ObservationGate:
             # actual post-observation check; no default behavior switch here.
             return gaze.command(view,yaw,pitch,now_ns)
         dy,dp=wrap(yaw-own.yaw),pitch-own.pitch
-        return LookV1(0 if abs(dy)<=yaw_tolerance else max(-15,min(15,dy)),
-                      0 if abs(dp)<=pitch_tolerance else max(-10,min(10,dp)))
+        pitch_cap = OBSERVATION_AIM_PITCH_DEGREES_PER_TICK
+        return LookV1(0 if abs(dy)<=yaw_tolerance else max(-yaw_cap,min(yaw_cap,dy)),
+                      0 if abs(dp)<=pitch_tolerance else max(-pitch_cap,min(pitch_cap,dp)))
 
     def feedback(self, selected, view, now_ns):
         if type(selected) is not bool:

@@ -3,10 +3,13 @@ package com.mc2p.deployment;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
+import com.mc2p.observation.ClientObservationJson;
 import java.nio.charset.StandardCharsets;
 
 /** Builds one transport envelope while preserving collector-owned observation bytes. */
 public final class DeploymentSampleEncoder {
+    public static final int MAX_ENVELOPE_BYTES = 1_048_576;
     private static final Gson JSON = new GsonBuilder()
             .serializeNulls().disableHtmlEscaping().create();
     private static final byte[] OBSERVATION_PREFIX =
@@ -28,6 +31,16 @@ public final class DeploymentSampleEncoder {
         byte[] suffix = (",\"receipt\":" + JSON.toJson(receipt)
                 + ",\"diagnostics\":" + JSON.toJson(diagnostics) + "}")
                 .getBytes(StandardCharsets.UTF_8);
+        long total = (long) OBSERVATION_PREFIX.length + episodeJson.length
+                + middle.length + observation.length + suffix.length;
+        if (total > MAX_ENVELOPE_BYTES) {
+            // Only this independent group may be withheld. Visual evidence is preserved.
+            var root = JsonParser.parseString(new String(observation, StandardCharsets.UTF_8)).getAsJsonObject();
+            if (ClientObservationJson.truncateServerAggro(root)) {
+                return encode(episode, JSON.toJson(root).getBytes(StandardCharsets.UTF_8), receipt, diagnostics);
+            }
+            throw new IllegalStateException("deployment envelope exceeds one MiB");
+        }
         byte[] result = new byte[OBSERVATION_PREFIX.length + episodeJson.length
                 + middle.length + observation.length + suffix.length];
         int offset = 0;

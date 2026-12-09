@@ -15,6 +15,103 @@ from tests.motion_nav.test_fixed_route_walk import FlatFixture, profile
 from scripts.action_entry_late_hardening import run_case
 
 
+def _replay_gap_with_outside_window_receipt(test, *, stop_at_landing=False):
+    """Replay real physics and an explicit late receipt through the public executor."""
+    from mc2p.contracts.action_v1 import MovementV1
+    from mc2p.motion_nav import motion_solver as solver
+    from mc2p.motion_nav.action_route_executor import ActionRouteState
+    from mc2p.motion_nav.motion_candidate import MotionCandidateStatus
+    from mc2p.motion_nav.online_motion import InputApplicationLedger
+    from mc2p.motion_nav.physics_1_21 import step
+    from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET
+    from tests.motion_nav import test_b10_motion_candidate as candidates
+    from tests.motion_nav import test_navigation_session as sessions
+    from tests.motion_nav.test_r27_async_admission import DeferredMotionWorker, gap_owner
+
+    anchor, reusable = candidates.solved_candidate()
+    reusable = replace(reusable, context=replace(reusable.context, action_index=0))
+    admitted = candidates.MotionCandidateAdmissionTests().admit(anchor, reusable, action_index=0)
+    test.assertIs(admitted.status, MotionCandidateStatus.ACCEPTED)
+    candidate = admitted.candidate
+    worker = DeferredMotionWorker()
+    owner, _, _, world, _ = gap_owner(worker)
+    test.addCleanup(owner.result_inbox.close)
+    executor = candidates.ActionRouteExecutor(owner.executor.ground_profile,
+                                              owner.executor.action_profiles)
+    goal = sessions._goal((.5, 64., 2.9))
+    route = replace(owner.route.action_route, route_id='route-1', goal_state=goal)
+
+    def frame():
+        return candidates.VerifiedMotionRouteIntegrationTests.frame(
+            world._world, anchor.physics_state, anchor.observation_sequence_id)
+
+    executor.start(route, frame(), verified_motion=(candidate,))
+    ledger = InputApplicationLedger(max_records=128)
+    trace = []
+
+    def apply(movement, *, requested=None):
+        nonlocal anchor
+        tick = anchor.movement_tick_id + 1
+        candidates.VerifiedMotionExecutorTests.applied(ledger, anchor, 1000 + tick, tick,
+                                                      movement, requested_tick=requested)
+        projected = solver.project_movement_command(anchor.physics_state, movement,
+            movement_yaw_radians=anchor.physics_state.yaw_radians)
+        calculated = step(anchor.physics_state, projected.tick_input, world, JAVA_1_21_RULESET)
+        test.assertIs(calculated.status, CalculationStatus.OK)
+        anchor = replace(anchor, movement_tick_id=tick,
+            observation_sequence_id=anchor.observation_sequence_id + 1,
+            physics_state=calculated.next_state)
+        trace.append((tick, anchor.physics_state, movement))
+
+    for index in range(2):
+        decision = executor.decide(frame(), state_anchor=anchor, input_ledger=ledger)
+        test.assertEqual(decision.verified_command_index, index)
+        requested = decision.expected_movement_tick
+        actual = requested + (2 if index == 1 else 0)
+        executor.register_verified_submission(index, control_sequence=1000 + actual,
+            requested_movement_tick=requested,
+            requested_latest_movement_tick=decision.latest_movement_tick)
+        if index == 1:
+            apply(MovementV1())
+            apply(MovementV1())
+        apply(decision.movement, requested=requested)
+    late = ledger.record(1000 + anchor.movement_tick_id)
+    test.assertEqual(late.status.value, 'applied_outside_window')
+
+    advance = executor._advance
+    observed = []
+    verified_states = []
+    verified_decide = executor._controller.decide
+    def record_verified(*args, **kwargs):
+        result = verified_decide(*args, **kwargs)
+        verified_states.append(result.state)
+        return result
+    def at_landing(current, started, **kwargs):
+        if kwargs.get('completed_after_input_loss'):
+            # Exit confirmation may mark the controller COMPLETE after its
+            # actual INPUT_LOST return; retain that return as fault evidence.
+            observed.append(verified_states[-1])
+            test.assertTrue(current.body.is_on_ground)
+            if stop_at_landing:
+                return replace(executor._result(started, MovementV1(), 1,
+                    'input_lost_after_safe_landing_before_goal'),
+                    state=ActionRouteState.FAILED, failure_cause=StopCause.INPUT_LOST)
+        result = advance(current, started, **kwargs)
+        if kwargs.get('completed_after_input_loss'):
+            observed.append(result.state)
+        return result
+    with patch.object(executor, '_advance', at_landing), patch.object(
+            executor._controller, 'decide', record_verified):
+        for _ in range(80):
+            decision = executor.decide(frame(), state_anchor=anchor, input_ledger=ledger)
+            if decision.state in {ActionRouteState.NEEDS_REPLAN, ActionRouteState.FAILED}:
+                break
+            apply(decision.movement)
+    test.assertTrue(observed, decision)
+    test.assertEqual(solver._trajectory_damage_points(tuple(row[1] for row in trace)), 0.)
+    return decision, observed, trace, anchor, world
+
+
 class ActionEntryLateHardeningTests(unittest.TestCase):
     def test_red_collector_accepts_legacy_terminal_report_without_failure_cause(self):
         old_report = SimpleNamespace(terminal=True)
@@ -71,57 +168,61 @@ class ActionEntryLateHardeningTests(unittest.TestCase):
         self.assertFalse(result['violations'])
 
     def test_final_jump_safe_landing_short_of_goal_reports_input_loss(self):
-        from mc2p.motion_nav.action_route_executor import ActionRouteExecutor, ActionRouteState
+        from mc2p.motion_nav.action_route_executor import ActionRouteState
         from mc2p.motion_nav.motion_candidate import VerifiedMotionExecutorState
-        observed = []
-        advance = ActionRouteExecutor._advance
-
-        def record(executor, *args, **kwargs):
-            if kwargs.get('completed_after_input_loss'):
-                observed.append(executor._controller.state)
-            decision = advance(executor, *args, **kwargs)
-            if kwargs.get('completed_after_input_loss'):
-                observed.append(decision.state)
-            return decision
-
-        with patch.object(ActionRouteExecutor, '_advance', record):
-            result = run_case('column_landing_turn', 4)
+        decision, observed, _, anchor, _ = _replay_gap_with_outside_window_receipt(self)
         self.assertEqual(observed, [VerifiedMotionExecutorState.INPUT_LOST, ActionRouteState.NEEDS_REPLAN])
-        self.assertEqual(result['reason'], 'goal_state_satisfied')
-        self.assertEqual(result['outcome'], 'success')
-        self.assertFalse(result['violations'])
-        self.assertEqual(result['damage'], 0)
+        self.assertIs(decision.state, ActionRouteState.NEEDS_REPLAN)
+        self.assertIs(decision.failure_cause, StopCause.INPUT_LOST)
+        self.assertEqual(decision.reason_code, 'input_lost_landing_requires_replan')
+        self.assertTrue(anchor.physics_state.on_ground)
 
     def test_input_loss_recovery_preserves_the_original_safe_landing_prefix(self):
-        import json, gzip
-        from pathlib import Path
-        from mc2p.contracts.behavior import BehaviorProfileV0
-        from tests.sim.runner import run
-        from scripts.action_entry_late_hardening import scenario_for
-        reports=[]
+        from mc2p.contracts.action_v1 import MovementV1
+        from mc2p.motion_nav.action_route_executor import ActionRouteState
+        from mc2p.motion_nav import motion_solver as solver
+        from mc2p.motion_nav.physics_1_21 import step
+        from mc2p.motion_nav.physics_types import CalculationStatus, JAVA_1_21_RULESET
+        control, _, control_trace, _, _ = _replay_gap_with_outside_window_receipt(
+            self, stop_at_landing=True)
+        result, _, trace, anchor, world = _replay_gap_with_outside_window_receipt(self)
+        self.assertIs(control.state, ActionRouteState.FAILED)
+        self.assertIs(control.failure_cause, StopCause.INPUT_LOST)
+        self.assertIs(result.state, ActionRouteState.NEEDS_REPLAN)
+        self.assertEqual(trace, control_trace)
+        self.assertTrue(trace[-1][1].on_ground)
+        self.assertTrue(any(not row[1].on_ground for row in trace))
+        self.assertTrue(any(row[2].jump for row in trace))
 
-        def step(context):
-            context.driver.tick(BehaviorProfileV0(),context.clock[0]+500_000_000)
-            if context.session.report.terminal:
-                reports.append(context.session.report)
-            return ()
-
-        result=run(scenario_for('column_landing_turn',4),control_step=step)
-        self.assertTrue(reports)
-        self.assertIsNone(getattr(reports[-1], 'failure_cause', None))
-        baseline=Path(__file__).resolve().parents[2]/'evidence/motion_navigation/action-entry-late-hardening-v1/h1-only-landing-baseline/runs.jsonl.gz'
-        with gzip.open(baseline,'rt') as stream:
-            control=next(json.loads(line) for line in stream
-                         if json.loads(line)['family']=='column_landing_turn' and json.loads(line)['seed']==4)
-        def motion(trace):
-            return json.loads(json.dumps([(f['movement_tick'],f['position'],f['velocity'],f['on_ground'],
-                     f['applied_movement'],f['action_kind'],f['input_window']) for f in trace]))
-        old=motion(control['trace'])
-        before=next(i for i,f in enumerate(control['trace']) if f['session_state']=='failed')
-        self.assertEqual(motion(result.trace)[:before],old[:before])
-        self.assertEqual(result.outcome,'success')
-        tail=result.trace[before:]
-        self.assertTrue(all(f['on_ground'] and not f['applied_movement']['jump'] for f in tail))
+        # Resume ordinary ground control from the actual settled landing.
+        controller = FixedRouteController(profile())
+        x, y, z = anchor.physics_state.position
+        route = FixedRoute('walk-after-input-loss',
+            (RoutePoint(x, y, z), RoutePoint(.5, y, 2.9)))
+        from tests.motion_nav import test_b10_motion_candidate as candidates
+        states, movements = [], []
+        for offset in range(80):
+            current = candidates.VerifiedMotionRouteIntegrationTests.frame(
+                world._world, anchor.physics_state, anchor.observation_sequence_id)
+            if offset == 0:
+                controller.start(route, current)
+            decision = controller.decide(current)
+            if decision.state is FixedRouteState.SUCCEEDED:
+                break
+            self.assertFalse(decision.movement.jump)
+            projected = solver.project_movement_command(anchor.physics_state, decision.movement,
+                movement_yaw_radians=anchor.physics_state.yaw_radians)
+            calculated = step(anchor.physics_state, projected.tick_input, world, JAVA_1_21_RULESET)
+            self.assertIs(calculated.status, CalculationStatus.OK)
+            self.assertTrue(calculated.next_state.on_ground)
+            movements.append(decision.movement)
+            states.append(calculated.next_state)
+            anchor = replace(anchor, physics_state=calculated.next_state,
+                movement_tick_id=calculated.next_state.movement_tick_id,
+                observation_sequence_id=anchor.observation_sequence_id + 1)
+        self.assertIs(decision.state, FixedRouteState.SUCCEEDED)
+        self.assertTrue(any(movement != MovementV1() for movement in movements))
+        self.assertEqual(solver._trajectory_damage_points(tuple(states)), 0.)
 
     def test_normal_final_jump_can_still_succeed(self):
         result = run_case('column_landing_turn', None)
@@ -143,6 +244,8 @@ class ActionEntryLateHardeningTests(unittest.TestCase):
     def test_fabric_entry_late_gate_reaches_typed_walk_braking_and_rejects_air(self):
         from scripts.f2_ground_route_runtime import _entry_late_walk_gate
         from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver
+        from tests.motion_nav.test_action_continuity_formal import _gap_case
+        from tests.sim.runner import run
         gates=[]
         prepare=RuntimeNavigationDriver.prepare_proposals
 
@@ -159,9 +262,9 @@ class ActionEntryLateHardeningTests(unittest.TestCase):
             return proposals
 
         with patch.object(RuntimeNavigationDriver,'prepare_proposals',inspect):
-            result=run_case('column_outer_turn',None)
+            result=run(_gap_case())
         self.assertTrue(gates)
-        self.assertEqual(result['outcome'],'success')
+        self.assertEqual(result.outcome,'success')
 
     def test_fabric_entry_late_matrix_is_four_directions_and_changes_only_condition(self):
         from scripts.f2_ground_route_runtime import frozen_plan

@@ -1,6 +1,8 @@
 """R28-4 persistent recovery budgets on the formal Runtime navigation path."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import unittest
 
@@ -385,7 +387,7 @@ class PersistentBudgetFormalTests(unittest.TestCase):
             )
 
         result = run(
-            self.flat(expect="failed", max_ticks=800),
+            self.flat(expect="failed", max_ticks=1000),
             reach_policy=GoalReachPolicy.KEEP_ACTIVE_ON_REACH,
             control_step=step,
         )

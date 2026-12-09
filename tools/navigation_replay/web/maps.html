@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>查看地图 · MC2P</title>
+  <link rel="stylesheet" href="/maps.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <p class="eyebrow">MC2P · 导航实验回放</p>
+      <h1>查看地图</h1>
+    </div>
+    <nav aria-label="回放工具">
+      <a href="/">导航实验回放</a>
+      <a href="/exploration.html">探索回放</a>
+      <a href="/maps.html" class="active" aria-current="page">查看地图</a>
+      <a href="/physics.html">运动计算器</a>
+    </nav>
+  </header>
+
+  <div class="bar">
+    <label class="row">地形场景 <select id="sceneSel" aria-label="地形场景"></select></label>
+    <div class="preset-group" role="group" aria-label="视角预设">
+      <button class="btn" type="button" data-preset="iso">全景斜视</button>
+      <button class="btn" type="button" data-preset="top">俯视</button>
+      <button class="btn" type="button" data-preset="south">南向</button>
+      <button class="btn" type="button" data-preset="east">东向</button>
+      <button class="btn" type="button" data-preset="north">北向</button>
+      <button class="btn" type="button" data-preset="west">西向</button>
+      <button class="btn" type="button" id="resetCam">重置视角</button>
+    </div>
+    <button class="btn" type="button" id="refreshBtn" title="重新从代码生成当前地形">↻ 刷新地形</button>
+  </div>
+
+  <p class="sub" id="status" role="status">正在载入地形目录…</p>
+
+  <div class="stats" id="stats"></div>
+
+  <main>
+    <section class="board" aria-label="三维地形预览">
+      <div class="board-heading">
+        <div>
+          <h2 id="sceneTitle">选择地形场景</h2>
+          <p class="desc" id="sceneDesc"></p>
+        </div>
+        <div class="zoom-btns">
+          <button class="btn" type="button" id="zoomOut" aria-label="缩小">−</button>
+          <button class="btn" type="button" id="zoomIn" aria-label="放大">+</button>
+        </div>
+      </div>
+
+      <div class="viewport-wrap">
+        <canvas id="canvas3d" aria-label="三维地形交互画布"></canvas>
+      </div>
+
+      <div class="controls">
+        <label class="slice-row">
+          <span>高度切面 Y ≤ <strong id="sliceValue">—</strong></span>
+          <input type="range" id="sliceSlider" min="64" max="90" value="90" step="1" aria-label="最大显示高度">
+        </label>
+        <div class="layers" role="group" aria-label="图层选项">
+          <label><input type="checkbox" id="optMarkers" checked>起终点标注</label>
+          <label><input type="checkbox" id="optRefPath" checked>参考连通路线（仅检验可达，机器人不可见）</label>
+          <label><input type="checkbox" id="optFoliage" checked>树叶与植被</label>
+          <label><input type="checkbox" id="optElevTint">高程色带着色</label>
+          <label><input type="checkbox" id="optGrid">方块描边</label>
+        </div>
+      </div>
+    </section>
+
+    <aside>
+      <section class="card">
+        <h2>2D 高程与陡崖图</h2>
+        <p class="hint">黑粗线表示 ≥2 格陡崖落差；鼠标悬停查看精确列高与定位。</p>
+        <canvas id="canvas2d" aria-label="二维高程等高图"></canvas>
+        <div class="probe-line" id="probe2d">悬停 2D 地图查看坐标与落差</div>
+      </section>
+
+      <section class="card">
+        <h2>参考连通与转向分析</h2>
+        <p class="hint">四方向步进 + 1 格跳上 + 3 格内下落验证，确认无需直线楼梯即可登顶。</p>
+        <dl id="pathMetrics"></dl>
+        <div class="dir-bars" id="dirBars"></div>
+      </section>
+
+      <section class="card">
+        <h2>地形材质图例</h2>
+        <div class="mat-legend" id="matLegend"></div>
+      </section>
+    </aside>
+  </main>
+</div>
+<script type="module" src="/maps.js"></script>
+</body>
+</html>

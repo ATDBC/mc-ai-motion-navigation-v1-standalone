@@ -4,7 +4,10 @@ import java.nio.charset.StandardCharsets;
 public final class DeploymentStepV3Test {
     private static byte[] bytes(String text) { return text.getBytes(StandardCharsets.UTF_8); }
     private static void reject(byte[] payload) {
-        try { DeploymentStepV3.decode(payload); }
+        reject(payload, "mc2p.client_action.v1");
+    }
+    private static void reject(byte[] payload, String actionSchemaVersion) {
+        try { DeploymentStepV3.decode(payload, actionSchemaVersion); }
         catch (IllegalArgumentException expected) {
             if (expected.getMessage() != null && expected.getMessage().contains("secret"))
                 throw new AssertionError("input leaked through decoder error");
@@ -38,6 +41,13 @@ public final class DeploymentStepV3Test {
         DeploymentStepV3 decodedV2 = DeploymentStepV3.decode(bytes(goodV2), "mc2p.client_action.v2");
         if (decodedV2.action().firstEffectWindow() != null || decodedV2.action().safeDefault() != null)
             throw new AssertionError("null v2 timing fields changed");
+        String actionV3 = actionV2.replace("client_action.v2", "client_action.v3");
+        DeploymentStepV3 decodedV3 = DeploymentStepV3.decode(
+                bytes(good.replace(action, actionV3)), "mc2p.client_action.v3");
+        if (decodedV3.action().firstEffectWindow() != null || decodedV3.action().safeDefault() != null
+                || decodedV3.action().forward() != decodedV2.action().forward()
+                || decodedV3.action().sequence() != decodedV2.action().sequence())
+            throw new AssertionError("ordinary v3 action changed");
         reject(bytes(goodV2));
 
         for (String bad : new String[]{"{}", "[]", good + " {}", good.replace("client_step.v3", "client_step.v2"),

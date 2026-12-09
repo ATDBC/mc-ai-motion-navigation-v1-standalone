@@ -7,7 +7,9 @@ import time
 from typing import Callable
 
 from mc2p.contracts.action import ActionPriorityV0
-from mc2p.contracts.action_v1 import ActionIntentV1, LookV1, MovementV1
+from mc2p.contracts.action_v1 import (
+    ActionIntentV1, BehaviorOperationV1, LookV1, MovementV1,
+)
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.common import ContractViolation, require_nonnegative_int
 from mc2p.contracts.intent_source import (
@@ -30,7 +32,9 @@ from mc2p.motion_nav.fixed_route import (
     FixedRoute, FixedRouteConfig, FixedRouteController, FixedRouteState,
     RoutePoint,
 )
+from mc2p.motion_nav import hand
 from mc2p.motion_nav.ground_modes import GroundModeProfile
+from mc2p.motion_nav.ground_motion import GroundMotionProfile
 from mc2p.motion_nav.movement_transition import MovementMode
 from mc2p.motion_nav.runtime_adapter import NavigationFrame
 from mc2p.motion_nav.execution_supervisor import ExecutionSupervisor
@@ -39,9 +43,11 @@ from mc2p.motion_nav.motion_residual import MotionResidualTracker
 from mc2p.motion_nav.body_control import HandoffDisposition
 from mc2p.motion_nav.world_interaction import (
     BlockPlacementTransaction,
+    PlacementPosture,
     PlacementProposal,
     PlacementState,
 )
+from mc2p.motion_nav.world_model import CellKnowledge
 from mc2p.runtime.player_runtime_v1 import (
     PlayerRuntimeV1,
     RuntimeStateV1,
@@ -52,6 +58,7 @@ from mc2p.runtime.player_runtime_v1 import (
 _STEP_WINDOW_NS = 500_000_000
 _DEFAULT_PREPARATION_TIMEOUT_OBSERVATIONS = 120
 _DEFAULT_SELECTION_TIMEOUT_OBSERVATIONS = 20
+_PEEK_SUPPORT_TIMEOUT_OBSERVATIONS = 25
 
 
 class RuntimeBlockPlacementDriver:
@@ -63,6 +70,7 @@ class RuntimeBlockPlacementDriver:
         transaction: BlockPlacementTransaction,
         *,
         approach_mode: GroundModeProfile | None = None,
+        ground_profile: GroundMotionProfile | None = None,
         preparation_timeout_observations: int = (
             _DEFAULT_PREPARATION_TIMEOUT_OBSERVATIONS
         ),
@@ -77,7 +85,10 @@ class RuntimeBlockPlacementDriver:
             raise ContractViolation("block placement driver requires a transaction")
         if approach_mode is not None and type(approach_mode) is not GroundModeProfile:
             raise ContractViolation("block placement approach mode must be typed")
-        if (transaction.requirement.requires_sneak
+        if ground_profile is not None and type(ground_profile) is not GroundMotionProfile:
+            raise ContractViolation("block placement ground profile must be typed")
+        posture = transaction.requirement.posture
+        if (posture is PlacementPosture.SNEAK_EDGE
                 and (approach_mode is None
                      or approach_mode.mode is not MovementMode.CROUCH)):
             raise ContractViolation(
@@ -96,7 +107,9 @@ class RuntimeBlockPlacementDriver:
         transaction.bind_clock(runtime.monotonic_ns)
         self._clock = clock_ns
         self._approach_mode = approach_mode
+        self._ground_profile = ground_profile
         self._approach: FixedRouteController | None = None
+        self._recenter_approach: FixedRouteController | None = None
         self._approach_missing_cells: tuple[tuple[int, int, int], ...] = ()
         self._approach_waiting_for_information = False
         self._last_movement_confirmed = True
@@ -109,9 +122,11 @@ class RuntimeBlockPlacementDriver:
         self._selection_timeout_observations = selection_timeout_observations
         self._preparation_started_sequence: int | None = None
         self._selection_started_sequence: int | None = None
+        self._peek_started_sequence: int | None = None
         self._body_supervisor = ExecutionSupervisor()
         self._release_anchor = MotionResidualTracker()
         self._stop_cause: StopCause | None = None
+        self._last_pillar_jump_tick: int | None = None
 
     def start(self) -> None:
         if self.source is not None or self.transaction.report.terminal:
@@ -156,6 +171,20 @@ class RuntimeBlockPlacementDriver:
                 and preparation_age >= self._preparation_timeout_observations):
             self.transaction.fail("preparation_timeout")
         placement = self.transaction.propose(observation, frame)
+        peeking_unknown = (
+            not self.transaction.report.terminal
+            and placement.operation is None
+            and placement.reason in {"target_not_aligned", "support_observation_pending"}
+            and frame.world.cell(self.transaction.requirement.support).knowledge is CellKnowledge.UNKNOWN
+        )
+        if peeking_unknown:
+            if self._peek_started_sequence is None:
+                self._peek_started_sequence = observation.sequence_id
+            elif observation.sequence_id - self._peek_started_sequence >= _PEEK_SUPPORT_TIMEOUT_OBSERVATIONS:
+                self.transaction.fail("peek_support_unobserved")
+                placement = self.transaction.propose(observation, frame)
+        else:
+            self._peek_started_sequence = None
         selection_age = (
             None if self._selection_started_sequence is None
             else observation.sequence_id - self._selection_started_sequence
@@ -168,12 +197,28 @@ class RuntimeBlockPlacementDriver:
             placement = self.transaction.propose(observation, frame)
         intents: tuple[OrderedIntentV1, ...] = ()
         intent_id = None
-        movement = self._movement_for(placement, frame)
+        hotbar_switch = (
+            placement.operation is None
+            and placement.target_hotbar_slot is not None
+            and self._ready_for_hotbar_switch(frame)
+        )
+        operation: BehaviorOperationV1 | None = (
+            hand.select_slot(placement.target_hotbar_slot)
+            if hotbar_switch and placement.target_hotbar_slot is not None
+            else placement.operation
+        )
+        movement = (
+            MovementV1(sneak=frame.body.is_sneaking and frame.body.is_on_ground)
+            if hotbar_switch
+            else self._movement_for(placement, frame)
+        )
         observation_request = self._observation_request(
             placement.observation_request,
         )
         look = (
-            self._aim_command()
+            None
+            if hotbar_switch
+            else self._aim_command()
             if placement.operation is None
             and placement.reason == "target_not_aligned"
             else (
@@ -182,7 +227,7 @@ class RuntimeBlockPlacementDriver:
                     and self._approach_waiting_for_information) else None
             )
         )
-        if (placement.operation is not None or look is not None
+        if (operation is not None or look is not None
                 or movement != MovementV1() or self.transaction.report.terminal):
             self.runtime.cancel_source(self.source.source_id)
             self._sequence += 1
@@ -197,9 +242,13 @@ class RuntimeBlockPlacementDriver:
                 expires_at_monotonic_ns=deadline,
                 movement=movement,
                 look=look,
-                operation=placement.operation,
+                operation=operation,
             )
             intents = (OrderedIntentV1(self.source, self._sequence, intent),)
+        else:
+            # Clear any prior approach movement intent immediately so the body
+            # settles instead of coasting under an unexpired walk command.
+            self.runtime.cancel_source(self.source.source_id)
         self._prepared = placement
         self._prepared_intent_id = intent_id
         self._prepared_deadline_ns = deadline
@@ -228,6 +277,35 @@ class RuntimeBlockPlacementDriver:
             ObservationRequestV3("interaction_v1", additions),
         ))
 
+    @staticmethod
+    def _ready_for_hotbar_switch(frame: NavigationFrame) -> bool:
+        vx, _, vz = frame.body.velocity_blocks_per_second
+        return frame.body.is_on_ground and math.hypot(vx, vz) <= 0.08
+
+    def _recenter_target(self, frame: NavigationFrame) -> tuple[float, float, float] | None:
+        """When sneak_descend places below the ledge, step back onto solid ground before un-sneaking."""
+        req = self.transaction.requirement
+        if (self.transaction.report.state not in {PlacementState.COMPLETE, PlacementState.FAILED}
+                or self._stop_cause is not None
+                or req.posture is not PlacementPosture.SNEAK_EDGE):
+            return None
+        feet_y = round(req.work_position[1])
+        if req.destination[1] >= feet_y - 1:
+            return None
+        ledge = next(
+            (pos for pos in req.dependencies
+             if pos[1] == feet_y - 1
+             and frame.world.cell(pos).knowledge is CellKnowledge.BLOCK),
+            None,
+        )
+        if ledge is None:
+            return None
+        center = (ledge[0] + 0.5, float(feet_y), ledge[2] + 0.5)
+        if (math.hypot(frame.body.position[0] - center[0], frame.body.position[2] - center[2])
+                <= 0.25):
+            return None
+        return center
+
     def _movement_for(
         self,
         placement: PlacementProposal,
@@ -236,70 +314,151 @@ class RuntimeBlockPlacementDriver:
         self._approach_missing_cells = ()
         self._approach_waiting_for_information = False
         if self.transaction.report.terminal:
+            recenter = self._recenter_target(frame)
+            if recenter is not None and frame.body.is_on_ground and self._approach_mode is not None:
+                if self._recenter_approach is None:
+                    self._recenter_approach = FixedRouteController(
+                        self._approach_mode.motion,
+                        FixedRouteConfig(
+                            endpoint_tolerance_blocks=0.22,
+                            preferred_support_fraction=0.30,
+                            maximum_cross_track_blocks=0.20,
+                            lookahead_min_blocks=0.20,
+                            lookahead_max_blocks=0.50,
+                            corner_braking_lookahead_blocks=0.50,
+                            corner_speed_blocks_per_second=1.20,
+                        ),
+                        mode_profile=self._approach_mode,
+                    )
+                    self._recenter_approach.start(FixedRoute(
+                        self.transaction.requirement.interaction_id + "/edge-recenter",
+                        (
+                            RoutePoint(*frame.body.position),
+                            RoutePoint(*recenter),
+                        ),
+                    ), frame)
+                decision = self._recenter_approach.decide(
+                    frame, input_confirmed=self._last_movement_confirmed,
+                )
+                if decision.state in {
+                    FixedRouteState.BLOCKED,
+                    FixedRouteState.INPUT_LOST,
+                    FixedRouteState.FAILED,
+                    FixedRouteState.UNSUPPORTED,
+                }:
+                    self._recenter_approach = None
+                    return MovementV1(sneak=True)
+                return decision.movement
             if (self.transaction.report.state is PlacementState.COMPLETE
                     and self._stop_cause is None
-                    and self._release_evidence(frame).disposition is HandoffDisposition.QUIESCENT):
+                    and (self.transaction.requirement.posture is not PlacementPosture.SNEAK_EDGE
+                         or self._release_evidence(frame).disposition is HandoffDisposition.QUIESCENT)):
                 # Successful placement resumes standing navigation. A proven
                 # neutral tail lets the current owner release sneak first.
                 return MovementV1()
             return MovementV1(sneak=frame.body.is_on_ground)
+        if placement.target_hotbar_slot is not None:
+            return MovementV1(sneak=frame.body.is_sneaking and frame.body.is_on_ground)
         requirement = self.transaction.requirement
-        if not requirement.requires_sneak:
+        if requirement.posture is PlacementPosture.JUMP_PILLAR:
+            if (placement.reason == "work_position_not_reached"
+                    and self._ground_profile is not None
+                    and frame.body.is_on_ground):
+                return self._approach_movement(
+                    frame, requirement,
+                    motion=self._ground_profile, mode_profile=None, sneak=False,
+                )
+            if placement.reason == "jump_pillar_takeoff_required":
+                tick = frame.body.movement_tick_id
+                if tick is None:
+                    tick = frame.body.stamp.world_tick
+                if (self._last_pillar_jump_tick is None
+                        or tick >= self._last_pillar_jump_tick + 2):
+                    self._last_pillar_jump_tick = tick
+                    return MovementV1(jump=True)
+            return MovementV1()
+        if requirement.posture is not PlacementPosture.SNEAK_EDGE:
+            if (placement.reason == "work_position_not_reached"
+                    and self._ground_profile is not None):
+                return self._approach_movement(
+                    frame, requirement,
+                    motion=self._ground_profile, mode_profile=None, sneak=False,
+                )
             return MovementV1()
         if placement.reason == "work_position_not_reached":
-            if self._approach is None:
-                assert self._approach_mode is not None
-                self._approach = FixedRouteController(
-                    self._approach_mode.motion,
-                    FixedRouteConfig(
-                        endpoint_tolerance_blocks=requirement.work_position_tolerance,
-                        preferred_support_fraction=0.30,
-                        maximum_cross_track_blocks=0.20,
-                        lookahead_min_blocks=0.20,
-                        lookahead_max_blocks=0.50,
-                        corner_braking_lookahead_blocks=0.50,
-                    ),
-                    mode_profile=self._approach_mode,
-                )
-                self._approach.start(FixedRoute(
-                    requirement.interaction_id + "/edge-approach",
-                    (
-                        RoutePoint(*frame.body.position),
-                        RoutePoint(*requirement.work_position),
-                    ),
-                ), frame)
-            decision = self._approach.decide(
-                frame, input_confirmed=self._last_movement_confirmed,
+            assert self._approach_mode is not None
+            return self._approach_movement(
+                frame, requirement,
+                motion=self._approach_mode.motion,
+                mode_profile=self._approach_mode,
+                sneak=True,
             )
-            self._approach_missing_cells = decision.missing_cells
-            self._approach_waiting_for_information = (
-                decision.state is FixedRouteState.NEEDS_INFORMATION
+        return MovementV1(sneak=True)
+
+    def _approach_movement(
+        self,
+        frame: NavigationFrame,
+        requirement,
+        *,
+        motion: GroundMotionProfile,
+        mode_profile: GroundModeProfile | None,
+        sneak: bool,
+    ) -> MovementV1:
+        if self._approach is None:
+            self._approach = FixedRouteController(
+                motion,
+                FixedRouteConfig(
+                    endpoint_tolerance_blocks=requirement.work_position_tolerance,
+                    preferred_support_fraction=0.30,
+                    maximum_cross_track_blocks=0.20,
+                    lookahead_min_blocks=0.20,
+                    lookahead_max_blocks=0.50,
+                    corner_braking_lookahead_blocks=0.50,
+                    corner_speed_blocks_per_second=1.20,
+                ),
+                mode_profile=mode_profile,
             )
-            if (decision.state in {
-                    FixedRouteState.BLOCKED,
-                    FixedRouteState.INPUT_LOST,
-                    FixedRouteState.FAILED,
-                } and frame.body.is_on_ground):
-                # A push or a delayed command can move the body outside the
-                # old short approach corridor. Re-anchor from the observed
-                # grounded state; the unchanged preparation deadline still
-                # bounds repeated recovery and sneak keeps the edge guarded.
-                self._approach = None
-                return MovementV1(sneak=True)
-            if decision.state in {
+            self._approach.start(FixedRoute(
+                requirement.interaction_id + ("/edge-approach" if sneak else "/stand-approach"),
+                (
+                    RoutePoint(*frame.body.position),
+                    RoutePoint(*requirement.work_position),
+                ),
+            ), frame)
+        decision = self._approach.decide(
+            frame, input_confirmed=self._last_movement_confirmed,
+        )
+        self._approach_missing_cells = decision.missing_cells
+        self._approach_waiting_for_information = (
+            decision.state is FixedRouteState.NEEDS_INFORMATION
+        )
+        if (decision.state in {
                 FixedRouteState.BLOCKED,
                 FixedRouteState.INPUT_LOST,
                 FixedRouteState.FAILED,
-                FixedRouteState.UNSUPPORTED,
-            }:
-                self.transaction.fail("edge_approach_" + decision.reason)
-                return MovementV1()
-            return decision.movement
-        return MovementV1(sneak=True)
+            } and frame.body.is_on_ground):
+            self._approach = None
+            return MovementV1(sneak=sneak)
+        if decision.state in {
+            FixedRouteState.BLOCKED,
+            FixedRouteState.INPUT_LOST,
+            FixedRouteState.FAILED,
+            FixedRouteState.UNSUPPORTED,
+        }:
+            prefix = "edge_approach_" if sneak else "stand_approach_"
+            self.transaction.fail(prefix + decision.reason)
+            return MovementV1()
+        return decision.movement
 
     def _aim_command(self) -> LookV1:
         requirement = self.transaction.requirement
         x, y, z = requirement.support
+        if requirement.posture is PlacementPosture.JUMP_PILLAR and requirement.face == "up":
+            own = self.runtime.observation.self_state.value
+            if own is not None:
+                # Aim straight down beneath current feet so yaw stays fixed and
+                # the crosshair stays locked on the support face through the jump apex.
+                return self._look_toward_point((own.position.x, y + 1.0, own.position.z))
         face_point = {
             "down": (x + 0.5, y, z + 0.5),
             "up": (x + 0.5, y + 1.0, z + 0.5),
@@ -378,14 +537,48 @@ class RuntimeBlockPlacementDriver:
         elif self._selection_started_sequence is None:
             self._selection_started_sequence = proposal.observation_sequence
 
+    def advance_chained_transaction(
+        self,
+        next_transaction: BlockPlacementTransaction,
+    ) -> None:
+        """Continue directly into the next same-posture placement without releasing ownership."""
+        if type(next_transaction) is not BlockPlacementTransaction:
+            raise ContractViolation("chained placement requires a transaction")
+        if self.source is None or self._prepared is not None:
+            raise ContractViolation("chained placement requires active driver without prepared frame")
+        if (self.transaction.report.state is not PlacementState.COMPLETE
+                or self._stop_cause is not None):
+            raise ContractViolation("chained placement requires a completed prior transaction")
+        if next_transaction.requirement.posture is not self.transaction.requirement.posture:
+            raise ContractViolation("chained placement must preserve placement posture")
+        next_transaction.bind_clock(self.runtime.monotonic_ns)
+        self.transaction = next_transaction
+        self._approach = None
+        self._recenter_approach = None
+        self._approach_missing_cells = ()
+        self._approach_waiting_for_information = False
+        self._preparation_started_sequence = None
+        self._selection_started_sequence = None
+        self._peek_started_sequence = None
+
     def tick(
         self,
         profile: BehaviorProfileV0,
         owner_deadline_ns: int,
+        *,
+        next_transaction_factory: Callable[[], BlockPlacementTransaction | None] | None = None,
     ) -> RuntimeStepResultV1 | None:
         if type(profile) is not BehaviorProfileV0:
             raise ContractViolation("block placement tick requires behavior profile")
         proposal = self.prepare_proposal(owner_deadline_ns)
+        if (self.transaction.report.state is PlacementState.COMPLETE
+                and self._stop_cause is None
+                and next_transaction_factory is not None):
+            next_tx = next_transaction_factory()
+            if next_tx is not None:
+                self.discard_prepared()
+                self.advance_chained_transaction(next_tx)
+                proposal = self.prepare_proposal(owner_deadline_ns)
         if self.transaction.report.terminal:
             if self.release():
                 self.discard_prepared()
@@ -431,6 +624,9 @@ class RuntimeBlockPlacementDriver:
             frame = self.runtime.navigation_observation_adapter.latest_frame
             if frame is None:
                 return False
+            if self._recenter_target(frame) is not None:
+                self.runtime.cancel_source(source.source_id)
+                return False
             # Derive release state from the current formal body observation.
             # Input uncertainty remains owned by Runtime's authoritative ledger.
             evidence = self._release_evidence(frame)
@@ -439,7 +635,7 @@ class RuntimeBlockPlacementDriver:
                 return False
             if (self.transaction.report.state is PlacementState.COMPLETE
                     and self._stop_cause is None
-                    and frame.body.pose != "standing"):
+                    and (frame.body.pose != "standing" or not frame.body.is_on_ground)):
                 self.runtime.cancel_source(source.source_id)
                 return False
             self.runtime.cancel_source(source.source_id)

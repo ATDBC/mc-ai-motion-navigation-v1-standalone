@@ -6,7 +6,10 @@ public final class ClientOperationCompatibility {
 
     public static boolean allowsControls(String operationKind) {
         if (operationKind == null) throw new IllegalArgumentException("operation kind");
-        return operationKind.equals("neutral") || operationKind.equals("attack_entity");
+        return switch (operationKind) {
+            case "neutral", "attack_entity", "use_item", "release_use_item" -> true;
+            default -> false;
+        };
     }
 
     public static boolean cooldownSatisfied(float actual, float required) {

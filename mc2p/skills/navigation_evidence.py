@@ -14,7 +14,7 @@ from mc2p.contracts.observation_v3 import (
     ObservedBlockV3, ObservationSnapshotV3, PerceptionStateV3, TargetingStateV3,
 )
 from mc2p.skills.follow_types import FollowEntity
-from mc2p.skills.local_perception import _absolute
+from mc2p.skills.entity_facts import world_vector
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +114,8 @@ def project_navigation_evidence(observation: ObservationSnapshotV3, *, now_ns: i
     pose = ObservationPose(own.position, own.yaw_degrees, own.pitch_degrees, own.pose,
                            own.is_on_ground, own.horizontal_collision)
     entities = tuple(FollowEntity(item.track_id, item.entity_type,
-                     _absolute(own.position, item.relative_position), item.bounding_box_size)
+                     world_vector(own.position, item.relative_position),
+                     item.bounding_box_size)
                      for item in perception.visible_entities)
     if any(min(item.size.x, item.size.y, item.size.z) <= 0 for item in entities):
         raise ContractViolation("invalid_entity_geometry")

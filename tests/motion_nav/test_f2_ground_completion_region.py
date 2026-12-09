@@ -28,6 +28,57 @@ def region_fixture(family='player_wall_head'):
 
 
 class GroundCompletionRegionTests(unittest.TestCase):
+    def test_overshot_terminal_region_returns_with_safe_reverse_input(self):
+        self._check_overshot_terminal_region(4.2)
+
+    def test_narrow_terminal_region_returns_when_two_tick_reverse_crosses_it(self):
+        self._check_overshot_terminal_region(4.28, crosses_region=True)
+
+    def _check_overshot_terminal_region(self, min_z, *, crosses_region=False):
+        from mc2p.contracts.action_v1 import MovementV1
+        from mc2p.motion_nav.online_motion import project_movement_command
+        from mc2p.motion_nav.physics_1_21 import step
+        from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET, CalculationStatus
+
+        scene = Scene({(x, 63, z): 'minecraft:stone'
+            for x in range(-2, 3) for z in range(-2, 8)}, ((-3, 4), (60, 68), (-3, 9)))
+        backend = CalculatorBackend([0], scene, (.5, 64., 4.52), 0.)
+        region = GroundCompletionRegion(Aabb(.3, 63.99, min_z, .7, 64.01, 4.51),
+            (.5, 64., 4.5), 64., (0, 4, 64, 0), ())
+        route = FixedRoute('overshot-terminal-region',
+            (RoutePoint(.5, 64., .5), RoutePoint(*region.reference_point)),
+            GroundRouteExecutionContract.for_completion(region, (), PROFILES.ground.profile_id))
+        state = backend.state
+        neutral = step(state, project_movement_command(state, MovementV1()).tick_input,
+                       backend.world, JAVA_1_21_RULESET)
+        self.assertIs(neutral.status, CalculationStatus.OK)
+        self.assertFalse(region.contains(neutral.next_state.position))
+        if crosses_region:
+            first = step(state, project_movement_command(state, MovementV1(forward=-1)).tick_input,
+                         backend.world, JAVA_1_21_RULESET).next_state
+            second = step(first, project_movement_command(first, MovementV1(forward=-1)).tick_input,
+                          backend.world, JAVA_1_21_RULESET).next_state
+            self.assertTrue(region.contains(first.position), first.position)
+            self.assertLess(second.position[2], region.bounds.min_z, second.position)
+        controller = FixedRouteController(PROFILES.ground)
+        controller.start(route, _frame(state, backend.world._world, 0))
+        for tick in range(1, 81):
+            decision = controller.decide(_frame(state, backend.world._world, tick),
+                                         physics_state=state)
+            if tick == 1:
+                self.assertEqual(decision.state, FixedRouteState.RUNNING, decision)
+                self.assertLess(decision.movement.forward, 0, decision)
+            if decision.state is FixedRouteState.SUCCEEDED:
+                break
+            self.assertIn(decision.state, {FixedRouteState.RUNNING, FixedRouteState.BRAKING},
+                          decision)
+            result = step(state, project_movement_command(state, decision.movement).tick_input,
+                          backend.world, JAVA_1_21_RULESET)
+            self.assertIs(result.status, CalculationStatus.OK)
+            state = result.next_state
+        self.assertIs(decision.state, FixedRouteState.SUCCEEDED, decision)
+        self.assertTrue(region.contains(state.position), state.position)
+
     def test_goal_boundary_tail_differences_are_typed_and_never_enlarge_goal(self):
         scene = Scene({(x, 63, z): 'minecraft:stone'
             for x in range(-2, 3) for z in range(-2, 3)}, ((-3, 4), (60, 68), (-3, 4)))
@@ -173,15 +224,19 @@ class GroundCompletionRegionTests(unittest.TestCase):
                       QueryStatus.BLOCKED)
 
     def test_hazard_fluid_and_unsupported_contact_cannot_form_region(self):
-        for block in (BlockGeometry.full_cube('minecraft:magma_block'),
-                      BlockGeometry.empty('minecraft:water', fluid=True),
-                      BlockGeometry.unsupported('minecraft:oak_fence')):
-            backend, surface, goal = region_fixture()
-            stamp = ObservationStamp(backend.state.session, 2, 2, 'region-test', 100_000_000)
-            backend.truth.observe_blocks(stamp, {(2, 64, 6): block})
-            selected = standable_region_in_goal(backend.truth.view(), surface, goal.region,
-                allowed_materials=PROFILES.ground.support_materials)
-            self.assertIs(selected.status, QueryStatus.UNSUPPORTED)
+        cases = (
+            ((1, 63, 6), BlockGeometry.full_cube('minecraft:magma_block')),
+            ((1, 64, 6), BlockGeometry.empty('minecraft:water', fluid=True)),
+            ((1, 64, 6), BlockGeometry.unsupported('minecraft:oak_fence')),
+        )
+        for position, block in cases:
+            with self.subTest(material=block.material_key):
+                backend, surface, goal = region_fixture()
+                stamp = ObservationStamp(backend.state.session, 2, 2, 'region-test', 100_000_000)
+                backend.truth.observe_blocks(stamp, {position: block})
+                selected = standable_region_in_goal(backend.truth.view(), surface, goal.region,
+                    ground_profile=PROFILES.ground)
+                self.assertIs(selected.status, QueryStatus.UNSUPPORTED)
 
     def test_support_threshold_cutting_rectangle_is_not_approximated(self):
         scene = Scene({(0, 63, 0): 'minecraft:stone'}, ((-2, 3), (60, 68), (-2, 3)))
@@ -214,7 +269,7 @@ class GroundCompletionRegionTests(unittest.TestCase):
 
     def test_same_observation_body_box_roundtrip_matches(self):
         from scripts.f2_ground_route_evidence import _frame
-        from mc2p.motion_nav.safe_ground_control import ground_route_state_matches
+        from mc2p.motion_nav.safety import ground_route_state_matches
         from tests.sim.backend import CalculatorBackend
         scene, start, _ = player_layout('player_corridor_end')
         backend = CalculatorBackend([0], scene, start, 0.)

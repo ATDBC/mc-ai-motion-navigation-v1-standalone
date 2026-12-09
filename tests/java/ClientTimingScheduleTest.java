@@ -20,6 +20,7 @@ public final class ClientTimingScheduleTest {
         yes(pendingEvent.status().equals("window_pending") && pendingEvent.movementTickId() == 9);
         yes(schedule.prepare(27, false).kind() == ClientTimingSchedule.Kind.PENDING);
         schedule.confirmPendingActivation();
+        schedule.parentSampled(27, "ep", 26);
         schedule.sampled(27);
         yes(schedule.drainEvents().getFirst().status().equals("window_applied"));
         yes(schedule.responseReady());
@@ -60,6 +61,7 @@ public final class ClientTimingScheduleTest {
 
         schedule.reset();
         schedule.armDefault("ep", 95, 731, move(false, true), 8, 400_000_000L);
+        schedule.parentSampled(730, "ep", 95);
         schedule.admitPending("ep", 96, 730, 731, 731, now[0] + 1_000_000_000L,
                 1, move(true, false), "installed-pending", null);
         yes(schedule.rejectInstalled(96));
@@ -72,6 +74,7 @@ public final class ClientTimingScheduleTest {
 
         schedule.reset();
         schedule.armDefault("ep", 55, 350, move(false, true), 8, 400_000_000L);
+        schedule.parentSampled(349, "ep", 55);
         schedule.admitPending("ep", 56, 349, 350, 350, now[0] + 1_000_000_000L,
                 1, move(true, false), "rejected", null);
         yes(schedule.prepare(350, false).kind() == ClientTimingSchedule.Kind.PENDING);
@@ -97,12 +100,14 @@ public final class ClientTimingScheduleTest {
                 1, move(true, false), "chained", nextDefault);
         yes(schedule.prepare(700, false).kind() == ClientTimingSchedule.Kind.PENDING);
         schedule.confirmPendingActivation();
+        schedule.parentSampled(700, "ep", 80);
         schedule.sampled(700);
         yes(schedule.prepare(703, false).kind() == ClientTimingSchedule.Kind.DEFAULT);
         yes(schedule.prepare(703, false).requestSequenceId() == 80);
 
         schedule.reset();
         schedule.armDefault("ep", 85, 710, move(false, true), 8, 400_000_000L);
+        schedule.parentSampled(709, "ep", 85);
         var badNextDefault = new ClientTimingSchedule.DefaultPlan(713, move(false, true), 8, 400_000_000L);
         schedule.admitPending("ep", 86, 709, 710, 710, now[0] + 1_000_000_000L,
                 1, move(true, false), "bad-chain", badNextDefault);

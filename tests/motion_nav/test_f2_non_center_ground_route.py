@@ -8,7 +8,7 @@ from scripts.f2_ground_route_evidence import MANIFEST, ROOT, _frame, run_route
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.motion_nav.fixed_route import FixedRoute, FixedRouteConfig, FixedRouteController, RoutePoint
 from mc2p.motion_nav.geometry import QueryStatus
-from mc2p.motion_nav.safe_ground_control import ground_route_state_matches, verified_ground_route_candidate
+from mc2p.motion_nav.safety import ground_route_state_matches, verified_ground_route_candidate
 from mc2p.motion_nav.world_model import WorldQueryCache
 from mc2p.motion_nav.navigation_session import NavigationSessionProfiles
 from tests.sim.backend import CalculatorBackend

@@ -158,7 +158,7 @@ def coordination_inventory():
         "motion_coordination": {name: ("3", "共同异步接纳 + 动作领域核验")
                                 for name in ("_accept_result", "_retire_work", "_record_admission")},
         "retry_ledger": {name: ("4", "RetryLedger") for name in ("begin_recovery", "record_progress")},
-        "safe_ground_control": {"verified_ground_rollout": ("2可选", "保留物理、安全尾迹核验")},
+        "safety": {"evaluate_ground_rollout": ("2可选", "保留物理、安全尾迹核验")},
     }
     rows, sizes = [], {}
     modules = set(inventory) | {"navigation_handoff", "navigation_owners", "execution_supervisor", "navigation_lifecycle", "async_work"}

@@ -302,3 +302,39 @@ Linux 复核来源：`bee34bd:reviews/2026-10-15-d110-review.md` 的 E40、E53�
 | D129-HARNESS-01 | P1，历史 `INVALID_HARNESS_RUN/fixture-scheduling`；D123-3 已停止 | `smoke-run-10` 在 anchor tick 7 上固定 parent exact window `[8,8]`，随后同步执行 proof／prepared worker 工作；request 7 到客户端时已是 tick 34／35。被测 input 与 default application 都是 0，tick 8—125 的位置、health 和着地状态不变，raw identity 唯一。row 另把该 parent 请求误认成 successor | 七项 post-submit 合取门槛把它归类为无效 harness 运行。只读 validator 直接从 raw 文件重算；最终 offline 和 standalone 门禁通过，但不构成 Fabric 产品结论。原始封存提交 `60f58c2c` 保持不变；有效 smoke 0／3，matrix 未运行。 |
 | D129-HARNESS-02 | P1，历史 `INVALID_HARNESS_RUN/fixture-scheduling`；D123-3 已停止 | `smoke-run-11` 的 anchor tick 20／window `[21,21]` 在 host 同步耗时 380.016 ms 后才提交，客户端到 tick 27／28 才 pending／missed。request 8 application 为 0，身体和 health 到 tick 34 不变。Successor job 只在 parent receipt 后提交，没有进入可测 handoff | Assembler 对缺失 successor identity 正确 fail closed，但没有写 trial JSON；close report／source release 未落盘。48 项原始封存提交 `3f5c3804` 保持不变；独立归因不声称 run10 validator 已覆盖 run11。有效 smoke 0／3，matrix 未运行。 |
 | D123-FABRIC-01 | P1，**PARTIAL／STOPPED** | 只读设计复核测得 `_replay_verified_commands` 约 49.8—52.2 ms、`bind_fixed_successor` 约 16.4—17.0 ms。当前 action-boundary revalidation 会完整重放，现有串行路径保守下限超过一个 50 ms movement tick；正式 API 没有已授权的轻量 retime | 禁止 `smoke-run-12` 和 matrix。不得由 harness 手工平移 proof。继续需新决定授权正式 proof retime／relative-time certificate，或改变 trial 启动结构；D123-3 保持有效 smoke 0／3，无产品结论。 |
+
+### D130 预约首动作 Fabric smoke（2026-10-23）
+
+| 编号 | 严重度 | 当前事实 | 当前处理 |
+|---|---|---|---|
+| D130-HARNESS-01 | P1，夹具已修 | D130 第一次正式启动在首个 movement trial 前发现共享环境 helper 假定调用方已经取得 movement tick；D122 旧循环在 helper 外做过这一步，D130 concrete adapter 没有做。结果为 `sessions=[]`，没有父动作输入，cleanup 通过 | 将旧入口已有的最多 6 次中性 setup 移入共享 helper。RED 先复现立即失败，修正后转绿；D123、D126、D130 六个相邻模块 59／59。原运行归为 `INVALID_PRETRIAL_RUN/fixture-assembly`，不计有效 attempt |
+| D130-HARNESS-02 | P1，**PARTIAL／STOPPED** | 修正后的正式运行取得 `T=24`、`S=36`，但父动作派发前得到 `fixture/solve/budget_exhausted`。Fabric adapter 使用 D120 固定父证明对应的请求；该证明由 14 tick 助跑的精确命令重放建立，现有模板最多表达 6 tick 前置输入，且请求只允许 1 个候选。组件场景使用普通一格跨隙，因此没有覆盖 | 身体着地、health 20→20，parent 未 dispatch，来源、Session、worker 和 Runtime 全部释放；运行仍归为无效夹具结果。不得手工平移 proof 或扩大窗口。继续需决定新增正式预约固定证明重放入口，或明确缩小 smoke 的产品含义并换用可搜索场景。有效 smoke 0／3，matrix 禁止 |
+
+### D131 预约固定证明重验证（2026-10-23）
+
+| 编号 | 级别与状态 | 现象与根因 | 处理与验证 |
+|---|---|---|---|
+| D131-FIXED-01 | P1，固定证明重验证已由实机走通 | D130 Fabric adapter 把 D120 的 26 条固定命令交给模板搜索，14 tick 助跑超出模板表达能力，因此在 parent dispatch 前稳定耗尽预算 | 新增正式 `revalidate_scheduled_air_transition()`。正式 Fabric 已在 `T=26`、`S=38` 生成预约固定证明，说明该阻塞关闭；随后命中新的 committed admission 问题 |
+| D131-SMOKE-01 | P1，D132 已关闭接纳阻塞；原 driver source 尾巴并入 D132-SMOKE-01 | D131 第一个正式 smoke 已生成带 `allow_committed_main_suffix` 的父证明，但 S-1 的普通正式入口拒绝，且 driver source 未释放 | D132 增加显式 committed 路线入口，由当前 `ActionRouteExecutor` 提供同一个 executor。首个 D132 smoke 已越过该接纳点并正式派发 parent，证明接纳阻塞关闭；D131 原始产品失败不回写 |
+| D132-REL-01 | 已关闭 | D132 迁移了 D121 与 D130／D131 正式链，但 D122 Fabric 预检仍直调底层 committed admission，并安装不属于当前 route 的 executor | 首次 D132-3 源码正序在第 104 个模块四方向复现并止损；原失败保持不变。限定迁移后，D122 预检改从当前 `ActionRouteExecutor` 取得同一个 executor，并经过正式 `RouteAdmitter` 入口；发布门禁与独立复核均通过 |
+| D132-SMOKE-01 | P1，D133 已关闭首命令阻塞 | 首个有效 Fabric smoke 在 `T=25`、`S=37` 成功建立 fixed proof、完成 committed admission 并派发 request 16；客户端 tick 37 仍采样旧 request 15，tick 38 才收到 request 16 并记录 `window_missed`。request 16 application 为 0；身体着地、health 20→20、零伤害，但 driver source 未释放 | D133 在 `D=S-4` 提前接纳和派发。新的有效 Fabric smoke 中，parent request 14 在 `S=38` 精确首应用并进入 MAIN，证明 D132 的首命令交付阻塞已关闭。D132 原始失败不回写。后续 committed 命令仍会错过下一拍窗口，另列 D133-SMOKE-01；matrix 未运行 |
+
+### D133 预约交付 Fabric smoke（2026-10-23）
+
+| 编号 | 级别与状态 | 现象与根因 | 处理与验证 |
+|---|---|---|---|
+| D133-HARNESS-01 | P1，已修 | 发布门禁后的正式 Fabric wrapper 没有传冻结的 `L=4`，会回到共享 runner 的默认 `L=1`；第一次启动前的证据 launcher 又误引用不存在的 JDK identity helper；随后 Fabric adapter 在首 trial 前读取计算器专用的 `realtime` 字段 | 三项均发生在首个 movement trial 前，原始记录按 `INVALID_PRETRIAL_RUN` 保存，不消耗 attempt。正式 wrapper 显式传 `L=4`；launcher 改用 binding 自带 identity；Fabric 在正式 driver tick 前记录 dispatch 时刻。相邻检查 50／50，最终 offline preflight 3／3、36／36，Java／overlay 通过 |
+| D133-SMOKE-01 | P1，**PARTIAL／STOPPED** | 首个有效运行中，parent request 14 在 `D=34` 提前派发并于 `S=38` 精确首应用，`SCHEDULED_PRESTART→MAIN` 成立；下一条 committed request 15 仍由 S 的观察驱动，在 tick 39 只进入 pending，tick 40 才记为 `window_missed`。客户端 tick 39 实际执行的是 request 14 的 `lease_exhausted` 中性输入 | D133 只给首命令提供了交付余量，没有覆盖 committed suffix。有效完成 0／3、产品失败 1，后续 smoke 和 matrix 按门槛停止。继续需新决定让后续 committed 命令在各自生效 tick 前到达；不得扩大单拍窗口、提高 L 或取消精确窗口 |
+| D133-SMOKE-02 | P1，打开 | request 15 明确 `window_missed` 后，正式链进入 `committed_input_rejected`，但 80 个后续控制帧仍未到终态；driver source 到 Runtime close 前仍未释放。身体着地、health 20→20、damage events 为空 | 这是产品生命周期失败，不是伤害事件，也不能由夹具 close 冒充已解决。后续决定必须让 committed suffix 的明确零应用拒绝进入有界停止，并证明 driver source、Session、worker、prewarm 和 Runtime 的释放顺序 |
+
+### D134 有界预排运动流 Fabric smoke（2026-10-24）
+
+| 编号 | 级别与状态 | 现象与根因 | 处理与验证 |
+|---|---|---|---|
+| D134-ENV-01 | 环境，已修，不计 attempt | Fabric 启动前，Loom 将 `minecraft-info.json` 刷新到另一份上游 1.21 asset 指针；仓库锁定的 `1.21-17` index 和 3911 个对象仍完整 | 按 D129 已验证记录恢复锁定 metadata 字节，重新校验 index SHA-1 和全部对象后通过。原失败保存为 `INVALID_PRETRIAL_RUN/environment-cache-metadata` |
+| D134-SMOKE-01 | P1，入口修复 OFFLINE PASS；D134-5 仍 **PARTIAL／STOPPED** | 第一个有效 smoke 中，parent request 13 在 `S=37` 应用并进入 MAIN，但正式 `--d130-scheduled-trial` 仍构造固定 action v2 的 backend。Runtime ledger 因而没有 v3 能力，Session 没有派发 stream。原始 action 的 `scheduled_movement_stream` 和 F-TICK stream generation 全为空 | 历史运行安全进入 `committed_fallback_released`，health 20→20、零伤害、owner 和释放完整；仍计产品失败。限定修复保持 D122／D123 默认 v2，只让 D130／D134 formal factory 请求 v3，并在 reset 后、首 movement 前检查 backend 与 ledger 的 v3 能力。concrete preflight PASS、受影响 150／150；尚未重跑 Fabric |
+| D134-SMOKE-02 | P1，修复已实现；发布门禁通过，等待独立复核 | 第一个有效 v3 smoke 已派发 request 12，含 26 条连续命令和 9 拍 default；正式外层 `DeploymentStepV3` 的 JSON reader 只允许深度 ≤5，真实 `commands[0].movement.forward` 位于深度 6，因此在 receipt 前抛 `IllegalArgumentException` 并断开 | D135 用完整外层 step 建立 RED，只把生产 parser 上限提高到 6；depth 7 仍以明确的 nesting 原因拒绝，其余边界不变。定向 19／19；Windows 源码树正逆 2937／2937，fresh standalone 正逆 2913／2913，Java 与 overlay 两树通过。D134 历史失败不改写，Fabric 和 matrix 未运行；独立复核通过前不授权 smoke |
+| D134-HARNESS-03 | 夹具，D136 复核修正 PASS／等待签署，不计 attempt | D135 后的三次重试都真实完成 26 条 main 和 9 拍 default；runner 依次误认 `stream_started`、误入旧 `_submit_fixed_successor()`、读取旧 `_prepared_successor_identity`。三次分别保存为 `post-trial-aggregation`、`post-stream-v2-successor` 和 `post-stream-v2-summary`，不产生产品结论 | D136 一次性替换 v3 post-stream 汇总；独立复核后又补上严格 `from_mapping`、跨 observation damage 累计、dropped=0、health+absorption、source／owner／goal 冻结和 release identity／window。cancel／revision 走真实 dispatch；v3 旧字段为 N/A，v2 保持原路径。初版 98／98；复核限定集合 36／36。没有重跑 Fabric、matrix 或完整发布门禁；历史 raw 不改写 |
+| D136-HARNESS-01 | 夹具，已关闭，不计 attempt | 独立复核把普通单请求的 `EXECUTED` status 套到 scheduled stream 聚合 receipt。正式 Java 按合同返回 `PENDING_CONFIRMATION／stream_pending`，完成由 26 条 applications 和四个 timing events 表达 | 无效运行原样封存。runner 与 Calculator 统一正式 Java 语义；parent `EXECUTED` 和 witness `PENDING_CONFIRMATION` 两个相互混淆负例均拒绝。D136 定向 11／11；未重跑 full |
+| D136-SMOKE-01 | P1，打开 | 第一个有效 smoke 完整执行 main/default 后，Fabric release 前 position.z 与 proof 相差 `1.186e-6` 格。速度、yaw、姿态、碰撞相同，支撑均安全；固定 `1e-7` 仍把它判为 `committed_post_state_changed`，tick 70 release witness 未发出 | 下一阶段必须用 proof／Fabric 校准推导动作阶段包络，并保留超包络、安全、依赖和离散状态反例。禁止仅扩大全局 epsilon。有效 smoke 0／3；后续 smoke 和 matrix 停止 |
+| D136-LIFE-01 | P1，打开 | 上述误判使执行器进入 `RECOVERING`、ActionRoute 进入 `CANCELLING`，Session 却保持 executing。request 15—95 共 81 帧无 owner intent、无终态，driver source 到 close 仍未释放 | 安全着地后的 committed proof 失效必须在有界 tick 内 release 或从当前观察重规划。该修复与包络修复分别验证，不能用放宽比较掩盖生命周期缺口 |

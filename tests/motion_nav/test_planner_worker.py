@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from mc2p.motion_nav.async_work import AsyncComputationScope
 
 import time
@@ -12,13 +14,14 @@ from mc2p.contracts.action_v1 import MovementV1
 from mc2p.motion_nav.fixed_route import FixedRouteController, FixedRouteState
 from mc2p.motion_nav.ground_motion import PlanarBodyState
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapSnapshotBuilder, PlanningRequest, PlanningStatus, SnapshotBuildStatus,
+    KnownMapSnapshotBuilder, SurfacePlanningRequest, SurfacePlanningStatus, SnapshotBuildStatus,
 )
 from mc2p.motion_nav.planner_worker import PlannerWorker, PlanningSubmissionStatus, _publish
 from mc2p.motion_nav.route_admission import AdmissionStatus, RouteAdmitter
-from mc2p.motion_nav.known_map_planner import KnownMapBounds, astar_plan, build_walk_graph
+from mc2p.motion_nav.known_map_planner import KnownMapBounds, plan_known_surface_snapshot
+from tests.motion_nav.test_b07_step_transition import profile as step_profile
 from tests.motion_nav.test_fixed_route_walk import FlatFixture, apply, profile
-from tests.motion_nav.test_known_map_planning import grid_graph
+from tests.motion_nav.test_known_map_planning import planner_snapshot, _surface_id
 
 
 def cross_task_sequence_probe(*, deliver_current: bool,
@@ -64,9 +67,9 @@ def cross_task_sequence_probe(*, deliver_current: bool,
     # queue-capacity change or a simulation of background publication.
     worker._results = Queue(maxsize=2)
     ground, step, jump = ordinary_profile(), step_profile(), jump_profile()
-    worker.submit_surface_snapshot(snapshot, ground, step, current, jump)
-    old_result = plan_known_surface_snapshot(snapshot, ground, step, old, jump)
-    current_result = plan_known_surface_snapshot(snapshot, ground, step, current, jump)
+    worker.submit_surface_snapshot(snapshot, ground, ActionProfiles({'jump_up': jump, 'step': step}), current)
+    old_result = plan_known_surface_snapshot(snapshot, ground, ActionProfiles({'jump_up': jump, 'step': step}), old)
+    current_result = plan_known_surface_snapshot(snapshot, ground, ActionProfiles({'jump_up': jump, 'step': step}), current)
     if deliver_current and current_first:
         worker._results.put_nowait(current_result)
     worker._results.put_nowait(old_result)
@@ -88,13 +91,13 @@ def cross_task_sequence_probe(*, deliver_current: bool,
 
 class PlannerWorkerTests(unittest.TestCase):
     def test_control_process_never_executes_planning(self):
-        graph, start, goal = grid_graph(2)
+        snapshot, start, goal = planner_snapshot()
         worker = PlannerWorker()
         try:
             with patch('mc2p.motion_nav.planner_worker._execute_job',
                        side_effect=AssertionError('planning ran on the control side')):
-                worker.submit(graph, PlanningRequest(1, 'process-location', 'goal',
-                                                    1, 'random', start, goal))
+                worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(1, 'process-location', 'goal',
+                                                    1, snapshot.world.session.value, start, goal))
                 result = None
                 for _ in range(500):
                     result = worker.poll_latest()
@@ -102,7 +105,7 @@ class PlannerWorkerTests(unittest.TestCase):
                         break
                     time.sleep(.01)
                 self.assertIsNotNone(result)
-                self.assertIs(result.status, PlanningStatus.COMPLETE)
+                self.assertIs(result.status, SurfacePlanningStatus.COMPLETE)
         finally:
             worker.close()
 
@@ -122,10 +125,10 @@ class PlannerWorkerTests(unittest.TestCase):
         worker._submitted, worker._diagnostic_deliveries = [], []
         worker._process = LiveProcess()
         worker._requests, worker._results = QueueGuard(), QueueGuard()
-        graph, start, goal = grid_graph(2)
-        request = PlanningRequest(1, 'queue-api', 'goal', 1, 'random', start, goal)
-        self.assertIs(worker.submit(graph, request), PlanningSubmissionStatus.ACCEPTED)
-        worker._results.put_nowait(astar_plan(graph, request))
+        snapshot, start, goal = planner_snapshot()
+        request = SurfacePlanningRequest(1, 'queue-api', 'goal', 1, snapshot.world.session.value, start, goal)
+        self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request), PlanningSubmissionStatus.ACCEPTED)
+        worker._results.put_nowait(plan_known_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request))
         self.assertEqual(worker.poll_latest().request_id, request.request_id)
         self.assertIsNone(worker.poll_latest())
 
@@ -160,22 +163,22 @@ class PlannerWorkerTests(unittest.TestCase):
             alive = True
             def is_alive(self):
                 return self.alive
-        graph, start, goal = grid_graph(2)
-        request = PlanningRequest(99, 'old', 'goal', 1, 'random', start, goal,
-            work_identity=AsyncWorkIdentity(AsyncComputationScope('random', 'old-task', 1),
+        snapshot, start, goal = planner_snapshot()
+        request = SurfacePlanningRequest(99, 'old', 'goal', 1, snapshot.world.session.value, start, goal,
+            work_identity=AsyncWorkIdentity(AsyncComputationScope(snapshot.world.session.value, 'old-task', 1),
                                            'old-owner', AsyncWorkKind.PLANNING, 'old', 1))
         worker = PlannerWorker.__new__(PlannerWorker)
         worker._closed = False
         worker._submitted, worker._diagnostic_deliveries = [], []
         worker._process, worker._requests, worker._results = Process(), Queue(2), Queue(3)
-        worker.submit(graph, request)
-        old = astar_plan(graph, request)
+        worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request)
+        old = plan_known_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), request)
         worker._results.put(old)
         self.assertEqual(worker.poll_latest(), old)
         current = replace(request, sequence=1, request_id='current',
-            work_identity=AsyncWorkIdentity(AsyncComputationScope('random', 'current-task', 2),
+            work_identity=AsyncWorkIdentity(AsyncComputationScope(snapshot.world.session.value, 'current-task', 2),
                                            'new-owner', AsyncWorkKind.PLANNING, 'current', 1))
-        worker.submit(graph, current)
+        worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), current)
         worker._results.put(old)
         worker._results.put(old)
         self.assertEqual(worker.poll_available(), (old, old))
@@ -188,13 +191,13 @@ class PlannerWorkerTests(unittest.TestCase):
         self.assertIsNone(worker.poll_latest())
 
     def test_diagnostic_result_requires_exact_producer_without_default_scope(self):
-        graph, start, goal = grid_graph(2)
-        old = PlanningRequest(99, 'diagnostic-old', 'goal', 1, 'random', start, goal)
+        snapshot, start, goal = planner_snapshot()
+        old = SurfacePlanningRequest(99, 'diagnostic-old', 'goal', 1, snapshot.world.session.value, start, goal)
         current = replace(old, sequence=1, request_id='diagnostic-current')
         from mc2p.motion_nav.planner_worker import _PlanningJob
-        job = _PlanningJob(graph, None, None, None, None, None, (), current)
-        self.assertFalse(PlannerWorker._matches_submission(astar_plan(graph, old), job))
-        self.assertTrue(PlannerWorker._matches_submission(astar_plan(graph, current), job))
+        job = _PlanningJob(snapshot, profile(), None, ActionProfiles({'step': step_profile()}), current)
+        self.assertFalse(PlannerWorker._matches_submission(plan_known_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), old), job))
+        self.assertTrue(PlannerWorker._matches_submission(plan_known_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), current), job))
 
     def test_old_scope_cannot_clear_current_submission(self):
         observed = cross_task_sequence_probe(deliver_current=False)
@@ -236,25 +239,25 @@ class PlannerWorkerTests(unittest.TestCase):
         builder=KnownMapSnapshotBuilder(fixture.world.view(),bounds)
         progress=builder.advance(fixture.world.view(),100_000)
         self.assertIs(progress.status,SnapshotBuildStatus.COMPLETE)
-        request=PlanningRequest(1,'snapshot-worker','goal',1,fixture.session.value,
-                                (0,1,0),(0,1,12))
+        request=SurfacePlanningRequest(1,'snapshot-worker','goal',1,fixture.session.value,
+                                _surface_id((0,1,0)),_surface_id((0,1,12)))
         worker=PlannerWorker(debug_delay_seconds=.1)
         try:
-            worker.submit_snapshot(progress.snapshot,motion,request)
+            worker.submit_surface_snapshot(progress.snapshot, motion, ActionProfiles({'step': step_profile()}), request)
             result=None;deadline=time.perf_counter()+3
             while result is None and time.perf_counter()<deadline:
                 result=worker.poll_latest();time.sleep(.01)
             self.assertIsNotNone(result)
-            self.assertIs(result.status,PlanningStatus.COMPLETE)
+            self.assertIs(result.status,SurfacePlanningStatus.COMPLETE)
             self.assertEqual(result.request_id,'snapshot-worker')
         finally:
             worker.close()
 
     def test_background_delay_never_blocks_submit_or_poll(self):
-        graph,start,goal=grid_graph(2)
+        snapshot, start, goal = planner_snapshot()
         worker=PlannerWorker(debug_delay_seconds=.5)
         try:
-            worker.submit(graph,PlanningRequest(1,'slow','goal',1,'random',start,goal))
+            worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(1,'slow','goal',1,snapshot.world.session.value,start,goal))
             polls=[]
             for _ in range(8):
                 polls.append(worker.poll_latest())
@@ -270,13 +273,13 @@ class PlannerWorkerTests(unittest.TestCase):
             worker.close()
 
     def test_two_accepted_requests_both_arrive_and_third_is_busy(self):
-        graph,start,goal=grid_graph(3)
+        snapshot, start, goal = planner_snapshot()
         worker=PlannerWorker(debug_delay_seconds=.15)
         try:
-            self.assertIs(worker.submit(graph,PlanningRequest(1,'old','goal',1,'random',start,goal)), PlanningSubmissionStatus.ACCEPTED)
+            self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(1,'old','goal',1,snapshot.world.session.value,start,goal)), PlanningSubmissionStatus.ACCEPTED)
             time.sleep(.03)
-            self.assertIs(worker.submit(graph,PlanningRequest(2,'middle','goal',1,'random',start,goal)), PlanningSubmissionStatus.ACCEPTED)
-            self.assertIs(worker.submit(graph,PlanningRequest(3,'latest','goal',1,'random',start,goal)), PlanningSubmissionStatus.BUSY)
+            self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(2,'middle','goal',1,snapshot.world.session.value,start,goal)), PlanningSubmissionStatus.ACCEPTED)
+            self.assertIs(worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(3,'latest','goal',1,snapshot.world.session.value,start,goal)), PlanningSubmissionStatus.BUSY)
             deadline=time.perf_counter()+2;seen=[]
             while time.perf_counter()<deadline:
                 seen.extend(worker.poll_available())
@@ -287,11 +290,11 @@ class PlannerWorkerTests(unittest.TestCase):
             worker.close()
 
     def test_rapid_burst_cannot_replace_two_accepted_submissions(self):
-        graph,start,goal=grid_graph(8)
+        snapshot, start, goal = planner_snapshot()
         worker=PlannerWorker(debug_delay_seconds=.05)
         try:
-            statuses = [worker.submit(graph,PlanningRequest(
-                sequence,f'burst-{sequence}','goal',1,'random',start,goal)) for sequence in range(100)]
+            statuses = [worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(
+                sequence,f'burst-{sequence}','goal',1,snapshot.world.session.value,start,goal)) for sequence in range(100)]
             self.assertEqual(statuses[:2], [PlanningSubmissionStatus.ACCEPTED] * 2)
             self.assertEqual(statuses[2:], [PlanningSubmissionStatus.BUSY] * 98)
             deadline=time.perf_counter()+3;seen=[]
@@ -304,15 +307,15 @@ class PlannerWorkerTests(unittest.TestCase):
             worker.close()
 
     def test_dead_worker_is_reported_without_synthesizing_a_route(self):
-        graph,start,goal=grid_graph(4)
+        snapshot, start, goal = planner_snapshot()
         worker=PlannerWorker()
         try:
-            worker.submit(graph,PlanningRequest(1,'request','goal',1,'random',start,goal))
+            worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(1,'request','goal',1,snapshot.world.session.value,start,goal))
             worker.terminate()
             worker.join(2)
             self.assertFalse(worker.is_alive())
             failed = worker.poll_latest()
-            self.assertIs(failed.status, PlanningStatus.INTERNAL_ERROR)
+            self.assertIs(failed.status, SurfacePlanningStatus.INTERNAL_ERROR)
             self.assertEqual(failed.request_id, "request")
             self.assertEqual(failed.reasons, ("planner_worker_died",))
         finally:
@@ -320,19 +323,20 @@ class PlannerWorkerTests(unittest.TestCase):
 
     def test_fixed_route_control_continues_during_five_hundred_ms_search(self):
         fixture=FlatFixture();motion=profile()
-        graph=build_walk_graph(fixture.world.view(),KnownMapBounds(-2,2,1,1,-2,15,True),motion)
-        request=PlanningRequest(1,'initial','goal',1,fixture.session.value,(0,1,0),(0,1,12))
-        candidate=astar_plan(graph,request)
+        snapshot=KnownMapSnapshotBuilder(fixture.world.view(),KnownMapBounds(-2,2,1,1,-2,15,True)).advance(
+            fixture.world.view(),100_000).snapshot
+        request=SurfacePlanningRequest(1,'initial','goal',1,fixture.session.value,_surface_id((0,1,0)),_surface_id((0,1,12)))
+        candidate=plan_known_surface_snapshot(snapshot, motion, ActionProfiles({'step': step_profile()}), request)
         body=PlanarBodyState(.5,.5,0,0,0)
-        admitted=RouteAdmitter(maximum_corridor_blocks=10).admit(
+        admitted=RouteAdmitter(maximum_corridor_blocks=10).admit_surface(
             candidate,fixture.frame(0,body),expected_request_id='initial',
             goal_id='goal',goal_revision=1,changed_cells=())
         self.assertIs(admitted.status,AdmissionStatus.ACCEPTED)
-        controller=FixedRouteController(motion);controller.start(admitted.route.fixed_route,fixture.frame(0,body))
+        controller=FixedRouteController(motion);controller.start(admitted.route.action_route.actions[0].fixed_route,fixture.frame(0,body))
         worker=PlannerWorker(debug_delay_seconds=.5)
         try:
-            worker.submit(graph,PlanningRequest(2,'delayed','goal',1,fixture.session.value,
-                                                (0,1,0),(0,1,10)))
+            worker.submit_surface_snapshot(snapshot, profile(), ActionProfiles({'step': step_profile()}), SurfacePlanningRequest(2,'delayed','goal',1,fixture.session.value,
+                                                _surface_id((0,1,0)),_surface_id((0,1,10))))
             movements=[]
             for sequence in range(1,13):
                 decision=controller.decide(fixture.frame(sequence,body))

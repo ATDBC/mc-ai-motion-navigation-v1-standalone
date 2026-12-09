@@ -1,0 +1,24 @@
+F
+======================================================================
+FAIL: test_exhausted_default_is_reported_before_same_tick_pending_activation (tests.test_d122_python_timing.CalculatorTimingTests.test_exhausted_default_is_reported_before_same_tick_pending_activation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\My_project\mc_ai\tests\test_d122_python_timing.py", line 133, in test_exhausted_default_is_reported_before_same_tick_pending_activation
+    self.assertEqual(
+AssertionError: Lists differ: ['default_active', 'window_applied'] != ['default_exhausted', 'window_applied']
+
+First differing element 0:
+'default_active'
+'default_exhausted'
+
+- ['default_active', 'window_applied']
+?            ^ --
+
++ ['default_exhausted', 'window_applied']
+?           +++ ^^  +
+
+
+----------------------------------------------------------------------
+Ran 1 test in 0.012s
+
+FAILED (failures=1)

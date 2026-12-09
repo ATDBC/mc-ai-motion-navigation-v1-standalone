@@ -1,3 +1,5 @@
+
+from mc2p.motion_nav.actions.profiles import ActionProfiles
 from dataclasses import replace
 import math
 import unittest
@@ -35,7 +37,7 @@ from tests.motion_nav.test_b07_surface_planning import (
 )
 from tests.motion_nav.test_b07_step_transition import profile as step_profile
 from tests.motion_nav.test_b07_support_surfaces import surface_world
-from tests.motion_nav.test_ground_traversal import traversal_fixture
+from tests.motion_nav.test_ground_traversal import downhill_fixture, traversal_fixture
 from tests.motion_nav.test_b10_gap_solver import fixture as gap_fixture
 from tests.motion_nav.test_fixed_route_walk import FlatFixture
 from mc2p.motion_nav.world_model import (
@@ -52,10 +54,7 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
     def test_adjacent_half_block_height_change_has_walk_candidate_and_step_fallback(self):
         world = mixed_height_world()
 
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         forward = tuple(
             edge for edge in graph.edges
             if edge.start.column_x == 0 and edge.end.column_x == 1
@@ -63,15 +62,12 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
 
         walks = tuple(edge for edge in forward if type(edge) is SurfaceWalkEdge)
         self.assertEqual(len(walks), 1)
-        self.assertTrue(walks[0].requires_ground_traversal_proof)
+        self.assertFalse(walks[0].requires_ground_traversal_proof)
         self.assertTrue(any(type(edge).__name__ == "StepEdge" for edge in forward))
 
     def test_surface_route_reports_integer_tick_cost_as_search_truth(self):
         world = mixed_height_world()
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True),
-            ordinary_profile(), step_profile(),
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 0, 1, 0, 0, True), ordinary_profile(), ActionProfiles({'step': step_profile()}))
         request = SurfacePlanningRequest(
             1, "continuous-height", "continuous-height-goal", 1,
             world.session.value,
@@ -88,7 +84,7 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
             candidate.total_cost_ticks * ordinary_profile().tick_seconds,
         )
 
-    def test_snapshot_planner_attaches_formal_proof_before_using_low_height_walk(self):
+    def test_snapshot_planner_admits_low_height_walk_without_a_traversal_plan(self):
         world = surface_world({
             (0, 0, 0): BlockGeometry.full_cube("minecraft:stone"),
             (1, 0, 0): BlockGeometry(
@@ -126,23 +122,21 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
             entry_physics_state=entry,
         )
 
-        candidate = plan_known_surface_snapshot(
-            built.snapshot, ordinary_profile(),
-            replace(step_profile(), cost_seconds=.8), request,
-        )
+        candidate = plan_known_surface_snapshot(built.snapshot, ordinary_profile(), ActionProfiles({'step': replace(step_profile(), cost_seconds=.8)}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
-        self.assertTrue(
+        self.assertFalse(
             candidate.ground_traversal_plans,
             msg=(candidate.total_cost_ticks,
                  tuple(type(edge).__name__ for edge in candidate.segments)),
         )
-        self.assertTrue(any(type(edge) is SurfaceWalkEdge
+        self.assertEqual(len(candidate.segments), 2)
+        self.assertTrue(all(type(edge) is SurfaceWalkEdge
+                            and not edge.requires_ground_traversal_proof
                             for edge in candidate.segments))
-        self.assertEqual(
-            candidate.total_cost_ticks,
-            candidate.ground_traversal_plans[0].estimated_ticks,
-        )
+        self.assertEqual(candidate.total_cost_ticks,
+                         sum(seconds_to_planning_ticks(edge.cost_seconds)
+                             for edge in candidate.segments))
         frame = FlatFixture().frame(
             0, PlanarBodyState(0.5, 0.5, 0.0, 0.0, 0.0),
         )
@@ -151,7 +145,7 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
         )
         self.assertIsNotNone(action_route)
         self.assertIs(type(action_route.actions[0]), WalkSegment)
-        self.assertIsNotNone(action_route.actions[0].traversal_plan)
+        self.assertIsNone(action_route.actions[0].traversal_plan)
 
         stamp = ObservationStamp(
             world.session, 3, 3, "test-clock", 150_000_000,
@@ -240,18 +234,17 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
                 "minecraft:stone", "minecraft:smooth_stone_slab",
             }),
         )
-        candidate = plan_known_surface_snapshot(
-            built.snapshot, ordinary_profile(),
-            replace(step_profile(), cost_seconds=.8), request,
-            air_profiles=(drop_profile,),
-        )
+        candidate = plan_known_surface_snapshot(built.snapshot, ordinary_profile(), ActionProfiles({'step': replace(step_profile(), cost_seconds=.8), **{profile.mode.value: profile for profile in (drop_profile,)}}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
-        self.assertTrue(candidate.ground_traversal_plans)
-        self.assertTrue(any(
-            type(edge) is SurfaceControlledDropEdge
-            for edge in candidate.segments
-        ))
+        plan, = candidate.ground_traversal_plans
+        drop_index, = (index for index, edge in enumerate(candidate.segments)
+                       if type(edge) is SurfaceWalkEdge and edge.requires_ground_traversal_proof)
+        before, after = candidate.path[drop_index:drop_index + 2]
+        self.assertEqual(before.position[1] - after.position[1], 1.)
+        self.assertEqual(plan.drop_landing, ((drop_index + 1, after.surface.region),))
+        self.assertTrue(all(type(edge) is SurfaceWalkEdge and not edge.requires_ground_traversal_proof
+                            for edge in candidate.segments[:drop_index]))
         admitted = RouteAdmitter().admit_surface(
             candidate,
             frame(world, 2, (.5, 1.0, .5), (0.0, 0.0, 0.0), on_ground=True),
@@ -289,10 +282,7 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
             ordinary_profile(),
             support_materials=frozenset({"minecraft:grass_block"}),
         )
-        candidate = plan_known_surface_snapshot(
-            snapshot, ground, step_profile(), request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        candidate = plan_known_surface_snapshot(snapshot, ground, ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         self.assertEqual(
@@ -342,14 +332,8 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
             (proof.estimated_ticks, reference_ticks),
         )
 
-        without_anchor = plan_known_surface_snapshot(
-            snapshot,
-            ground,
-            step_profile(),
-            replace(request, request_id="descent-without-anchor",
-                    entry_physics_state=None),
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        without_anchor = plan_known_surface_snapshot(snapshot, ground, ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), replace(request, request_id="descent-without-anchor",
+                    entry_physics_state=None))
         self.assertIs(without_anchor.status, SurfacePlanningStatus.COMPLETE)
         self.assertTrue(all(
             type(edge) is SurfaceControlledDropEdge
@@ -357,38 +341,147 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
         ))
         self.assertFalse(without_anchor.ground_traversal_plans)
 
-    def test_isolated_one_block_descent_stays_a_controlled_drop(self):
+    def _plan_isolated_drop(self, *, height=1, entry_position=None, speed=1.5, unknown=(),
+                            flat_after=False, with_anchor=True):
+        from mc2p.motion_nav.motion_risk import TaskDamageBudget
+        from mc2p.motion_nav.planner_worker import _execute_job, _PlanningJob
         from tests.motion_nav.test_b09_air_transitions import air_profile
-        from tests.motion_nav.test_continuous_descent import world_and_anchor
+        from tests.motion_nav.test_continuous_descent import SESSION, world_and_anchor
 
-        anchor, physics_world = world_and_anchor(direct_height=1)
-        world = physics_world._world
+        anchor, physics_world = world_and_anchor(direct_height=height, speed=speed)
+        owner = physics_world._world._owner
+        stamp = ObservationStamp(SESSION, 1, 1, 'test', 50_000_000)
+        goal_z = 3 if flat_after else 1
+        if flat_after:
+            owner.observe_blocks(stamp, {(0, 63 - height, z): BlockGeometry.full_cube(
+                'minecraft:grass_block') for z in range(2, goal_z + 2)})
+        if unknown:
+            owner.invalidate(stamp, unknown)
+        world = owner.view()
         snapshot = KnownMapSnapshotBuilder(
-            world, KnownMapBounds(0, 0, 63, 64, 0, 1, True),
+            world, KnownMapBounds(-1, 1, 60 - height, 64, -1, goal_z + 3, True),
         ).advance(world, 100_000).snapshot
+        entry = anchor.physics_state
+        if entry_position is not None:
+            entry = replace(entry, position=entry_position)
         request = SurfacePlanningRequest(
             1, "isolated-one-block-drop", "drop-goal", 1,
             world.session.value,
             SurfaceNodeId(0, 0, 64, 0),
-            SurfaceNodeId(0, 1, 63, 0),
-            entry_physics_state=anchor.physics_state,
+            SurfaceNodeId(0, goal_z, 64 - height, 0),
+            damage_budget=TaskDamageBudget(maximum_expected_damage_points=1. if height == 4 else 0.),
+            entry_physics_state=entry if with_anchor else None,
         )
 
         ground = replace(
             ordinary_profile(),
             support_materials=frozenset({"minecraft:grass_block"}),
         )
-        candidate = plan_known_surface_snapshot(
-            snapshot, ground, step_profile(), request,
-            air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-        )
+        actions = ActionProfiles({'controlled_drop': air_profile(MovementMode.CONTROLLED_DROP)})
+        return _execute_job(_PlanningJob(snapshot, ground, None, actions, request)), entry
 
+    def test_unknown_third_descent_keeps_the_first_two_proved(self):
+        from mc2p.motion_nav.actions.controlled_drop import prove_low_descent
+        from mc2p.motion_nav.ground_traversal import GroundTraversalStatus
+        from tests.motion_nav.test_b09_air_transitions import air_profile
+
+        entry, route, physics_world, _ = downhill_fixture(3)
+        world = physics_world._world
+        bounds = KnownMapBounds(0, 0, 59, 64, 0, 9, True)
+        ground = replace(ordinary_profile(), support_materials=frozenset({"minecraft:grass_block"}))
+        actions = ActionProfiles({'controlled_drop': air_profile(MovementMode.CONTROLLED_DROP)})
+        expander = planner_module._SurfaceExpander(world, bounds, ground, actions)
+        nodes = tuple(expander.node(SurfaceNodeId(0, z, int(point.y), 0))
+                      for z, point in enumerate(route.points))
+        edges = tuple(next(edge for edge in expander._build_edges(start, end)
+                           if type(edge) is (SurfaceWalkEdge if start.position[1] == end.position[1]
+                                             else SurfaceControlledDropEdge))
+                      for start, end in zip(nodes, nodes[1:]))
+        owner = world._owner
+        missing = (0, 60, 8)
+        owner.invalidate(ObservationStamp(world.session, 2, 2, "test", 100_000_000), (missing,))
+        context = replace(expander.edge_context, world=owner.view())
+        results = []
+
+        def observe_verification(*args, **kwargs):
+            result = verify_ground_traversal(*args, **kwargs)
+            results.append(result)
+            return result
+
+        with patch('mc2p.motion_nav.ground_traversal.verify_ground_traversal',
+                   observe_verification):
+            promoted, plan = prove_low_descent(context, nodes, edges, entry)
+
+        self.assertEqual([index for index, _ in promoted], [1, 4])
+        self.assertTrue(all(type(edge) is SurfaceWalkEdge for _, edge in promoted))
+        self.assertEqual(plan.trajectory[0], entry)
+        self.assertEqual(plan.route.points[-1], route.points[7])
+        self.assertEqual([proof.status for proof in results],
+                         [GroundTraversalStatus.NEEDS_WORLD, GroundTraversalStatus.VERIFIED])
+        self.assertIn(missing, results[0].missing_cells)
+
+    def test_worker_promotes_a_proved_isolated_drop_without_changing_planning_cost(self):
+        from mc2p.motion_nav.motion_risk import landing_damage_points
+
+        for height in (1, 2, 3):
+            with self.subTest(height=height):
+                candidate, entry = self._plan_isolated_drop(height=height, flat_after=True)
+                self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
+                self.assertTrue(all(type(edge) is SurfaceWalkEdge for edge in candidate.segments))
+                plan, = candidate.ground_traversal_plans
+                self.assertEqual(plan.trajectory[0], entry)
+                before, landing = next((before, after) for before, after in zip(
+                    plan.trajectory, plan.trajectory[1:]) if not before.on_ground and after.on_ground)
+                self.assertEqual(landing.position[1], 64. - height)
+                self.assertTrue(1. <= landing.position[2] <= 2., landing.position)
+                self.assertEqual(landing_damage_points(before, landing), 0.)
+                self.assertTrue(plan.trajectory[-1].on_ground)
+                self.assertEqual(plan.trajectory[-1].position[1], landing.position[1])
+                self.assertGreater(plan.trajectory[-1].position[2], 3.1)
+                fallback, _ = self._plan_isolated_drop(height=height, flat_after=True, with_anchor=False)
+                self.assertIs(type(fallback.segments[0]), SurfaceControlledDropEdge)
+                self.assertEqual(candidate.total_cost_ticks, fallback.total_cost_ticks)
+                self.assertEqual(candidate.selection_score, fallback.selection_score)
+
+    def test_worker_keeps_the_strict_drop_when_momentum_overruns_narrow_support(self):
+        slow, _ = self._plan_isolated_drop()
+        self.assertTrue(slow.ground_traversal_plans)
+        results = []
+
+        def verify(*args, **kwargs):
+            result = verify_ground_traversal(*args, **kwargs)
+            results.append(result)
+            return result
+
+        for height in (1, 3):
+            with self.subTest(height=height):
+                results.clear()
+                with patch('mc2p.motion_nav.ground_traversal.verify_ground_traversal', verify):
+                    candidate, _ = self._plan_isolated_drop(height=height,
+                        entry_position=(.5, 64., 1.15), speed=4.3)
+                failed, = results
+                self.assertEqual(failed.reasons, ('ground_traversal_left_corridor',))
+                self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
+                self.assertIs(type(candidate.segments[0]), SurfaceControlledDropEdge)
+                self.assertFalse(candidate.ground_traversal_plans)
+
+    def test_worker_does_not_promote_a_drop_with_unknown_landing_support(self):
+        for height in (1, 3):
+            with self.subTest(height=height):
+                support = (0, 63 - height, 1)
+                candidate, _ = self._plan_isolated_drop(height=height, unknown=(support,))
+                self.assertIs(candidate.status, SurfacePlanningStatus.NO_KNOWN_ROUTE)
+                self.assertFalse(candidate.ground_traversal_plans)
+                self.assertIn(support, {blocker.position for blocker in candidate.information_need.blockers})
+
+    def test_worker_keeps_four_block_drops_strict(self):
+        candidate, _ = self._plan_isolated_drop(height=4)
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
-        self.assertEqual(len(candidate.segments), 1)
         self.assertIs(type(candidate.segments[0]), SurfaceControlledDropEdge)
         self.assertFalse(candidate.ground_traversal_plans)
 
     def test_ground_after_air_uses_step_fallback_without_repeated_research(self):
+        from mc2p.motion_nav.motion_risk import TaskDamageBudget
         from tests.motion_nav.test_b09_air_transitions import air_profile, frame
 
         session = surface_world({}).session
@@ -402,7 +495,8 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
             (Aabb(0, 0, 0, 1, .5, 1),),
         )
         columns: list[list[int | tuple[int, BlockGeometry]]] = [
-            [63, 64], [63, 64], [63], [63],
+            # Keep a strict air action before the rising slabs.
+            [63, 64, 65, 66, 67], [63, 64, 65, 66, 67], [63], [63],
         ]
         full_height = 63
         for row in range(8):
@@ -473,6 +567,7 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
         request = SurfacePlanningRequest(
             1, "post-air-step-fallback", "post-air-goal", 1,
             session.value, node(start_position), node(goal_position),
+            damage_budget=TaskDamageBudget(maximum_expected_damage_points=1.),
             entry_physics_state=entry,
         )
         calls = 0
@@ -495,19 +590,13 @@ class ContinuousHeightPlanningTests(unittest.TestCase):
                 planner_module, "_resource_aware_search", counted_resource,
             ),
         ):
-            candidate = plan_known_surface_snapshot(
-                snapshot,
-                replace(
+            candidate = plan_known_surface_snapshot(snapshot, replace(
                     ordinary_profile(),
                     support_materials=frozenset({
                         "minecraft:grass_block",
                         "minecraft:smooth_stone_slab",
                     }),
-                ),
-                step_profile(),
-                request,
-                air_profiles=(air_profile(MovementMode.CONTROLLED_DROP),),
-            )
+                ), ActionProfiles({'step': step_profile(), **{profile.mode.value: profile for profile in (air_profile(MovementMode.CONTROLLED_DROP),)}}), request)
 
         self.assertIs(candidate.status, SurfacePlanningStatus.COMPLETE)
         self.assertLessEqual(calls, 3)

@@ -13,6 +13,10 @@ from mc2p.motion_nav.navigation_session import NavigationSession, NavigationSess
 from mc2p.runtime.backend_v1 import BackendIOFailure
 from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
 from mc2p.skills.known_world_follow_driver import KnownWorldFollowDriver
+from mc2p.skills.interaction_selection import (
+    CapabilityUnavailable, InteractionDependencies, InteractionRequest,
+    InteractionTask, select_interaction,
+)
 from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
 from tests.sim.backend import CalculatorBackend, Scene
 from tests.sim.runner import CONFIG, InlinePlannerWorker, InlineMotionWorker, Scenario, _goal, seed_memory
@@ -128,7 +132,17 @@ def build_runtime_case(*, follow=False, gap=False):
                                     observation_request=ObservationRequestV3("navigation_v1", entity_track_id=TRACK))
     manager = None
     if follow:
-        manager = KnownWorldFollowDriver(driver, task_id="io-follow-task", goal_id="io-goal", target_track_id=TRACK)
+        selection = select_interaction(
+            InteractionRequest(
+                task=InteractionTask.FOLLOW, target_track_id=TRACK,
+                target_entity_type=runtime.observation.tracked_entity.value.entity_type,
+                task_id="io-follow-task", goal_id="io-goal",
+            ),
+            InteractionDependencies(navigation=driver),
+        )
+        if isinstance(selection, CapabilityUnavailable):
+            raise RuntimeError(f"runtime fault interaction unavailable: {selection.reason}")
+        manager = selection.skill
         manager.start(clock[0])
     else:
         driver.start("io-goal", 1, _goal(case.goal), clock[0])

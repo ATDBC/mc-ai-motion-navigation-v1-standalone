@@ -1,0 +1,17 @@
+mutation: MAX_DEPTH=7
+expected: test rejects relaxation
+return_code: 1
+stdout:
+
+stderr:
+Exception in thread "main" java.lang.AssertionError: depth-7 input reached a later decoder
+	at DeploymentStepV3Test.rejectNesting(DeploymentStepV3Test.java:22)
+	at DeploymentStepV3Test.main(DeploymentStepV3Test.java:86)
+Caused by: java.lang.IllegalArgumentException: forward
+	at com.mc2p.actions.ClientActionRequest.primitive(ClientActionRequest.java:313)
+	at com.mc2p.actions.ClientActionRequest.integer(ClientActionRequest.java:327)
+	at com.mc2p.actions.ClientActionRequest.scheduledMovementStream(ClientActionRequest.java:213)
+	at com.mc2p.actions.ClientActionRequest.decode(ClientActionRequest.java:169)
+	at com.mc2p.deployment.DeploymentStepV3.decode(DeploymentStepV3.java:66)
+	at DeploymentStepV3Test.rejectNesting(DeploymentStepV3Test.java:19)
+	... 1 more

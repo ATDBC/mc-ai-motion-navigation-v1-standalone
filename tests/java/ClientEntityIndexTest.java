@@ -14,9 +14,36 @@ public final class ClientEntityIndexTest {
     private static void require(boolean condition, String reason) {
         if (!condition) throw new AssertionError(reason);
     }
+    private static void verifyIndependentRegistration() {
+        var index = new ClientEntityIndex();
+        var world = new Object();
+        Entity target = entity();
+        try {
+            index.trackOrRegister(target);
+            throw new AssertionError("registration accepted before beginFrame");
+        } catch (IllegalStateException expected) { }
+        index.beginFrame(world, 1, List.of(target));
+        String reference = index.trackOrRegister(target);
+        require(reference.equals(index.trackOrRegister(target)), "registration changed identity");
+        require(index.resolveLoaded(reference) == target, "registration did not retain identity");
+        require(index.selected().isEmpty() && index.truncatedCount() == 0, "registration altered visibility");
+        require(index.resolveVisuallyObserved(reference) == null, "registration granted tracked details");
+        require(index.visuallyObservedTrackId(target) == null, "registration exposed a visual reference");
+        index.beginFrame(world, 2, List.of(target));
+        index.offer(target, new Vec3d(0, 0, 1), "minecraft:player");
+        require(reference.equals(index.selected().getFirst().trackId()), "offer replaced the registered identity");
+        require(index.resolveVisuallyObserved(reference) == target, "visible registration failed to upgrade");
+        index.beginFrame(world, 3, List.of(target));
+        require(reference.equals(index.trackOrRegister(target)), "occlusion changed the visible identity");
+        require(index.selected().isEmpty() && index.truncatedCount() == 0, "occlusion altered visibility");
+        index.beginFrame(world, 4, List.of());
+        require(index.retainedCount() == 0 && index.resolveLoaded(reference) == null,
+                "unload retained the registered identity");
+    }
     public static void main(String[] args) {
         SharedConstants.createGameVersion();
         Bootstrap.initialize();
+        verifyIndependentRegistration();
         ClientEntityIndex index = new ClientEntityIndex();
         Object world = new Object();
         List<Entity> loaded = new ArrayList<>();
@@ -101,12 +128,18 @@ public final class ClientEntityIndexTest {
         for (int i = 0; i < 4096; i++) index.offer(loaded.get(i), new Vec3d(0, 0, 1), "minecraft:armor_stand");
         require(index.retainedCount() == 4096 && index.selected().size() == 64, "capacity boundary");
         try {
-            index.offer(loaded.get(4096), new Vec3d(0, 0, 1), "minecraft:armor_stand");
+            index.trackOrRegister(loaded.get(4096));
             throw new AssertionError("capacity overflow silently accepted");
         } catch (IllegalStateException expected) {
             require(expected.getMessage().equals("entity_track_capacity_exceeded"), "stable capacity reason");
         }
         require(index.retainedCount() == 4096, "overflow grew retention");
+        try {
+            index.offer(loaded.get(0), new Vec3d(0, 0, 1), "minecraft:armor_stand");
+            throw new AssertionError("offer accepted after registration overflow");
+        } catch (IllegalStateException expected) {
+            require(expected.getMessage().equals("entity_track_capacity_exceeded"), "stable capacity reason");
+        }
         try {
             index.selected();
             throw new AssertionError("partial selection exposed after capacity failure");

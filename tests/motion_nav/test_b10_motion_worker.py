@@ -1,3 +1,7 @@
+from mc2p.motion_nav.motion_solver import (
+    DEFAULT_AIR_TRANSITION_POLICIES,
+
+)
 
 from mc2p.motion_nav.async_work import AsyncComputationScope
 import time
@@ -5,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from mc2p.motion_nav.motion_solver import (
-    GapSolveRequest, LandingRegion, SolveStatus,
+    AirTransitionSolveRequest,
+    LandingRegion,
+    SolveStatus,
 )
 from mc2p.motion_nav.motion_worker import (
     GapMotionSolveJob, MotionResultInbox, MotionSolverWorker, _execute_job,
@@ -20,8 +26,14 @@ from tests.motion_nav.test_b10_gap_solver import fixture
 class B10MotionWorkerTests(unittest.TestCase):
     def test_shared_inbox_drains_once_and_routes_by_full_identity(self):
         anchor, world, target, _ = fixture()
-        request = GapSolveRequest(
-            (0, 1), LandingRegion(*target), CandidateExecutionWindow(11, 12),
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(11, 12),
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
         first_identity = AsyncWorkIdentity(
             AsyncComputationScope(anchor.session.value, "task", 1), "owner-a",
@@ -71,13 +83,18 @@ class B10MotionWorkerTests(unittest.TestCase):
         anchor, world, target, _ = fixture()
         job = GapMotionSolveJob(
             "route-1/action-0", 3, anchor, world,
-            GapSolveRequest(
-                (0, 1), LandingRegion(*target),
+            AirTransitionSolveRequest(
+                'jump_gap',
+                (0, 1),
+                LandingRegion(*target),
                 CandidateExecutionWindow(11, 12),
+                max_candidates=12,
+                max_ticks=20,
+                policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
             ),
         )
         with patch(
-            "mc2p.motion_nav.motion_worker.solve_one_cell_gap",
+            "mc2p.motion_nav.motion_worker.solve_air_transition",
             side_effect=RuntimeError("boom"),
         ):
             result = _execute_job(job)
@@ -89,9 +106,14 @@ class B10MotionWorkerTests(unittest.TestCase):
         anchor, world, target, _ = fixture()
         job = GapMotionSolveJob(
             "route-1/action-0", 3, anchor, world,
-            GapSolveRequest(
-                (0, 1), LandingRegion(*target),
+            AirTransitionSolveRequest(
+                'jump_gap',
+                (0, 1),
+                LandingRegion(*target),
                 CandidateExecutionWindow(11, 12),
+                max_candidates=12,
+                max_ticks=20,
+                policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
             ),
         )
         with MotionSolverWorker(max_pending=4) as worker:
@@ -113,8 +135,14 @@ class B10MotionWorkerTests(unittest.TestCase):
 
     def test_distinct_connections_are_not_replaced_by_arrival_order(self):
         anchor, world, target, _ = fixture()
-        request = GapSolveRequest(
-            (0, 1), LandingRegion(*target), CandidateExecutionWindow(11, 12),
+        request = AirTransitionSolveRequest(
+            'jump_gap',
+            (0, 1),
+            LandingRegion(*target),
+            CandidateExecutionWindow(11, 12),
+            max_candidates=12,
+            max_ticks=20,
+            policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
         )
         jobs = (
             GapMotionSolveJob("route-1/action-0", 1, anchor, world, request),
@@ -137,7 +165,15 @@ class B10MotionWorkerTests(unittest.TestCase):
     def test_two_unfinished_slots_include_completed_unconsumed_results(self):
         anchor, world, target, _ = fixture()
         job = GapMotionSolveJob("unconsumed-gap", 1, anchor, world,
-            GapSolveRequest((0, 1), LandingRegion(*target), CandidateExecutionWindow(11, 12)))
+            AirTransitionSolveRequest(
+                'jump_gap',
+                (0, 1),
+                LandingRegion(*target),
+                CandidateExecutionWindow(11, 12),
+                max_candidates=12,
+                max_ticks=20,
+                policy=DEFAULT_AIR_TRANSITION_POLICIES['jump_gap'],
+            ))
         with MotionSolverWorker(max_pending=2) as worker:
             self.assertTrue(worker.submit(job))
             # Readiness observes transport metadata; it consumes/deserializes

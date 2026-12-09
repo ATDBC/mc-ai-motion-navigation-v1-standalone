@@ -1,0 +1,48 @@
+{
+  "date": "2026-10-23",
+  "fabric_run": false,
+  "java": {
+    "source_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "source_overlay": "PASS",
+    "standalone_adjacent": {
+      "passed": 10,
+      "total": 10
+    },
+    "standalone_overlay": "PASS"
+  },
+  "matrix_run": false,
+  "next_gate": "independent_review",
+  "note": "D133-4 raw logs remain in the source repository but are excluded from source-only snapshots to prevent self-reference.",
+  "platform": "Windows",
+  "raw_evidence_manifest_file_count": 20,
+  "raw_evidence_manifest_sha256": "3810557d2c81f31ddc93137126a398d9a7340c2fac16211f2a583941ab43f643",
+  "schema": "mc2p.d133-published-release-gates.v1",
+  "smoke_authorized": false,
+  "source": {
+    "forward": {
+      "modules": 223,
+      "tests": 2904
+    },
+    "reverse": {
+      "modules": 223,
+      "tests": 2904
+    }
+  },
+  "standalone": {
+    "forward": {
+      "modules": 222,
+      "tests": 2880
+    },
+    "reverse": {
+      "modules": 222,
+      "tests": 2880
+    },
+    "selected_source_files": 3840,
+    "tree_files": 3842,
+    "verify_files": 3841
+  },
+  "status": "PASS"
+}

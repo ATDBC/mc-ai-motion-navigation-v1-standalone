@@ -9,6 +9,7 @@ from mc2p.skills.attack_evidence import (
     AttackAttemptPhase,
     AttackAttemptReportV1,
     AttackEvidenceGrade,
+    TARGET_LEFT_REACH_REJECTION_REASONS,
 )
 
 
@@ -204,9 +205,15 @@ def replay_attack_attempt(
             action_request_sequence_id=request_sequence,
         )
     if status == "operation_rejected":
+        reason = receipt.get("reason") if isinstance(receipt, Mapping) else None
+        outcome = (
+            AttackAttemptOutcome.TARGET_LEFT_REACH
+            if reason in TARGET_LEFT_REACH_REJECTION_REASONS
+            else AttackAttemptOutcome.GATE_REJECTED
+        )
         return AttackAttemptReportV1(
             key, AttackAttemptPhase.TERMINAL,
-            AttackAttemptOutcome.GATE_REJECTED,
+            outcome,
             AttackEvidenceGrade.NONE, intent_id=intent_id,
             action_request_sequence_id=request_sequence,
             receipt_status=status,

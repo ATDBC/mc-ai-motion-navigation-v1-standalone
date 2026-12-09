@@ -1,0 +1,9 @@
+{
+  "schema": "mc2p.invalid-tool-run.v1",
+  "status": "INVALID_TOOL_RUN",
+  "command_module": "tests.test_standalone_export",
+  "error": "ModuleNotFoundError",
+  "cause": "the standalone export test is under tests.motion_nav",
+  "product_conclusion": null,
+  "repair": "rerun tests.motion_nav.test_standalone_export"
+}

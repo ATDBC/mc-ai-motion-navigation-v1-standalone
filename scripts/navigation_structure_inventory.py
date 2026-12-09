@@ -10,23 +10,19 @@ ROOT = Path(__file__).resolve().parents[1]
 # Each target names the actual Python binding used by formal calls. Targets
 # overlap across review clues; path collection wraps each binding only once.
 SPECS = (
-    ("K1.admit-vs-surface", "legacy_adapter", "K1", "route_admission.RouteAdmitter.admit|route_admission.RouteAdmitter.admit_surface",
-     "RouteAdmitter", "legacy WalkGraph candidate and surface candidate are distinct typed protocols"),
     ("K2.local-vs-ground-direct", "duplicate_check", "K2", (
-        'route_admission.RouteAdmitter.admit_local_direct|route_admission.RouteAdmitter.adm'
-        'it_ground_direct'
+        'route_admission.RouteAdmitter.admit_ground_direct'
     ),
-     "RouteAdmitter", "same-support reach and different-support proved corridor have distinct geometric entry contracts"),
+     "RouteAdmitter", "same-support and different-support requests share ground admission; observed-start support is explicit"),
     ("K3.direct-request-classification", "duplicate_check", "K3", (
-        'navigation_session.NavigationSession._can_attempt_ground_direct_request|navigation'
-        '_session.NavigationSession._can_attempt_local_direct_request'
+        'navigation_session.NavigationSession._can_attempt_ground_direct_request'
     ),
      "NavigationSession/GoalRequestLedger", (
-         'five common eligibility facts share request-time owner; SurfaceSearchNeed '
+         'eligibility facts share request-time owner; SurfaceSearchNeed '
          'distinguishes the alternatives'
      )),
     ("K4.connection-vs-surface-edge", "duplicate_check", "K4",
-     "route_admission.RouteAdmitter._connection|route_validation.query_surface_walk_edge",
+     "route_docking.first_support_connection|route_validation.query_surface_walk_edge",
      "RouteAdmitter / surface-edge geometry proof",
      (
          'both sweep then sample support; actual-body-to-first-node connection uses 0.10 '
@@ -58,8 +54,7 @@ SPECS = (
          'construction are separate checks'
      )),
     ("F1.revised-direct-information", "legacy_adapter", "F1-session", (
-        'navigation_session.NavigationSession._activate_ground_direct_route|navigation_sess'
-        'ion.NavigationSession._activate_local_route'
+        'navigation_session.NavigationSession._activate_ground_direct_route'
     ),
      "NavigationSession/InformationAcquisitionState", "candidate information wait must preserve incumbent body ownership during revisions"),
     ("F1.revised-request-reissue", "legacy_adapter", "F1-session", (
@@ -144,7 +139,6 @@ def build_inventory(matrix):
                    "pending:S2_owner_and_mutation_review")
         checks = {
             "dead": ["full motion_nav forward/reverse", "all five S0-R behavior indexes"],
-            "K1": ["tests.motion_nav.test_known_map_planning", "tests.motion_nav.test_b07_step_route"],
             "K2": ["tests.motion_nav.test_d062_direct_walk_validation", "tests.motion_nav.test_d064_ground_direct_handoff", "F1 follow/world-change indexes"],
             "K3": ["test_f1_known_world_following", "follow-10", "world_changes-19"],
             "K4": ["tests.motion_nav.test_d058_runtime_validation", "world_changes-19"],
@@ -168,7 +162,7 @@ def build_inventory(matrix):
             "fact_review": {"facts": evidence, "fact_owner": owner,
                             "lifecycle": "unused old facade" if dead else
                                          "first admission versus changed-world replay" if clue in ("K4", "validation") else
-                                         "direct request classification/admission" if clue in ("K1", "K2", "K3") else
+                                         "direct request classification/admission" if clue in ("K2", "K3") else
                                          "record construction/body candidate selection and release",
                             "conclusion": "no merge/deletion authorized in S0-R"},
             "production_callers": callers,

@@ -7,3 +7,4 @@ class GoalPlanningPolicy(StrEnum):
     PROVED_LOCAL_DIRECT_THEN_BACKGROUND = (
         "proved_local_direct_then_background"
     )
+    FOLLOW_ROUTE_ADVICE = "follow_route_advice"

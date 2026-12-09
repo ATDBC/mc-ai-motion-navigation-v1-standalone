@@ -1,0 +1,9 @@
+{
+  "schema_version": "mc2p.interaction-policies.v1",
+  "categories": {},
+  "rules": [
+    {"task": "follow", "match": {"type": "minecraft:player"}, "strategy": "follow", "params": {}},
+    {"task": "attack", "match": {"default": true}, "strategy": "melee", "params": {}},
+    {"task": "avoid", "match": {"default": true}, "strategy": "evade", "params": {}}
+  ]
+}

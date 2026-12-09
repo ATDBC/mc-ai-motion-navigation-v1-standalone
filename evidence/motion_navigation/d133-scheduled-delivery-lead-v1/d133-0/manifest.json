@@ -1,0 +1,10 @@
+{
+  "files": [
+    {
+      "bytes": 123831,
+      "path": "delivery-lead-report.json",
+      "sha256": "1fe48c92582fb92c860284f4f1fe4204039ad38a2934f9a31d6246ad6c039aba"
+    }
+  ],
+  "schema_version": "mc2p.d133-evidence-manifest.v1"
+}

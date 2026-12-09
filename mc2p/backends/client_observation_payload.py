@@ -54,14 +54,15 @@ def _pairs_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def _object(value: Any, keys: set[str], name: str) -> Mapping[str, Any]:
+def _object(value: Any, keys: set[str], name: str, *,
+            optional: frozenset[str] = frozenset()) -> Mapping[str, Any]:
     if not isinstance(value, dict):
         raise ClientObservationPayloadError(f"{name} must be an object")
     actual = set(value)
-    if actual != keys:
+    if actual != keys and (not optional or not keys <= actual <= keys | optional):
         raise ClientObservationPayloadError(
             f"{name} keys are invalid: missing={sorted(keys - actual)}, "
-            f"extra={sorted(actual - keys)}"
+            f"extra={sorted(actual - keys - optional)}"
         )
     return value
 
@@ -127,9 +128,12 @@ _ITEM_KEYS = {
     "custom_name",
 }
 
+_ITEM_OPTIONAL_KEYS = frozenset({"charged_projectile_count"})
+
 
 def _item_stack(value: Any, name: str) -> ItemStackV2:
-    item = _object(value, _ITEM_KEYS, name)
+    item = _object(value, _ITEM_KEYS, name, optional=_ITEM_OPTIONAL_KEYS)
+    charged_count = _integer(item.get("charged_projectile_count", 0), f"{name}.charged_projectile_count")
     return ItemStackV2(
         empty=_boolean(item["empty"], f"{name}.empty"),
         item_id=_optional_string(item["item_id"], f"{name}.item_id"),
@@ -138,6 +142,7 @@ def _item_stack(value: Any, name: str) -> ItemStackV2:
         max_damage=_integer(item["max_damage"], f"{name}.max_damage"),
         damageable=_boolean(item["damageable"], f"{name}.damageable"),
         custom_name=_optional_string(item["custom_name"], f"{name}.custom_name"),
+        charged_projectile_count=charged_count,
     )
 
 
@@ -459,6 +464,25 @@ def _body_contact(value: Any, index: int) -> BodyContactV2:
     )
 
 
+_ENTITY_USE_AND_SWELL_FIELDS = frozenset({
+    "using_item", "active_hand", "creeper_swell_direction",
+    "creeper_swell_progress", "creeper_charged",
+})
+
+
+def _entity_use_and_swell(item: Mapping[str, Any]) -> dict[str, Any]:
+    direction = item.get("creeper_swell_direction")
+    progress = item.get("creeper_swell_progress")
+    charged = item.get("creeper_charged")
+    return {
+        "using_item": _boolean(item.get("using_item", False), "entity using item"),
+        "active_hand": _optional_string(item.get("active_hand"), "entity active hand"),
+        "creeper_swell_direction": None if direction is None else _integer(direction, "creeper swell direction"),
+        "creeper_swell_progress": None if progress is None else _number(progress, "creeper swell progress"),
+        "creeper_charged": None if charged is None else _boolean(charged, "creeper charged"),
+    }
+
+
 def _visible_entity(value: Any, index: int) -> VisibleEntityV2:
     name = f"perception.visible_entities[{index}]"
     has_hurt_animation = isinstance(value, dict) and "hurt_animation_ticks" in value
@@ -470,6 +494,7 @@ def _visible_entity(value: Any, index: int) -> VisibleEntityV2:
             "bounding_box_size", "pose", "is_on_ground", "equipment",
         } | ({"hurt_animation_ticks"} if has_hurt_animation else set()),
         name,
+        optional=_ENTITY_USE_AND_SWELL_FIELDS,
     )
     equipment: list[tuple[str, VisibleItemV2]] = []
     for equipment_index, raw in enumerate(_array(item["equipment"], f"{name}.equipment")):
@@ -502,6 +527,7 @@ def _visible_entity(value: Any, index: int) -> VisibleEntityV2:
             _integer(item["hurt_animation_ticks"], f"{name}.hurt_animation_ticks")
             if has_hurt_animation else None
         ),
+        **_entity_use_and_swell(item),
     )
 
 

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
+from mc2p.motion_nav.support_surfaces import HorizontalRegion, SupportSurface, SurfaceNodeId
+
 from dataclasses import replace
 from pathlib import Path
 import math
@@ -14,10 +18,10 @@ from mc2p.motion_nav.ground_modes import (
     load_ground_mode_profiles, movement_for_ground_mode, observed_ground_mode,
 )
 from mc2p.motion_nav.known_map_planner import (
-    KnownMapBounds, KnownMapSnapshotBuilder, PlanningRequest, PlanningStatus,
+    KnownMapBounds, KnownMapSnapshotBuilder,
     SnapshotBuildStatus,
     SurfacePlanningRequest, SurfacePlanningStatus, SurfaceWalkEdge,
-    WalkEdge, WalkGraph, WalkNode, astar_plan, astar_surface_plan,
+    SurfaceGraph, SurfaceNode, astar_surface_plan,
     build_surface_graph, seconds_to_planning_ticks,
 )
 from mc2p.motion_nav.planner_worker import PlannerWorker
@@ -51,7 +55,7 @@ class B08GroundModeTests(unittest.TestCase):
     def setUpClass(cls):
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         cls.profiles = load_ground_mode_profiles(
@@ -84,16 +88,10 @@ class B08GroundModeTests(unittest.TestCase):
         walk = self.profiles.require(MovementMode.WALK)
         crawl = self.profiles.require(MovementMode.CRAWL)
 
-        blocked = build_surface_graph(
-            world.view(), bounds, walk.motion, step_profile(),
-            ground_mode_profile=walk,
-        )
+        blocked = build_surface_graph(world.view(), bounds, walk.motion, ActionProfiles({'step': step_profile()}), ground_mode_profile=walk)
         self.assertFalse(any(type(edge) is SurfaceWalkEdge for edge in blocked.edges))
 
-        graph = build_surface_graph(
-            world.view(), bounds, crawl.motion, step_profile(),
-            ground_mode_profile=crawl,
-        )
+        graph = build_surface_graph(world.view(), bounds, crawl.motion, ActionProfiles({'step': step_profile()}), ground_mode_profile=crawl)
         start, goal = graph.nodes[0].node_id, graph.nodes[-1].node_id
         candidate = astar_surface_plan(graph, SurfacePlanningRequest(
             1, "crawl-surface", "goal", 1, graph.world_session, start, goal,
@@ -113,10 +111,7 @@ class B08GroundModeTests(unittest.TestCase):
             (1, 0, 0): BlockGeometry.full_cube("minecraft:grass_block"),
         })
         sprint = self.profiles.require(MovementMode.SPRINT)
-        graph = build_surface_graph(
-            world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True),
-            sprint.motion, step_profile(), ground_mode_profile=sprint,
-        )
+        graph = build_surface_graph(world.view(), KnownMapBounds(0, 1, 1, 1, 0, 0, True), sprint.motion, ActionProfiles({'step': step_profile()}), ground_mode_profile=sprint)
         start, goal = graph.nodes[0].node_id, graph.nodes[-1].node_id
         hungry = astar_surface_plan(graph, SurfacePlanningRequest(
             1, "hungry-sprint", "goal", 1, graph.world_session, start, goal,
@@ -163,10 +158,7 @@ class B08GroundModeTests(unittest.TestCase):
         })
         bounds = KnownMapBounds(0, 1, 1, 1, 0, 0, True)
         sprint = self.profiles.require(MovementMode.SPRINT)
-        graph = build_surface_graph(
-            world.view(), bounds, sprint.motion, step_profile(),
-            ground_mode_profile=sprint,
-        )
+        graph = build_surface_graph(world.view(), bounds, sprint.motion, ActionProfiles({'step': step_profile()}), ground_mode_profile=sprint)
         builder = KnownMapSnapshotBuilder(world.view(), bounds)
         progress = builder.advance(world.view(), 10_000)
         self.assertIs(progress.status, SnapshotBuildStatus.COMPLETE)
@@ -177,10 +169,7 @@ class B08GroundModeTests(unittest.TestCase):
         )
         worker = PlannerWorker()
         try:
-            worker.submit_surface_snapshot(
-                progress.snapshot, sprint.motion, step_profile(), request,
-                ground_mode_profile=sprint,
-            )
+            worker.submit_surface_snapshot(progress.snapshot, sprint.motion, ActionProfiles({'step': step_profile()}), request, ground_mode_profile=sprint)
             candidate = None
             deadline = time.perf_counter() + 3.0
             while candidate is None and time.perf_counter() < deadline:
@@ -268,6 +257,25 @@ class B08GroundModeTests(unittest.TestCase):
         self.assertTrue(moving.movement.sprint)
         self.assertEqual(moving.reason, "tracking_fixed_route")
 
+    def test_active_sprint_segment_switches_to_walk_on_observed_item_use(self):
+        sprint = self.profiles.require(MovementMode.SPRINT)
+        walk = self.profiles.require(MovementMode.WALK)
+        fixture = FlatFixture()
+        start = fixture.frame(0, PlanarBodyState(.5, .5, 0., 0., 0.))
+        controller = FixedRouteController(sprint.motion, mode_profile=sprint,
+                                          fallback_mode_profile=walk)
+        controller.start(self.route(), start)
+        self.assertTrue(controller.decide(start).movement.sprint)
+
+        raised = fixture.frame(1, PlanarBodyState(.5, .55, 0., .5, 0.))
+        raised = replace(raised, body=replace(raised.body, is_sprinting=True, is_using_item=True,
+                                              active_hand="off_hand"))
+        decision = controller.decide(raised)
+        self.assertIs(decision.state, FixedRouteState.RUNNING)
+        self.assertIs(controller.mode_profile, walk)
+        self.assertFalse(decision.movement.sprint)
+        self.assertGreater(decision.movement.forward, 0)
+
     def test_known_full_floor_does_not_require_hidden_lower_owner_cells(self):
         """A complete floor is sufficient evidence even when its substrate is unseen."""
         sprint = self.profiles.require(MovementMode.SPRINT)
@@ -297,6 +305,8 @@ class B08GroundModeTests(unittest.TestCase):
         for sequence in range(sprint.confirmation_ticks + 1):
             frame = fixture.frame(sequence, PlanarBodyState(.5, .5, 0, 0, 0))
             result = controller.decide(frame)
+            controller.register_submission(0, control_sequence=sequence,
+                requested_movement_tick=sequence)
         self.assertIs(result.state, FixedRouteState.UNSUPPORTED)
         self.assertEqual(result.reason, "ground_mode_confirmation_timeout")
 
@@ -393,11 +403,17 @@ class B08GroundModeTests(unittest.TestCase):
 
     def test_sprint_resource_cost_cannot_discard_a_viable_walk_prefix(self):
         start, sprint_node, walk_node, merge, goal = (
-            (0, 1, 0), (1, 1, 0), (0, 1, 1), (1, 1, 1), (2, 1, 1),
+            SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(1, 0, 1, 0),
+            SurfaceNodeId(0, 1, 1, 0), SurfaceNodeId(1, 1, 1, 0), SurfaceNodeId(2, 1, 1, 0),
         )
 
         def node(value):
-            return WalkNode(value, (value[0] + .5, float(value[1]), value[2] + .5), ())
+            return SurfaceNode(SupportSurface(
+                value, (value.column_x + .5, float(value.vertical_band), value.column_z + .5),
+                HorizontalRegion(float(value.column_x), float(value.column_z),
+                                 float(value.column_x + 1), float(value.column_z + 1)),
+                1.0, ("minecraft:stone",), (),
+            ))
 
         def edge_transition(name, mode, duration, food):
             pose = "standing"
@@ -408,32 +424,32 @@ class B08GroundModeTests(unittest.TestCase):
                 CancellationMode.GROUND_STOP, CancellationMode.GROUND_STOP,
             )
 
-        graph = WalkGraph(
+        graph = SurfaceGraph(
             "b08-resource", 1, KnownMapBounds(0, 2, 1, 1, 0, 1, True),
             tuple(node(value) for value in sorted((start, sprint_node, walk_node, merge, goal))),
             tuple(sorted((
-                WalkEdge(start, sprint_node, .5, (), edge_transition(
+                SurfaceWalkEdge(start, sprint_node, .5, (), edge_transition(
                     "sprint-fast-a", MovementMode.SPRINT, .5, -8)),
-                WalkEdge(sprint_node, merge, .5, (), edge_transition(
+                SurfaceWalkEdge(sprint_node, merge, .5, (), edge_transition(
                     "sprint-fast-b", MovementMode.SPRINT, .5, 0)),
-                WalkEdge(start, walk_node, 1.5, (), edge_transition(
+                SurfaceWalkEdge(start, walk_node, 1.5, (), edge_transition(
                     "walk-safe-a", MovementMode.WALK, 1.5, -1)),
-                WalkEdge(walk_node, merge, 1.5, (), edge_transition(
+                SurfaceWalkEdge(walk_node, merge, 1.5, (), edge_transition(
                     "walk-safe-b", MovementMode.WALK, 1.5, 0)),
-                WalkEdge(merge, goal, 1.0, (), edge_transition(
+                SurfaceWalkEdge(merge, goal, 1.0, (), edge_transition(
                     "sprint-required-finish", MovementMode.SPRINT, 1.0, -2)),
             ), key=lambda edge: (edge.start, edge.end))),
             False,
         )
-        request = PlanningRequest(
+        request = SurfacePlanningRequest(
             1, "b08-resource", "goal", 1, graph.world_session,
             start, goal, initial_resources=ResourceState((("food", 9.0),)),
             minimum_resources=ResourceState((("food", 0.0),)),
         )
 
-        result = astar_plan(graph, request)
+        result = astar_surface_plan(graph, request)
 
-        self.assertIs(result.status, PlanningStatus.COMPLETE)
+        self.assertIs(result.status, SurfacePlanningStatus.COMPLETE)
         self.assertEqual(tuple(item.node_id for item in result.path),
                          (start, walk_node, merge, goal))
 
@@ -487,17 +503,13 @@ class B08GroundModeTests(unittest.TestCase):
     def executor(self) -> ActionRouteExecutor:
         environment = load_frozen_environment(CONFIG / "environment-v1.json")
         catalog = BlockMotionCatalog.load(
-            CONFIG / "block-motion-traits-v1.json",
+            CONFIG / "block-motion-facts-1_21.json",
             CONFIG / "vanilla-block-registry-1_21.json",
         )
         jump = load_jump_up_profile(
             CONFIG / "jump-up-b06-v1.json", environment=environment, catalog=catalog,
         )
-        return ActionRouteExecutor(
-            self.profiles.require(MovementMode.WALK).motion,
-            jump,
-            ground_modes=self.profiles,
-        )
+        return ActionRouteExecutor(self.profiles.require(MovementMode.WALK).motion, ActionProfiles({'jump_up': jump}), ground_modes=self.profiles)
 
     def test_action_route_selects_the_segment_mode_profile(self):
         fixture = FlatFixture()
@@ -564,7 +576,7 @@ class B08GroundModeTests(unittest.TestCase):
             ((0, 1, -2), (0, 1, 0)), (),
             self.transition(MovementMode.SPRINT),
         )
-        profile = self.executor().jump_profile
+        profile = self.executor().action_profiles['jump_up']
         jump = JumpUpSegment(
             JumpUpEdge(
                 (0, 1, 0), (0, 2, 1), profile.profile_id,
@@ -578,11 +590,11 @@ class B08GroundModeTests(unittest.TestCase):
         executor.start(route, initial)
 
         fast_body = replace(
-            fixture.frame(1, PlanarBodyState(.5, .5, 0, 1.0, 0)).body,
+            fixture.frame(1, PlanarBodyState(.5, .5, 0, 4.0, 0)).body,
             is_sprinting=True,
         )
         braking = executor.decide(replace(
-            fixture.frame(1, PlanarBodyState(.5, .5, 0, 1.0, 0)),
+            fixture.frame(1, PlanarBodyState(.5, .5, 0, 4.0, 0)),
             body=fast_body,
         ))
         self.assertEqual(braking.action_index, 0)
@@ -597,6 +609,38 @@ class B08GroundModeTests(unittest.TestCase):
             fixture.frame(2, PlanarBodyState(.5, .5, 0, .05, 0)),
             body=slow_body,
         ))
+        self.assertEqual(handoff.action_index, 1)
+        self.assertTrue(handoff.requires_verified_motion)
+
+        from mc2p.motion_nav.motion_coordination import prepare_planned_air_transition
+        from mc2p.motion_nav.motion_solver import SolveStatus, solve_air_transition
+        from mc2p.motion_nav.online_motion import InputApplicationLedger
+        from mc2p.motion_nav.physics_adapter import PhysicsWorldView
+        from mc2p.motion_nav.physics_types import JAVA_1_21_RULESET
+        from mc2p.motion_nav.route_admission import ActiveRoute, ExecutableCorridor
+        from tests.motion_nav.test_air_transition_solver import AirTransitionSolverTests, fixture as air_fixture
+
+        helper = AirTransitionSolverTests()
+        helper.setUpClass()
+        kind = 'jump_up'
+        anchor, _, _ = air_fixture(kind, speed=.05)
+        state = replace(anchor.physics_state, session=fixture.session, position=(.5, 1.0, .5))
+        anchor = replace(anchor, session=fixture.session, observation_sequence_id=2, physics_state=state)
+        world = PhysicsWorldView(fixture.world.view(), JAVA_1_21_RULESET)
+        start_id, end_id = SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 1, 2, 0)
+        active = ActiveRoute(route.route_id, 1, 'sprint-request', 'jump-goal', 1,
+            fixture.session.value, None, 3.0, 0.0, (),
+            ExecutableCorridor((start_id, end_id), (), 1.0, end_id), route,
+            planning_generation=1)
+        solved = solve_air_transition(anchor, world, helper.request(kind, (.3, .7, 1.3, 1.7, 2.0)))
+        self.assertIs(solved.status, SolveStatus.SOLVED)
+        prepared = prepare_planned_air_transition(active, 1, anchor, world,
+            candidate_revision=1, intended_start_tick=11,
+            precomputed=solved, policies=helper.policies)
+        executor.install_verified_motion(prepared.candidate)
+        slow_frame = replace(fixture.frame(2, PlanarBodyState(.5, .5, 0, .05, 0)), body=slow_body)
+        handoff = executor.decide(slow_frame, state_anchor=anchor,
+            input_ledger=InputApplicationLedger(max_records=64))
         self.assertEqual(handoff.action_index, 1)
         self.assertTrue(handoff.movement.jump)
 

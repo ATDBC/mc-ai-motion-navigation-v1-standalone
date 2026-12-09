@@ -76,6 +76,23 @@ class StandaloneJavaGateTests(unittest.TestCase):
             )
             self.assertIn("CLIENT_DAMAGE_EVENT_BUFFER_OK", executed.stdout)
 
+    def test_self_block_event_buffer_keeps_packet_identity_and_movement_tick(self):
+        tools = discover_java_tools()
+        source = ROOT / "mc2p/backends/runtime_overlays/mc121_observation/ClientSelfBlockEventBuffer.java"
+        harness = ROOT / "tests/java/ClientSelfBlockEventBufferTest.java"
+        with TemporaryDirectory(prefix="mc2p-standalone-block-") as directory:
+            compiled = subprocess.run(
+                [str(tools.javac), "-encoding", "UTF-8", "-d", directory, str(source), str(harness)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            executed = subprocess.run(
+                [str(tools.java), "-cp", directory, "com.mc2p.observation.ClientSelfBlockEventBufferTest"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(executed.returncode, 0, executed.stdout + executed.stderr)
+            self.assertIn("CLIENT_SELF_BLOCK_EVENT_BUFFER_OK", executed.stdout)
+
     def test_behavior_input_compiles_and_runs_with_minimal_minecraft_stub(self):
         tools = discover_java_tools()
         source_root = ROOT / "mc2p/backends/runtime_overlays/mc121_actions"

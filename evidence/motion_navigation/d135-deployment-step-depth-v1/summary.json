@@ -1,0 +1,48 @@
+{
+  "base_commit": "3e30dd59c2f5e2bff52c47d3daab526bbb00d49f",
+  "change": {
+    "file": "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/DeploymentStepV3.java",
+    "new_max_depth": 6,
+    "old_max_depth": 5
+  },
+  "depth7_mutation": "PASS: MAX_DEPTH=7 makes the Java test fail before a later decoder can substitute for the outer nesting boundary",
+  "fabric_run": false,
+  "full_release_gates_run": true,
+  "historical_d134_smoke_rewritten": false,
+  "matrix_run": false,
+  "negative": {
+    "depth": 7,
+    "expected": "deployment step nesting"
+  },
+  "positive": {
+    "action_schema": "mc2p.client_action.v3",
+    "commands": 26,
+    "deepest_legal_path": "$.action.scheduled_movement_stream.commands[0].movement.forward",
+    "depth": 6,
+    "outer_schema": "mc2p.client_step.v3"
+  },
+  "release_gates": {
+    "environment_tool_repairs": 2,
+    "java": "source and standalone 14/14; overlay PASS in both trees",
+    "next_gate": "independent_read_only_review",
+    "production_logic_failures": 0,
+    "source": "forward/reverse 228 modules, 2937 tests each",
+    "standalone": "forward/reverse 227 modules, 2913 tests each"
+  },
+  "schema": "mc2p.d135-deployment-step-depth.v1",
+  "standalone_export_checks": {
+    "final": "3959 files; verify PASS",
+    "java_export_gap_repaired": "tests/test_java_observation_request_v3_protocol.py is now required and exported"
+  },
+  "status": "RELEASE_GATES_PASS_AWAITING_INDEPENDENT_REVIEW",
+  "targeted_checks": "19/19",
+  "unchanged_boundaries": [
+    "16384 byte step limit",
+    "1..40 commands",
+    "schema and exact field sets",
+    "duplicate-key rejection",
+    "strict UTF-8",
+    "non-finite number rejection",
+    "numeric ranges"
+  ]
+}

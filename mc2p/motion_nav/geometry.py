@@ -1,13 +1,16 @@
 """Shared support and continuous swept-AABB queries over three-state knowledge."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 import math
 
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.world_model import (
-    Aabb, BlockPos, COLLISION_OWNER_BELOW_REACH_CELLS, CellKnowledge,
+    Aabb, BlockGeometry, BlockPos, COLLISION_OWNER_BELOW_REACH_CELLS, CellKnowledge,
+    MAX_BLOCK_COLLISION_Y,
     WorldQueryCache, WorldView,
 )
 
@@ -40,10 +43,14 @@ class SupportResult:
     support_materials: tuple[str, ...] = ()
 
 
-def unknown_shape_owner_is_fully_covered(
+def shape_owner_is_fully_covered(
         world: WorldView, position: BlockPos, *,
         query_cache: WorldQueryCache | None = None) -> bool:
-    """Whether known collision above prevents a hidden owner reaching higher."""
+    """Whether known collision above contains the owner's entire upper reach.
+
+    Use for lower owners outside the directly queried cells. The covering cell
+    is a dependency of the proof.
+    """
     if type(world) is not WorldView:
         raise ContractViolation("shape-owner coverage requires a world view")
     if (type(position) is not tuple or len(position) != 3
@@ -53,64 +60,66 @@ def unknown_shape_owner_is_fully_covered(
             type(query_cache) is not WorldQueryCache
             or query_cache.world is not world):
         raise ContractViolation("shape-owner query cache belongs to another world view")
-    fact = world.cell(position) if query_cache is None else query_cache.cell(position)
-    if fact.knowledge is not CellKnowledge.UNKNOWN:
-        return False
     above = (position[0], position[1] + 1, position[2])
-    cover = world.cell(above) if query_cache is None else query_cache.cell(above)
+    cell = world.cell if query_cache is None else query_cache.cell
+    return _cover_contains_owner_reach(cell(above))
+
+
+def _cover_contains_owner_reach(cover) -> bool:
     if (cover.knowledge is not CellKnowledge.BLOCK
             or cover.block is None or cover.block.fluid
             or cover.block.collision_kind == "unsupported"):
         return False
     if cover.block.collision_kind == "full_cube":
         return True
-    # The locked 1.21 geometry contract lets a shape owned by ``position``
-    # reach into the cell above, but not beyond that cell's top.  A known box
-    # that spans the whole horizontal cell and reaches that top therefore
-    # fixes the highest possible collision surface.  A top slab qualifies;
-    # a bottom slab does not.
-    return any(
+    reach = MAX_BLOCK_COLLISION_Y - 1.0
+    boxes = cover.block.boxes
+    if any(
         box.min_x <= _EPSILON and box.max_x >= 1.0 - _EPSILON
         and box.min_z <= _EPSILON and box.max_z >= 1.0 - _EPSILON
-        and box.max_y >= 1.0 - _EPSILON
-        for box in cover.block.boxes
-    )
-
-
-def shape_owner_is_shadowed_by_full_cube(
-        world: WorldView, position: BlockPos, *,
-        query_cache: WorldQueryCache | None = None) -> bool:
-    """Whether the cell above geometrically subsumes an owner's upper reach.
-
-    This does not read ``position``.  It is valid only when the caller has
-    already established that ``position`` is a broad lower-owner candidate,
-    rather than a cell directly occupied by the queried sweep or support box.
-    """
-    if type(world) is not WorldView:
-        raise ContractViolation("shape-owner shadow requires a world view")
-    if (type(position) is not tuple or len(position) != 3
-            or any(type(value) is not int for value in position)):
-        raise ContractViolation("shape-owner shadow requires an integer cell")
-    if query_cache is not None and (
-            type(query_cache) is not WorldQueryCache
-            or query_cache.world is not world):
-        raise ContractViolation("shape-owner query cache belongs to another world view")
-    above = (position[0], position[1] + 1, position[2])
-    cover = world.cell(above) if query_cache is None else query_cache.cell(above)
-    return bool(
-        cover.knowledge is CellKnowledge.BLOCK
-        and cover.block is not None
-        and not cover.block.fluid
-        and cover.block.collision_kind == "full_cube"
-    )
+        and box.min_y <= _EPSILON and box.max_y >= reach - _EPSILON
+        for box in boxes
+    ):
+        return True
+    if len(boxes) < 2:
+        return False
+    cuts = sorted({0.0, reach} | {
+        face for box in boxes for face in (box.min_y, box.max_y)
+        if 0.0 < face < reach
+    })
+    # The XZ coverage stays constant between successive horizontal faces.
+    for bottom, top in zip(cuts, cuts[1:]):
+        middle = (bottom + top) / 2.0
+        rectangles = [
+            (box.min_x, box.min_z, box.max_x, box.max_z)
+            for box in boxes if box.min_y <= middle <= box.max_y
+        ]
+        if _rectangle_union_area(rectangles) < 1.0 - _EPSILON:
+            return False
+    return True
 
 
 def _axis_cells(minimum: float, maximum: float) -> range:
     return range(math.floor(minimum + _EPSILON), math.floor(maximum - _EPSILON) + 1)
 
 
+def _swept_axis_cells(low: float, high: float, delta: float) -> range:
+    end_low, end_high = low + delta, high + delta
+    if not (math.isfinite(end_low) and math.isfinite(end_high)):
+        raise ContractViolation("AABB coordinate must be finite")
+    if end_low >= end_high:
+        raise ContractViolation("AABB must have positive volume")
+    return _axis_cells(min(low, end_low), max(high, end_high))
+
+
 def _possible_owner_cells(cells: tuple[BlockPos, ...]) -> tuple[BlockPos, ...]:
     """Include lower owners whose bounded shape may enter queried cells."""
+    if len(cells) <= 32:
+        return _small_owner_cells(cells)
+    return _expand_owner_cells(cells)
+
+
+def _expand_owner_cells(cells: tuple[BlockPos, ...]) -> tuple[BlockPos, ...]:
     reach = COLLISION_OWNER_BELOW_REACH_CELLS
     return tuple(sorted({
         (x, y - dy, z)
@@ -119,19 +128,34 @@ def _possible_owner_cells(cells: tuple[BlockPos, ...]) -> tuple[BlockPos, ...]:
     }))
 
 
+_small_owner_cells = lru_cache(maxsize=256)(_expand_owner_cells)
+
+
+def support_owner_can_reach_height(owner_y: int, minimum_height: float) -> bool:
+    """Whether a bounded collision owner's top can reach a support height."""
+    return owner_y + MAX_BLOCK_COLLISION_Y >= minimum_height - _EPSILON
+
+
 def occupied_cells_for_sweep(body: Aabb, delta: tuple[float, float, float]) -> tuple[BlockPos, ...]:
     if type(body) is not Aabb or type(delta) is not tuple or len(delta) != 3:
         raise ContractViolation("sweep requires an AABB and a three-axis displacement")
     if any(type(value) not in (int, float) or not math.isfinite(float(value)) for value in delta):
         raise ContractViolation("sweep displacement must be finite")
     dx, dy, dz = delta
-    end = body.moved(dx, dy, dz)
-    broad = Aabb(min(body.min_x, end.min_x), min(body.min_y, end.min_y), min(body.min_z, end.min_z),
-                 max(body.max_x, end.max_x), max(body.max_y, end.max_y), max(body.max_z, end.max_z))
-    occupied = tuple((x, y, z) for x in _axis_cells(broad.min_x, broad.max_x)
-                     for y in _axis_cells(broad.min_y, broad.max_y)
-                     for z in _axis_cells(broad.min_z, broad.max_z))
-    return occupied
+    if dx == dy == dz == 0.0:
+        xs = _axis_cells(body.min_x, body.max_x)
+        ys = _axis_cells(body.min_y, body.max_y)
+        zs = _axis_cells(body.min_z, body.max_z)
+    else:
+        try:
+            xs = _swept_axis_cells(body.min_x, body.max_x, dx)
+            ys = _swept_axis_cells(body.min_y, body.max_y, dy)
+            zs = _swept_axis_cells(body.min_z, body.max_z, dz)
+        except (ContractViolation, OverflowError):
+            # Preserve AABB validation order when multiple axes are invalid.
+            body.moved(dx, dy, dz)
+            raise
+    return tuple((x, y, z) for x in xs for y in ys for z in zs)
 
 
 def required_cells_for_sweep(body: Aabb, delta: tuple[float, float, float]) -> tuple[BlockPos, ...]:
@@ -196,22 +220,27 @@ def sweep(
             type(query_cache) is not WorldQueryCache
             or query_cache.world is not world):
         raise ContractViolation("sweep query cache belongs to another world view")
-    direct_cells = set(occupied_cells_for_sweep(body, delta))
-    cells = required_cells_for_sweep(body, delta)
+    occupied = occupied_cells_for_sweep(body, delta)
+    direct_cells = set(occupied)
+    cells = _possible_owner_cells(occupied)
     dependencies = set()
     missing = []
     unsupported = False
     first: float | None = None
+    cell = world.cell if query_cache is None else query_cache.cell
     for position in cells:
-        if (position not in direct_cells
-                and shape_owner_is_shadowed_by_full_cube(
-                    world, position, query_cache=query_cache)):
-            dependencies.add((position[0], position[1] + 1, position[2]))
-            continue
+        if position not in direct_cells:
+            above = (position[0], position[1] + 1, position[2])
+            if _cover_contains_owner_reach(cell(above)):
+                dependencies.add(above)
+                continue
         dependencies.add(position)
-        fact = world.cell(position) if query_cache is None else query_cache.cell(position)
+        fact = cell(position)
         if fact.knowledge is CellKnowledge.UNKNOWN:
-            missing.append(position)
+            x, y, z = position
+            envelope = Aabb(x, y, z, x + 1, y + MAX_BLOCK_COLLISION_Y, z + 1)
+            if _sweep_fraction(body, delta, envelope) is not None:
+                missing.append(position)
             continue
         if fact.knowledge is CellKnowledge.AIR:
             continue
@@ -258,12 +287,30 @@ def _rectangle_union_area(rectangles: list[tuple[float, float, float, float]]) -
     return area
 
 
+def _covers_support_band(position, lower, upper, cell, allows_support) -> bool:
+    cover = cell(position)
+    if (cover.knowledge is not CellKnowledge.BLOCK or cover.block.fluid
+            or cover.block.collision_kind == "unsupported"
+            or allows_support is not None and not allows_support(cover.block)):
+        return False
+    # A full-width tread through the lower owner's maximum reach both
+    # hides that owner's shapes and supplies the same projected support.
+    reach = MAX_BLOCK_COLLISION_Y - 1.0
+    return any(box.min_x <= _EPSILON and box.min_z <= _EPSILON
+               and box.max_x >= 1.0 - _EPSILON and box.max_z >= 1.0 - _EPSILON
+               and box.min_y <= _EPSILON and box.max_y >= reach - _EPSILON
+               and lower <= position[1] + box.max_y <= upper
+               for box in cover.block.world_boxes((0, 0, 0)))
+
+
 def query_support(
     body: Aabb,
     world: WorldView,
     *,
     vertical_tolerance: float = 0.05,
     query_cache: WorldQueryCache | None = None,
+    allows_support: Callable[[BlockGeometry], bool] | None = None,
+    support_height_range: tuple[float, float] | None = None,
 ) -> SupportResult:
     if type(body) is not Aabb or type(world) is not WorldView:
         raise ContractViolation("support query requires an AABB and world view")
@@ -274,31 +321,42 @@ def query_support(
             type(query_cache) is not WorldQueryCache
             or query_cache.world is not world):
         raise ContractViolation("support query cache belongs to another world view")
-    support_levels = sorted({
-        math.floor(body.min_y - _EPSILON),
-        math.floor(body.min_y - vertical_tolerance - _EPSILON),
-    })
+    if support_height_range is None:
+        lower, upper = body.min_y - vertical_tolerance, body.min_y + vertical_tolerance
+        feet_level = math.floor(body.min_y - _EPSILON)
+        lower_level = math.floor(lower - _EPSILON)
+        support_levels = (lower_level,) if lower_level == feet_level else (lower_level, feet_level)
+    else:
+        lower, upper = support_height_range
+        if not (math.isfinite(lower) and math.isfinite(upper) and lower <= upper):
+            raise ContractViolation("support height range must be finite and ordered")
+        support_levels = range(math.floor(lower - _EPSILON), math.floor(upper - _EPSILON) + 1)
+    zs = _axis_cells(body.min_z, body.max_z)
     contact_cells = tuple(
         (x, support_y, z)
         for x in _axis_cells(body.min_x, body.max_x)
         for support_y in support_levels
-        for z in _axis_cells(body.min_z, body.max_z)
+        for z in zs
     )
-    cells = _possible_owner_cells(contact_cells)
+    cells = tuple(position for position in _possible_owner_cells(contact_cells)
+                  if support_owner_can_reach_height(position[1], lower))
     direct_cells = set(contact_cells)
     dependencies = set()
     missing = []
     unsupported = False
     rectangles: list[tuple[float, float, float, float]] = []
     materials: set[str] = set()
+    cell = world.cell if query_cache is None else query_cache.cell
     for position in cells:
+        above = (position[0], position[1] + 1, position[2])
         if (position not in direct_cells
-                and shape_owner_is_shadowed_by_full_cube(
-                    world, position, query_cache=query_cache)):
-            dependencies.add((position[0], position[1] + 1, position[2]))
+                and _cover_contains_owner_reach(cell(above))
+                or support_height_range is not None and above in direct_cells
+                and _covers_support_band(above, lower, upper, cell, allows_support)):
+            dependencies.add(above)
             continue
         dependencies.add(position)
-        fact = world.cell(position) if query_cache is None else query_cache.cell(position)
+        fact = cell(position)
         if fact.knowledge is CellKnowledge.UNKNOWN:
             missing.append(position)
             continue
@@ -311,11 +369,15 @@ def query_support(
         boxes = (fact.block.world_boxes(position) if query_cache is None
                  else query_cache.collision_boxes(position))
         for box in boxes:
-            if abs(box.max_y - body.min_y) > vertical_tolerance:
+            if (abs(box.max_y - body.min_y) > vertical_tolerance if support_height_range is None
+                    else not lower <= box.max_y <= upper):
                 continue
             left, right = max(body.min_x, box.min_x), min(body.max_x, box.max_x)
             bottom, top = max(body.min_z, box.min_z), min(body.max_z, box.max_z)
             if left < right - _EPSILON and bottom < top - _EPSILON:
+                if allows_support is not None and not allows_support(fact.block):
+                    unsupported = True
+                    break
                 rectangles.append((left, bottom, right, top))
                 materials.add(fact.block.material_key)
     area = _rectangle_union_area(rectangles)

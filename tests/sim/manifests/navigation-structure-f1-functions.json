@@ -153,12 +153,6 @@
       "review": "see candidate owner/fact/lifecycle review"
     },
     {
-      "target": "navigation_session.NavigationSession._can_attempt_local_direct_request",
-      "change": "added",
-      "status": "inventory_candidate",
-      "review": "see candidate owner/fact/lifecycle review"
-    },
-    {
       "target": "navigation_session.NavigationSession._ordinary_walk_can_continue_during_direct",
       "change": "added",
       "status": "pending:S2_owner_and_mutation_review",
@@ -167,12 +161,6 @@
     {
       "target": "navigation_session.NavigationSession._activate_ground_direct_route",
       "change": "added",
-      "status": "inventory_candidate",
-      "review": "see candidate owner/fact/lifecycle review"
-    },
-    {
-      "target": "navigation_session.NavigationSession._activate_local_route",
-      "change": "changed",
       "status": "inventory_candidate",
       "review": "see candidate owner/fact/lifecycle review"
     },

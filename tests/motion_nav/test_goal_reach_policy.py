@@ -7,7 +7,8 @@ import unittest
 from mc2p.contracts.behavior import BehaviorProfileV0
 from mc2p.contracts.common import ContractViolation
 from mc2p.motion_nav.goal_observation import ObservedGoalStatus
-from mc2p.motion_nav.known_map_planner import PlanningRequest
+from mc2p.motion_nav.known_map_planner import SurfacePlanningRequest
+from mc2p.motion_nav.support_surfaces import SurfaceNodeId
 from mc2p.motion_nav.navigation_owners import GoalRequestLedger
 from mc2p.motion_nav.navigation_lifecycle import (
     NavigationSessionState, NavigationTransitionAction,
@@ -348,7 +349,8 @@ class GoalReachPolicyFormalTests(unittest.TestCase):
 
     def test_task_reach_policy_cannot_change_on_revision(self):
         keep = policy("KEEP_ACTIVE_ON_REACH")
-        request = PlanningRequest(1, "r1", "goal", 1, "world", (0, 1, 0), (0, 1, 1),
+        request = SurfacePlanningRequest(1, "r1", "goal", 1, "world",
+                                  SurfaceNodeId(0, 0, 1, 0), SurfaceNodeId(0, 1, 1, 0),
                                   reach_policy=keep)
         owner = GoalRequestLedger()
         owner.accept(request)

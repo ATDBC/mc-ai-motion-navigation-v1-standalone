@@ -1,0 +1,16 @@
+{
+  "file_count": 2,
+  "files": [
+    {
+      "bytes": 297,
+      "path": "classification.json",
+      "sha256": "33153f058f1a5a48ba7a7fef5d4f9317cca685e1334e855ac558ef4f14fac7c8"
+    },
+    {
+      "bytes": 384,
+      "path": "launch.txt",
+      "sha256": "f859ad5a8d4afd9fb90b827cf2c3b50eeb0a9cf4c2a896033d9adbc355a4fe63"
+    }
+  ],
+  "schema": "mc2p.d133-invalid-pretrial-manifest.v1"
+}

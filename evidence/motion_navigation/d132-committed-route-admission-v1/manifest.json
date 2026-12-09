@@ -1,0 +1,36 @@
+{
+  "entries": [
+    {
+      "bytes": 215,
+      "path": "README.md",
+      "sha256": "c283d0b7041c9ac533314c81e1125b2515f8a474e9cba9b361770488e0e295be"
+    },
+    {
+      "bytes": 26021,
+      "path": "broader-adjacent.txt",
+      "sha256": "195b64dd84e69dd2ea9dbe2ab64133811d3ab352b9b1d9ae440124db4efd0d77"
+    },
+    {
+      "bytes": 986,
+      "path": "component-summary.json",
+      "sha256": "637a9c0331c1db9c1598ea0c5e5276eaeb939058b7399457c59fc656b551b6f1"
+    },
+    {
+      "bytes": 1983,
+      "path": "harness-semantic-hashes.json",
+      "sha256": "f25c66200dccfeff21e232b491e4a8dd6babbc6657d88245529acd02587d5228"
+    },
+    {
+      "bytes": 662,
+      "path": "production-semantic-hashes.json",
+      "sha256": "96515947ec504ed32095ac77e9965d4322e644835a0b78d57960579018e628fa"
+    },
+    {
+      "bytes": 23498,
+      "path": "targeted-and-adjacent.txt",
+      "sha256": "babfa1d42fc949754019a5fac6a077aa090956ba4c57b21775ed72f33dfe4170"
+    }
+  ],
+  "file_count": 6,
+  "schema": "mc2p.d132-component-manifest.v1"
+}

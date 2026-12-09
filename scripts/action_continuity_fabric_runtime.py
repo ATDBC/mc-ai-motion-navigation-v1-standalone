@@ -6,6 +6,8 @@ No fixture geometry or TEST_ORACLE memory is supplied to the navigation session.
 """
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -22,7 +24,7 @@ from mc2p.motion_nav.world_model import Aabb
 from mc2p.motion_nav.motion_risk import TaskDamageBudget
 from mc2p.motion_nav.motion_worker import MotionSolverWorker
 from mc2p.motion_nav.planner_worker import PlannerWorker
-from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState
+from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver, RuntimeNavigationDriverState, remote_rejection_can_continue
 from scripts.control_probe_core import write_json_atomic
 from scripts.r25_planning_information_runtime import _task
 
@@ -398,7 +400,8 @@ def run_action_continuity_runtime(runtime, backend, episode, directory, deadline
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
                     if len(rows) % 20 == 0:
                         stream.flush()
-                    if result.report.failure is not None or unowned or outside:
+                    if ((result.report.failure is not None
+                            and not remote_rejection_can_continue(runtime, result)) or unowned or outside):
                         raise RuntimeError(row["runtime_failure"] or "input ownership/window violation")
 
                 for _ in range(300):

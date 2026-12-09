@@ -1,0 +1,7 @@
+{
+  "files": {
+    "mc2p/motion_nav/motion_solver.py": "7f6384f8afc6f8d59673ba5e0269f8ecdaf2cbb51f92b4645d422dee396a81e8",
+    "mc2p/motion_nav/route_admission.py": "66bdb643cc7365460d8964daa6adc01d8664d49b72d817cadca44ef621f3784b"
+  },
+  "schema_version": "mc2p.production-semantic-hashes.v1"
+}

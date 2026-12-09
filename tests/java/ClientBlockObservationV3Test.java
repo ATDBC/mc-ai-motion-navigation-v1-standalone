@@ -78,6 +78,25 @@ public class ClientBlockObservationV3Test {
         invokeSurfaceValidation(validateSurface,List.of(emptyCandidate),
             new ClientBlockObservationV3.SurfaceFrame(
                 List.of(),List.of(emptyCandidate),List.of(visualResult)));
+        invokeSurfaceValidation(validateSurface,List.of(),
+            new ClientBlockObservationV3.SurfaceFrame(
+                List.of(),List.of(),List.of(),true,List.of(emptyCandidate)));
+        rejected(() -> invokeSurfaceValidation(validateSurface,List.of(emptyCandidate),
+            new ClientBlockObservationV3.SurfaceFrame(
+                List.of(),List.of(emptyCandidate),List.of(visualResult),true,List.of(emptyCandidate))));
+        rejected(() -> invokeSurfaceValidation(validateSurface,List.of(),
+            new ClientBlockObservationV3.SurfaceFrame(
+                List.of(emptyCandidate),List.of(),List.of(),true,List.of(emptyCandidate))));
+        rejected(() -> invokeSurfaceValidation(validateSurface,List.of(),
+            new ClientBlockObservationV3.SurfaceFrame(
+                List.of(),List.of(),List.of(),true,List.of(emptyCandidate,emptyCandidate))));
+        rejected(() -> new ClientBlockObservationV3.SurfaceFrame(
+                List.of(),List.of(),List.of(),false,List.of(emptyCandidate)));
+        var compact=ClientBlockObservationV3.encodeVisibleAirCells(new BlockPos(1,63,-2),
+                List.of(new BlockPos(5,65,4),new BlockPos(-2,64,-3),new BlockPos(5,65,4)));
+        require(compact.getAsJsonArray("origin").toString().equals("[1,63,-2]")
+                &&compact.getAsJsonArray("offsets").toString().equals("[[-3,1,-1],[4,2,6]]"),
+                "compact coordinates lost origin, order or deduplication");
         rejected(() -> invokeSurfaceValidation(validateSurface,List.of(visibleCandidate),
             new ClientBlockObservationV3.SurfaceFrame(
                 List.of(visibleCandidate),List.of(visibleCandidate),List.of(
@@ -214,9 +233,10 @@ public class ClientBlockObservationV3Test {
         require(ClientBlockObservationV3.targeting(interaction,null,Vec3d.ZERO,index,100).get("status").getAsString().equals("missing"), "missing target invented");
         var entityHit = new EntityHitResult(observer,new Vec3d(1,64,1));
         index.beginFrame(world,1,List.of(observer));
+        String registered = index.trackOrRegister(observer);
         require(ClientBlockObservationV3.targeting(interaction,entityHit,Vec3d.ZERO,index,100).get("status").getAsString().equals("unsupported"), "hidden entity reference leaked");
         index.offer(observer,new Vec3d(1,0,1),"minecraft:armor_stand");
-        require(ClientBlockObservationV3.targeting(interaction,entityHit,Vec3d.ZERO,index,100).getAsJsonObject("value").get("entity_ref").getAsString().equals(index.selected().get(0).trackId()), "wrong local reference");
+        require(ClientBlockObservationV3.targeting(interaction,entityHit,Vec3d.ZERO,index,100).getAsJsonObject("value").get("entity_ref").getAsString().equals(registered), "wrong local reference");
         JsonObject result = new JsonObject(); result.add("blocks",blocks); result.add("air_blocks",airBlocks);
         result.add("body_air_blocks",bodyAirBlocks);
         result.add("target_blocks",targetBlocks); result.add("targeting",targeting);

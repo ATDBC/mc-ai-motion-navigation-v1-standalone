@@ -4,7 +4,7 @@ import threading
 
 from mc2p.contracts.action_v1 import (
     ActionIntentV1, ActionSnapshotV1, AttackEntityV1, LookV1,
-    MovementTickWindowV1, MovementV1,
+    MovementTickWindowV1, MovementV1, ReleaseUseItemV1, UseItemV1,
 )
 from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
 from mc2p.contracts.intent_source import IntentSourceV1, OrderedIntentV1, ORDERED_PREFIX
@@ -12,7 +12,7 @@ from mc2p.runtime.intent_sources import OrderedSourceRegistry
 
 _FORBIDDABLE = frozenset({"movement", "look", "operation", "open_inventory", "close_screen",
                          "interact_block", "mine_block", "click_slot", "select_hotbar",
-                         "attack_entity"})
+                         "attack_entity", "use_item", "release_use_item"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +195,7 @@ class ActionArbiterV1:
             nonneutral = [winners[g] for g, empty in (("movement", MovementV1()), ("look", LookV1()))
                           if g in winners and getattr(winners[g], g) != empty]
             if (operation is not None and nonneutral
-                    and type(operation.operation) is not AttackEntityV1):
+                    and type(operation.operation) not in (AttackEntityV1, UseItemV1, ReleaseUseItemV1)):
                 if _rank(operation) >= max(map(_rank, nonneutral)):
                     for group in ("movement", "look"):
                         if group in winners:
@@ -229,13 +229,29 @@ class ActionArbiterV1:
                         reason or "observed_yaw_limit_exceeded",
                     ))
             movement = winners.get("movement")
+            selected_look = winners.get("look")
+            paired_look = (movement is not None and selected_look is not None and (
+                (selected_look is movement and movement.movement_requires_look)
+                or (movement.movement_conditioned_look_intent_id == selected_look.intent_id
+                    and movement.observation_sequence_id == selected_look.observation_sequence_id)
+            ))
+            valid_for_ticks = min((intent.valid_for_ticks for group, intent in winners.items()
+                if not (group == "look" and paired_look
+                        and movement.valid_for_ticks == 2)), default=1)
+            if (movement is not None and movement.valid_for_ticks == 2
+                    and selected_look is not None and not paired_look
+                    and (movement.movement_requires_look
+                         or movement.movement_observed_yaw_limit_degrees is not None)):
+                # A nearby alternate heading retains the established one-tick
+                # tolerance; the extra tick was proved only for the paired yaw.
+                valid_for_ticks = 1
             action = replace(neutral,
                 movement=winners["movement"].movement if "movement" in winners else MovementV1(),
                 first_effect_window=movement.movement_tick_window if movement is not None else None,
                 safe_default=movement.safe_default if movement is not None else None,
                 look=winners["look"].look if "look" in winners else LookV1(),
                 operation=winners["operation"].operation if "operation" in winners else None,
-                valid_for_ticks=min((i.valid_for_ticks for i in winners.values()), default=1),
+                valid_for_ticks=valid_for_ticks,
                 deadline_monotonic_ns=min([deadline_monotonic_ns] + [i.expires_at_monotonic_ns for i in winners.values()]))
             # Consume all current one-shot proposals, including losers: no delayed stale GUI click/look.
             for intent in active:

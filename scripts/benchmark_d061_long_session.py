@@ -33,7 +33,6 @@ from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1
 from mc2p.skills.navigation_session_driver import RuntimeNavigationDriver
 from mc2p.skills.known_world_follow_driver import KnownWorldFollowDriver
 from tests.sim.known_world_following import (
-    FOLLOW_HOLD_DISTANCE_BLOCKS,
     MAX_PLANNING_SUBMISSIONS_PER_REVISION,
     MAX_REVISION_RESPONSE_P95_TICKS,
     MAX_STABLE_MEAN_LAG_BLOCKS,
@@ -44,6 +43,7 @@ from tests.sim.known_world_following import (
 
 
 SCHEMA_VERSION = "mc2p.d061-long-session-performance.v5"
+FOLLOW_REGION_DISTANCE_BLOCKS = 2.5
 TRACE_CAPACITY = 2048
 TRACE_PROJECTION_SAMPLE_CAPACITY = 4096
 DEFAULT_WARMUP = 100
@@ -880,7 +880,7 @@ def run_long_session(
         ),
         "final_within_hold": (
             behavior["final_raw_distance_blocks"]
-            <= FOLLOW_HOLD_DISTANCE_BLOCKS + 1.0e-9
+            <= FOLLOW_REGION_DISTANCE_BLOCKS + 1.0e-9
         ),
         "planning_ratio": (
             behavior["planning_submissions_per_accepted_revision"]

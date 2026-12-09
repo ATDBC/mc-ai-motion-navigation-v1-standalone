@@ -12,6 +12,311 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FabricDeploymentProbeTests(unittest.TestCase):
+    def test_ranged_weapon_probe_worker_routes_and_fingerprints_sources(self):
+        from tempfile import TemporaryDirectory
+        from scripts import probe_fabric_deployment_observation as deployment
+
+        sources = deployment.frozen_deployment_sources(
+            b03_fixed_route_probe=False, ranged_weapon_probe=True,
+        )
+        self.assertIn("scripts/ranged_weapon_probe.py", sources)
+        self.assertIn("mc2p/backends/runtime_overlays/mc121_actions/ClientUseLease.java", sources)
+        self.assertTrue(deployment._uses_single_client_session({"ranged_weapon"}))
+        with TemporaryDirectory() as temp, patch.object(deployment, "run_worker", return_value=0) as worker:
+            launch = Path(temp) / "launch.json"
+            launch.write_text("{}", encoding="utf-8", newline="\n")
+            options = [
+                "--worker", "--run-dir", temp, "--launch-json", str(launch),
+                "--gradle-home", str(ROOT / ".gradle"), "--ranged-weapon-probe",
+            ]
+            self.assertEqual(deployment.main(options), 0)
+            self.assertTrue(worker.call_args.kwargs["ranged_weapon_probe"])
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as invalid:
+                deployment.main([*options, "--shield-hold-probe"])
+            self.assertEqual(invalid.exception.code, 2)
+
+    def test_ranged_weapon_full_draw_uses_twenty_two_one_tick_control_requests(self):
+        from dataclasses import replace
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from mc2p.backends.client_observation_payload import _visible_entity
+        from mc2p.contracts.action_v1 import ReleaseUseItemV1, UseItemV1
+        from mc2p.contracts.observation import Vec3V0
+        from mc2p.contracts.observation_v2 import ItemStackV2
+        from scripts.ranged_weapon_probe import run_ranged_weapon_probe
+        from tests.observation_v2_fixtures import visible_entity_value
+        from tests.observation_v3_fixtures import valid_snapshot_v3
+
+        class NextCase(Exception):
+            pass
+
+        initial = valid_snapshot_v3()
+        own = replace(initial.self_state.value, position=Vec3V0(.5, 100., .5),
+                      is_on_ground=True, is_sprinting=False)
+        inventory = initial.inventory.value
+        bow = ItemStackV2(False, "minecraft:bow", 1, 0, 384, True, None)
+        arrow = ItemStackV2(False, "minecraft:arrow", 3, 0, 0, False, None)
+        slots = list(inventory.main)
+        slots[0], slots[1] = bow, arrow
+        inventory = replace(inventory, main=tuple(slots), main_hand=bow, selected_hotbar_slot=0)
+        target = _visible_entity(
+            visible_entity_value() | {"track_id": "zombie", "display_name": "mc2p-ranged-weapon-0"}, 0,
+        )
+
+        actions, commands = [], []
+        use_ticks = 0
+
+        def step(action, deadline, *, observation_request):
+            nonlocal use_ticks, own
+            actions.append(action)
+            starting_or_renewing = isinstance(action.operation, UseItemV1)
+            use_ticks = use_ticks + 1 if starting_or_renewing else 0
+            own = replace(own, is_using_item=starting_or_renewing,
+                          active_hand="main_hand" if starting_or_renewing else None,
+                          item_use_ticks_remaining=72_000 - use_ticks if use_ticks else 0,
+                          yaw_degrees=own.yaw_degrees + action.look.yaw_delta_degrees,
+                          pitch_degrees=own.pitch_degrees + action.look.pitch_delta_degrees,
+                          movement_tick_id=action.request_sequence_id)
+            status = "pending_confirmation" if starting_or_renewing else "executed"
+            receipt = dict(status=status, reason="item_use_held" if starting_or_renewing else "neutral",
+                           input_applications=[dict(request_sequence_id=action.request_sequence_id,
+                                                    forward=action.movement.forward)])
+            observation = SimpleNamespace(
+                sequence_id=action.request_sequence_id, episode_id=action.episode_id,
+                self_state=SimpleNamespace(value=own), inventory=SimpleNamespace(value=inventory),
+                perception=SimpleNamespace(value=SimpleNamespace(visible_entities=(target,))),
+                world_time_ticks=SimpleNamespace(value=action.request_sequence_id),
+                tracked_entity=SimpleNamespace(value=dict(health_points=100)
+                                               if observation_request.entity_track_id else None),
+                damage_events=(), damage_events_dropped=0,
+            )
+            return SimpleNamespace(observation=observation, receipt=receipt)
+
+        def write_commands(batch):
+            commands.append(batch)
+            if len(commands) == 3:
+                raise NextCase
+
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with self.assertRaises(NextCase):
+                run_ranged_weapon_probe(SimpleNamespace(step=step), initial, directory, write_commands, 10**20)
+            checks = [json.loads(line) for line in
+                      (directory / "ranged-weapon-checks.jsonl").read_text("utf-8").splitlines()]
+        holds = [action for action in actions if isinstance(action.operation, UseItemV1)]
+        self.assertEqual(len(holds), 22)
+        self.assertTrue(all(action.valid_for_ticks == 1 and action.movement.forward == 1
+                            and action.look.yaw_delta_degrees != 0 for action in holds))
+        self.assertIsInstance(actions[actions.index(holds[-1]) + 1].operation, ReleaseUseItemV1)
+        by_name = {check["name"]: check["passed"] for check in checks}
+        self.assertTrue(by_name["bow_full_draw:continuous_one_tick_use"])
+        self.assertTrue(by_name["bow_full_draw:moving_and_aiming_during_every_renewal"])
+        self.assertFalse(by_name["bow_full_draw:target_hit_with_self_sourced_arrow_damage"])
+
+    def test_ranged_weapon_hit_evidence_matches_target_source_type_and_window(self):
+        from scripts.ranged_weapon_probe import _shot_evidence
+
+        arrow = dict(entity_type="minecraft:arrow", track_id="new-arrow")
+        hit = dict(event_sequence_id=10, world_tick=103, target_entity_ref="zombie",
+                   damage_type="minecraft:arrow", source_is_self=True)
+        rows = [
+            dict(world_tick=101, visible_entities=[dict(arrow, track_id="old-arrow"), arrow],
+                 damage_events=[dict(hit, event_sequence_id=5, world_tick=101)]),
+            dict(world_tick=103, visible_entities=[], damage_events=[
+                hit, dict(hit, event_sequence_id=11, target_entity_ref="other"),
+                dict(hit, event_sequence_id=12, source_is_self=False),
+                dict(hit, event_sequence_id=13, damage_type="minecraft:mob_attack"),
+                dict(hit, event_sequence_id=14, world_tick=99),
+                dict(hit, event_sequence_id=15, world_tick=104),
+            ]),
+            dict(world_tick=104, visible_entities=[], damage_events=[hit]),
+        ]
+        self.assertEqual(_shot_evidence(rows, target="zombie", prior_arrow_ids={"old-arrow"},
+                                       prior_event_sequence=5, start_world_tick=100),
+                         dict(visible_arrow_ids=["new-arrow"], hit_events=[hit]))
+
+    def test_sound_probe_worker_selects_single_session_and_freezes_capture(self):
+        from tempfile import TemporaryDirectory
+        from scripts import probe_fabric_deployment_observation as deployment
+
+        sources = deployment.frozen_deployment_sources(b03_fixed_route_probe=False, sound_probe=True)
+        self.assertIn("mc2p/backends/client_observation_payload_v3.py", sources)
+        self.assertTrue(any(path.endswith("/WorldSoundPlaybackMixin.java") for path in sources))
+        self.assertTrue(deployment._uses_single_client_session({"sound"}))
+        with TemporaryDirectory() as temp, patch.object(deployment, "run_worker", return_value=0) as worker:
+            launch = Path(temp) / "launch.json"
+            launch.write_text("{}", encoding="utf-8", newline="\n")
+            options = [
+                "--worker", "--run-dir", temp, "--launch-json", str(launch),
+                "--gradle-home", str(ROOT / ".gradle"), "--sound-probe",
+            ]
+            self.assertEqual(deployment.main(options), 0)
+            self.assertTrue(worker.call_args.kwargs["sound_probe"])
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as invalid:
+                deployment.main([*options, "--shield-hold-probe"])
+            self.assertEqual(invalid.exception.code, 2)
+
+    def test_shield_probe_worker_receives_repeats_and_freezes_lease_sources(self):
+        from tempfile import TemporaryDirectory
+        from scripts import probe_fabric_deployment_observation as deployment
+
+        sources = deployment.frozen_deployment_sources(
+            b03_fixed_route_probe=False, shield_hold_probe=True,
+        )
+        self.assertIn("config/combat/weapons-v1.json", sources)
+        self.assertIn("mc2p/motion_nav/physics_1_21.py", sources)
+        self.assertIn("mc2p/backends/runtime_overlays/mc121_actions/ClientUseLease.java", sources)
+        from inspect import signature
+        worker_signature = signature(deployment.run_worker)
+        with TemporaryDirectory() as temp, patch.object(deployment, "run_worker", return_value=0) as worker:
+            directory = Path(temp)
+            launch = directory / "launch.json"
+            launch.write_text("{}", encoding="utf-8", newline="\n")
+            self.assertEqual(deployment.main([
+                "--worker", "--run-dir", temp, "--launch-json", str(launch),
+                "--gradle-home", str(ROOT / ".gradle"), "--shield-hold-probe",
+                "--shield-hold-repeats", "3",
+            ]), 0)
+        self.assertTrue(worker.call_args.kwargs["shield_hold_probe"])
+        self.assertEqual(worker.call_args.kwargs["shield_hold_repeats"], 3)
+        worker_args = worker_signature.bind_partial(*worker.call_args.args, **worker.call_args.kwargs)
+        self.assertTrue(worker_args.arguments["physics_tick_diagnostics"])
+
+    def test_shield_walk_checks_every_sample_and_release_with_open_loop_replay(self):
+        from dataclasses import asdict
+        from tempfile import TemporaryDirectory
+
+        from mc2p.contracts.action_v1 import MovementV1
+        from scripts import probe_fabric_deployment_observation as deployment
+
+        def sample(position, velocity):
+            return dict(pose="standing", position=dict(zip("xyz", position)),
+                        velocity=dict(zip("xyz", velocity)), supporting_block_pos=None,
+                        on_ground=True, horizontal_collision=False, vertical_collision=True,
+                        actual_sprinting=False, actual_sneaking=False, yaw=0., pitch=0.)
+
+        commands = (
+            ("forward", MovementV1(forward=1)),
+            ("sideways", MovementV1(strafe=1)),
+            ("diagonal", MovementV1(forward=1, strafe=1)),
+            ("sprint_attempt", MovementV1(forward=1, sprint=True)),
+            ("release", MovementV1()),
+            ("released_forward", MovementV1(forward=1)),
+        )
+        x, z, vx, vz = .5, .5, 0., 0.
+        rows, phases = [], {}
+        for label, movement in commands:
+            release = label == "release"
+            requested = []
+            for _ in range(1 if release else 20):
+                tick = len(rows) + 1
+                pre = sample((x, 100., z), (vx, -.0784000015258789, vz))
+                # Straight and diagonal held keys are below vanilla normalization.
+                key_acceleration = .098000009 if label == "released_forward" else .019600002
+                dx = (vx if abs(vx) >= .003 else 0.) + key_acceleration * movement.strafe
+                dz = (vz if abs(vz) >= .003 else 0.) + key_acceleration * movement.forward
+                x, z = x + dx, z + dz
+                vx, vz = dx * .54600006, dz * .54600006
+                post = sample((x, 100., z), (vx, -.0784000015258789, vz))
+                rows.append(dict(movement_tick_id=tick, request_sequence_id=tick, movement_yaw=0.,
+                                 pre_state=pre, post_state=post, actual_input=asdict(movement)))
+                requested.append(tick)
+            if release:
+                release_request = requested[0]
+            else:
+                phases[label] = dict(requests=requested, movement=asdict(movement))
+        walking = dict(phases=phases, release_request=release_request)
+        with TemporaryDirectory() as directory:
+            checks = []
+            with patch("mc2p.runtime.segmented_trace.iter_segmented_jsonl", return_value=rows):
+                deployment._seal_shield_walk(Path(directory), walking, checks)
+            self.assertTrue(all(item["passed"] for item in checks), checks)
+            recorded = (Path(directory) / "shield-walk-physics.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(len(recorded.splitlines()), 101)
+
+            rows[40]["post_state"]["position"]["x"] += .0001
+            checks = []
+            with patch("mc2p.runtime.segmented_trace.iter_segmented_jsonl", return_value=rows):
+                deployment._seal_shield_walk(Path(directory), walking, checks)
+            failed = {item["name"] for item in checks if not item["passed"]}
+            self.assertEqual(failed, {"shield-walk:diagonal_physics_parity"})
+
+    def test_t263_completion_reads_its_segmented_trace(self):
+        import ast
+        from dataclasses import dataclass
+        import inspect
+        from types import SimpleNamespace
+
+        from mc2p.runtime import segmented_trace
+        from scripts import probe_fabric_deployment_observation as probe
+        from scripts import t263_summarize
+
+        module = ast.parse(Path(probe.__file__).read_text("utf-8"))
+        worker = next(node for node in module.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "run_worker")
+        completion, = [node for node in ast.walk(worker)
+                       if isinstance(node, ast.If)
+                       and isinstance(node.test, ast.Name)
+                       and node.test.id == "b12a_attack_evidence_probe"
+                       and any(isinstance(row, ast.ImportFrom)
+                               and row.module == "scripts.b12a_fabric_runtime"
+                               and any(name.name == "evaluate_b12a_fabric_records" for name in row.names)
+                               for row in node.body)]
+        environment = dict(probe.__dict__)
+        environment.update({name: parameter.default
+                            for name, parameter in inspect.signature(probe.run_worker).parameters.items()
+                            if type(parameter.default) is bool})
+        aggregate, = [node for node in ast.walk(worker)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == "c1_probe"
+                              for target in node.targets)]
+        siblings, = [value for parent in ast.walk(worker)
+                     for _, value in ast.iter_fields(parent)
+                     if isinstance(value, list) and completion in value]
+        first = next(index for index, node in enumerate(siblings)
+                     if isinstance(node, ast.If)
+                     and isinstance(node.test, ast.Name) and node.test.id == "t263_probe"
+                     and any(isinstance(row, ast.ImportFrom)
+                             and row.module == "scripts.t263_summarize" for row in node.body))
+        last = next(index for index, node in enumerate(siblings)
+                    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "write_json_atomic"
+                    and any(isinstance(child, ast.Constant) and child.value == "episode.json"
+                            for child in ast.walk(node)))
+
+        @dataclass
+        class Stats:
+            dropped_records: int = 0
+
+        directory = Path("unused-t263-client")
+        checks = [{"name": "t263_all_trials_arrived", "passed": True}]
+        environment.update(t263_probe=True, directory=directory, stages={},
+                           trace=SimpleNamespace(stats=Stats()), episode_checks=list(checks),
+                           number=0, session_records=[], checks=[], sessions=[], identity=Stats(),
+                           episode="t263", initial={}, final={}, proof={}, air_evidence=None)
+        compiled = compile(ast.Module(body=[aggregate, *siblings[first:last + 1]], type_ignores=[]),
+                           probe.__file__, "exec")
+        with patch.object(segmented_trace, "iter_segmented_jsonl", return_value=iter([{"tick": 59}])) as read, \
+                patch.object(t263_summarize, "summarize_run", return_value={"trials": "summary"}) as summarize, \
+                patch.object(Path, "read_text", side_effect=AssertionError("legacy trace.jsonl read")), \
+                patch.object(probe, "write_json_atomic") as write, \
+                patch.object(probe, "evaluate_stages", side_effect=AssertionError("generic stages")) as stages, \
+                patch.object(probe, "evaluate_trace", side_effect=AssertionError("generic trace")) as generic:
+            environment.update(write_json_atomic=write, evaluate_stages=stages, evaluate_trace=generic)
+            exec(compiled, environment)
+        read.assert_called_once_with(directory / "runtime-trace" / "trace")
+        summarize.assert_called_once_with(directory)
+        stages.assert_not_called()
+        generic.assert_not_called()
+        self.assertEqual(environment["records"], [{"tick": 59}])
+        self.assertEqual(environment["episode_checks"][0], checks[0])
+        self.assertTrue(all(check["passed"] for check in environment["episode_checks"]))
+        self.assertEqual(environment["checks"][0]["name"], "client-0:t263_all_trials_arrived")
+        self.assertEqual(environment["sessions"][0]["t263_corridor"]["summary"], {"trials": "summary"})
+        write.assert_called_once_with(directory / "episode.json", environment["sessions"][0])
+
     def test_ftick_cli_requires_time_diagnostics(self):
         script = ROOT / "scripts/probe_fabric_deployment_observation.py"
         missing_time = subprocess.run(
@@ -29,14 +334,14 @@ class FabricDeploymentProbeTests(unittest.TestCase):
 
     def test_c1_source_freeze_includes_full_control_and_replay_chain(self):
         from scripts.probe_fabric_deployment_observation import (
-            C1_FIXED_MELEE_SOURCES, frozen_deployment_sources,
+            C1_MELEE_CORE_SOURCES, frozen_deployment_sources,
         )
         required = {
             "mc2p/skills/fixed_melee.py",
-            "mc2p/skills/fixed_melee_driver.py",
             "mc2p/skills/melee_strike_driver.py",
             "mc2p/skills/attack_evidence.py",
             "mc2p/skills/attack_evidence_replay.py",
+            "mc2p/skills/control_capabilities.py",
             "mc2p/skills/navigation_session_driver.py",
             "mc2p/motion_nav/navigation_session.py",
             "mc2p/motion_nav/known_map_planner.py",
@@ -45,26 +350,38 @@ class FabricDeploymentProbeTests(unittest.TestCase):
             "mc2p/contracts/observation_v2.py",
             "mc2p/runtime/async_trace.py",
             "scripts/c1_melee_evidence.py",
-            "scripts/c1_fixed_melee_runtime.py",
             "mc2p/backends/runtime_overlays/mc121_actions/ClientBehaviorExecutor.java",
             "mc2p/backends/runtime_overlays/mc121_observation/ClientEntityIndex.java",
             "mc2p/backends/runtime_overlays/mc121_observation/ClientDamageEventBuffer.java",
             "deployment/fabric-observation-probe/src/main/java/com/mc2p/deployment/mixin/ClientDamagePacketMixin.java",
         }
-        self.assertTrue(required <= set(C1_FIXED_MELEE_SOURCES))
-        frozen = frozen_deployment_sources(
-            b03_fixed_route_probe=False,
-            c1_fixed_melee_probe=True,
-        )
-        self.assertTrue(required <= set(frozen))
+        self.assertTrue(required <= set(C1_MELEE_CORE_SOURCES))
+        for mode in (
+            "c1_moving_melee_probe", "c1_melee_jump_probe", "c1_external_motion_probe",
+            "c1r_control_frame_probe", "b12a_attack_evidence_probe", "b12b_partial_combat_probe",
+        ):
+            with self.subTest(mode=mode):
+                frozen = frozen_deployment_sources(b03_fixed_route_probe=False, **{mode: True})
+                self.assertTrue(required <= frozen.keys(), required - frozen.keys())
 
     def test_c1b_source_freeze_includes_moving_chain_and_server_fixture(self):
         from scripts.probe_fabric_deployment_observation import (
             C1_MOVING_MELEE_SOURCES, frozen_deployment_sources,
         )
         required = {
+            "mc2p/motion_nav/execution_supervisor.py",
+            "mc2p/motion_nav/navigation_handoff.py",
+            "mc2p/motion_nav/goal_motion.py",
+            "mc2p/skills/entity_frame.py",
+            "mc2p/skills/gaze_arbiter.py",
+            "mc2p/skills/reach.py",
+            "mc2p/skills/stand_policy.py",
+            "mc2p/skills/target_track.py",
+            "mc2p/skills/exploration_decisions.py",
+            "mc2p/skills/exploration_step.py",
+            "mc2p/skills/interaction_selection.py",
+            "mc2p/skills/standoff.py",
             "mc2p/skills/engagement_memory.py",
-            "mc2p/skills/moving_target.py",
             "mc2p/skills/melee_strike_driver.py",
             "mc2p/skills/moving_melee_driver.py",
             "scripts/c1_moving_melee_runtime.py",
@@ -81,7 +398,7 @@ class FabricDeploymentProbeTests(unittest.TestCase):
         script = ROOT / "scripts/probe_fabric_deployment_observation.py"
         invalid = subprocess.run(
             [sys.executable, str(script), "--c1-moving-melee-probe",
-             "--c1-fixed-melee-probe"], cwd=ROOT, capture_output=True, text=True,
+             "--c1-melee-jump-probe"], cwd=ROOT, capture_output=True, text=True,
         )
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("mutually exclusive", invalid.stderr)
@@ -160,7 +477,7 @@ class FabricDeploymentProbeTests(unittest.TestCase):
         script = ROOT / "scripts/probe_fabric_deployment_observation.py"
         invalid = subprocess.run(
             [sys.executable, str(script), "--b12a-attack-evidence-probe",
-             "--c1-fixed-melee-probe"],
+             "--c1-moving-melee-probe"],
             cwd=ROOT, capture_output=True, text=True,
         )
         self.assertNotEqual(invalid.returncode, 0)
@@ -310,6 +627,170 @@ class FabricDeploymentProbeTests(unittest.TestCase):
         self.assertIn('mc2p.deployment_sample.v2', encoder)
         self.assertIn("observationRequest = ClientObservationRequestV3.navigation()", source)
         self.assertIn("if (!executor.receiptReady()) return;", source)
+
+    def test_client_respawn_is_explicit_and_cannot_be_inherited(self):
+        from scripts.fabric_deployment_sandbox import client_environment
+
+        base = {"MC2P_ALLOW_RESPAWN": "1", "mc2p_allow_respawn": "1"}
+        arguments = dict(token="a" * 64, server_port=25565, ipc_port=12345)
+        with patch("scripts.fabric_deployment_sandbox.SURFACE_NATIVE_LIBRARY") as library:
+            library.is_file.return_value = True
+            for selection in ({}, {"allow_respawn": False}):
+                environment = client_environment(base, **arguments, **selection)
+                self.assertNotIn("MC2P_ALLOW_RESPAWN", environment)
+                self.assertNotIn("mc2p_allow_respawn", environment)
+            self.assertEqual(client_environment(
+                base, **arguments, allow_respawn=True,
+            )["MC2P_ALLOW_RESPAWN"], "1")
+            with self.assertRaisesRegex(ValueError, "respawn.*boolean"):
+                client_environment(base, **arguments, allow_respawn=1)
+
+    def test_java_probe_limits_respawn_to_same_connection_and_dimension(self):
+        source = (ROOT / "deployment/fabric-observation-probe/src/main/java/"
+                  "com/mc2p/deployment/DeploymentObservationProbe.java").read_text("utf-8")
+        self.assertIn('allowRespawn = "1".equals(System.getenv("MC2P_ALLOW_RESPAWN"))', source)
+        self.assertIn("dimensionKey = client.world.getRegistryKey()", source)
+        guard = source.split("private void requireWorld(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("client.getNetworkHandler() != connection || client.world == null || client.player == null", guard)
+        self.assertIn("!allowRespawn || !client.world.getRegistryKey().equals(dimensionKey)", guard)
+        self.assertEqual(guard.count('throw new IllegalStateException("deployment world/player/connection changed")'), 2)
+        self.assertIn("world = client.world; player = client.player;", guard)
+        self.assertIn("executor.onPlayerRespawn(client)", guard)
+        self.assertIn("instanceof DeathScreen", source)
+        self.assertIn("client.player.requestRespawn()", source)
+        end_tick = source.split("private void endTick(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('if (!"cancelled".equals(receipt.get("status").getAsString()))\n'
+                      '                    receipt.addProperty("status", "pending_confirmation");', end_tick)
+        self.assertIn('receipt.addProperty("reason", "player_respawned");', end_tick)
+
+    def test_java_probe_waits_for_screen_and_allowed_input_sample_after_respawn(self):
+        source = (ROOT / "deployment/fabric-observation-probe/src/main/java/"
+                  "com/mc2p/deployment/DeploymentObservationProbe.java").read_text("utf-8")
+        available = source.split("private boolean playerAvailable(", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("if (!allowRespawn) return true;", available)
+        self.assertIn("return !playerRespawned || client.currentScreen == null;", available)
+        start_tick = source.split("private void startTick(", 1)[1].split("\n    }", 1)[0]
+        end_tick = source.split("private void endTick(", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(start_tick.index("if (!playerAvailable(client)) return;"),
+                        start_tick.index("executor.execute("))
+        self.assertLess(end_tick.index("if (!playerAvailable(client)) return;"),
+                        end_tick.index("ClientObservationCollector.collectV3Diagnostic("))
+        self.assertRegex(end_tick, r'(?s)if \(playerRespawned && generation != 0.*?'
+                         r'input\.lastSample\(\) == null.*?'
+                         r'"disallowed"\.equals\(input\.lastSample\(\)\.state\(\)\).*?return;')
+
+    def test_java_probe_closes_terrain_screen_only_for_live_demo_player_in_loaded_chunk(self):
+        source = (ROOT / "deployment/fabric-observation-probe/src/main/java/"
+                  "com/mc2p/deployment/DeploymentObservationProbe.java").read_text("utf-8")
+        available = source.split("private boolean playerAvailable(", 1)[1].split("\n    }", 1)[0]
+        self.assertRegex(available, r"(?s)\{\s*if \(!allowRespawn\) return true;\s*"
+                         r"if \(!client\.player\.isAlive\(\)\) \{.*?return false;\s*\}\s*"
+                         r"if \(playerRespawned\) dismissHeadlessTerrainScreen\(client\);\s*"
+                         r"return !playerRespawned \|\| client\.currentScreen == null;")
+        dismiss = source.split("private void dismissHeadlessTerrainScreen(", 1)[1].split("\n    }", 1)[0]
+        self.assertRegex(dismiss, r"\{\s*if \(allowRespawn\s*"
+                         r"&& client\.currentScreen instanceof DownloadingTerrainScreen\s*"
+                         r"&& client\.world != null\s*"
+                         r"&& client\.player != null\s*"
+                         r"&& client\.player\.isAlive\(\)\s*"
+                         r"&& client\.world\.isChunkLoaded\(client\.player\.getChunkPos\(\)\.x,\s*"
+                         r"client\.player\.getChunkPos\(\)\.z\)\) \{\s*"
+                         r"(?://[^\n]*\n\s*)?client\.setScreen\(null\);\s*\}\s*$")
+
+    def test_java_probe_checks_terrain_screen_and_player_age_before_initial_ready(self):
+        source = (ROOT / "deployment/fabric-observation-probe/src/main/java/"
+                  "com/mc2p/deployment/DeploymentObservationProbe.java").read_text("utf-8")
+        start_tick = source.split("private void startTick(", 1)[1].split("\n    }", 1)[0]
+        self.assertRegex(start_tick, r'(?s)if \(!ready\) \{.*?'
+                         r'dismissHeadlessTerrainScreen\(client\);\s*'
+                         r'if \(client\.currentScreen != null\) \{\s*'
+                         r'bootstrap\("waiting_screen:.*?; return;\s*\}\s*'
+                         r'if \(client\.player\.age == 0\) \{\s*'
+                         r'bootstrap\("waiting_player_tick"\); return;\s*\}.*?ready = true;')
+
+    def test_windowed_respawn_receipt_and_late_cancel_keep_runtime_ready(self):
+        from dataclasses import replace
+
+        from mc2p.contracts.action import ActionPriorityV0
+        from mc2p.contracts.action_v1 import ActionIntentV1, MovementTickWindowV1, MovementV1
+        from mc2p.contracts.behavior import BehaviorProfileV0
+        from mc2p.contracts.intent_source import ControlFrameProposalV1, OrderedIntentV1, ordered_intent_id
+        from mc2p.contracts.reset import ResetRequestV0
+        from mc2p.runtime.player_runtime_v1 import PlayerRuntimeV1, RuntimeStateV1
+        from scripts.entity_live_demo import DemoSourceTracker, follow_task
+        from tests.sim.backend import CalculatorBackend, Scene
+
+        class RespawnBackend(CalculatorBackend):
+            def step(self, action, deadline, *, observation_request=None):
+                if self.sequence != 1 and action.cancel_request_sequence_id is None:
+                    return super().step(action, deadline, observation_request=observation_request)
+                self.actions.append(action)
+                self.sequence += 1
+                self.clock[0] += 50_000_000
+                self._client_timing.clear()
+                _, _, sample = self._sample_timed_command(None)
+                if self.sequence == 2:
+                    status, reason = "pending_confirmation", "player_respawned"
+                else:
+                    status, reason = "cancelled", "cancelled_by_request"
+                return self._step_response(action, observation_request, sample,
+                                           status=status, reason=reason)
+
+        clock = [100_000_000]
+        scene = Scene({(0, 0, 0): "minecraft:stone"}, ((-1, 1), (0, 3), (-1, 1)))
+        backend = RespawnBackend(clock, scene, (.5, 1., .5), action_timing_v3=True)
+        sources = DemoSourceTracker()
+        runtime = PlayerRuntimeV1(backend, sources, clock_ns=lambda: clock[0])
+        self.addCleanup(runtime.close)
+        deadline = 1_000_000_000
+        self.assertTrue(runtime.reset(ResetRequestV0(
+            "reset", backend.episode, "entity-demo", 0, deadline,
+        )).succeeded)
+        task, profile = follow_task(deadline), BehaviorProfileV0()
+        incumbent = runtime.step(task, profile, deadline)
+        self.assertIsNone(incumbent.report.failure)
+        initial_position = backend.state.position
+        source = runtime.register_ordered_source("navigation")
+        next_tick = runtime.observation.self_state.value.movement_tick_id + 1
+        window = MovementTickWindowV1(next_tick, next_tick)
+        intent_id = ordered_intent_id(source, 1)
+        intent = ActionIntentV1(
+            intent_id, source.source_id, backend.episode, runtime.observation.sequence_id, ActionPriorityV0.TASK,
+            clock[0], deadline, movement=MovementV1(forward=1), valid_for_ticks=2,
+            movement_tick_window=window,
+        )
+        result = runtime.control_frame(task, profile, deadline, proposals=(ControlFrameProposalV1(
+            (OrderedIntentV1(source, 1, intent),),
+        ),))
+
+        self.assertIsNone(result.report.failure)
+        accepted_action, action = backend.actions
+        self.assertEqual(action.first_effect_window, window, result.decision)
+        receipt = result.backend_result.receipt
+        self.assertEqual(receipt.schema_version, "mc2p.client_action_receipt.v5")
+        self.assertEqual((receipt.status, receipt.reason), ("pending_confirmation", "player_respawned"))
+        self.assertIsNone(result.transport_fact)
+        self.assertIs(runtime.state, RuntimeStateV1.READY)
+        self.assertEqual(runtime.observation.sequence_id, 2)
+        self.assertEqual(backend.state.position, initial_position)
+
+        sources.release_sources(runtime)
+        resolve = runtime._arbiter.resolve
+
+        # Supply an explicit wire cancel so Runtime validates the V5 acknowledgement.
+        def resolve_explicit_cancel(*args, **kwargs):
+            decision = resolve(*args, **kwargs)
+            return replace(decision, action=replace(
+                decision.action, cancel_request_sequence_id=accepted_action.request_sequence_id,
+            ))
+
+        with patch.object(runtime._arbiter, "resolve", resolve_explicit_cancel):
+            result = runtime.step(task, profile, deadline)
+        self.assertEqual(backend.actions[-1].cancel_request_sequence_id, accepted_action.request_sequence_id)
+        self.assertIsNone(result.report.failure)
+        self.assertEqual(result.backend_result.receipt.status, "cancelled")
+        self.assertIs(runtime.state, RuntimeStateV1.READY)
+        self.assertEqual(runtime.observation.sequence_id, 3)
 
     def test_formal_timeout_is_forwarded_to_one_fixed_client_deadline(self):
         java = (ROOT / (
@@ -478,8 +959,38 @@ class FabricDeploymentProbeTests(unittest.TestCase):
             {"continuous_height"}, time_diagnostics=True,
         ))
         self.assertTrue(probe._captures_close_diagnostics(
-            {"d118_motion_calibration"}, time_diagnostics=True,
+            {"d165_material_physics"}, time_diagnostics=True,
         ))
+
+    def test_material_probe_exports_reset_observation_pipeline(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from scripts import d165_material_trajectories as materials
+        from scripts import probe_fabric_deployment_observation as probe
+
+        observation = SimpleNamespace(episode_id="material-episode", sequence_id=0)
+        runtime = SimpleNamespace(observation=observation, last_navigation_ingest_ns=8)
+        backend = SimpleNamespace(last_diagnostics={"client_tick": 17},
+                                  last_observation_timing={"transport_payload_bytes": 123})
+        frame = SimpleNamespace(body=SimpleNamespace(position=(0.5, 64.0, 0.5)))
+
+        with TemporaryDirectory(prefix="mc2p-material-diagnostics-") as directory:
+            root = Path(directory)
+            with patch.object(materials, "NavigationObservationAdapter") as adapter, \
+                    patch.object(materials, "fixture", return_value=([], [])):
+                adapter.return_value.ingest.return_value = frame
+                materials.run(
+                    runtime, observation.episode_id, root, 1_000_000_000,
+                    command_writer=lambda _commands: None,
+                    record_diagnostic=lambda rows: probe._record_observation_diagnostic(
+                        rows, root, runtime, backend,
+                    ),
+                )
+            report = probe.export_observation_pipeline_evidence(root)
+
+        self.assertEqual(report["frame_count"], 1)
+        self.assertEqual(report["metrics"]["transport_payload_bytes"]["p50"], 123)
 
     def test_async_close_diagnostics_accepts_projected_runtime_records(self):
         from dataclasses import dataclass
@@ -852,7 +1363,10 @@ class FabricDeploymentProbeTests(unittest.TestCase):
             self.assertIsNotNone(child.poll())
             self.assertFalse(result["passed"])
             self.assertFalse(result["graceful"])
-            self.assertEqual(result["errors"], [{"stage": "graceful_stop", "type": "BrokenPipeError"}])
+            self.assertEqual(len(result['errors']), 1)
+            self.assertEqual(result['errors'][0]['stage'], 'graceful_stop')
+            self.assertEqual(result['errors'][0]['type'], 'BrokenPipeError')
+            self.assertIn('BrokenPipeError: fixture', result['errors'][0]['traceback'])
             self.assertEqual(result["cleanup"]["surviving"], [])
             self.assertTrue(child.stdin.closed)
         finally:
@@ -883,7 +1397,10 @@ class FabricDeploymentProbeTests(unittest.TestCase):
             self.assertTrue(transport.closed)
             self.assertTrue(probe.port_free(port))
             self.assertIsNotNone(child.poll())
-            self.assertEqual(failures, [{"stage": "runtime_close", "type": "KeyboardInterrupt"}])
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(failures[0]['stage'], 'runtime_close')
+            self.assertEqual(failures[0]['type'], 'KeyboardInterrupt')
+            self.assertIn('KeyboardInterrupt', failures[0]['traceback'])
             self.assertEqual(cleanup["cleanup"]["surviving"], [])
             self.assertTrue(child.stdin.closed)
         finally:

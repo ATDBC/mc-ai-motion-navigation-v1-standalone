@@ -30,6 +30,7 @@ public final class ClientBehaviorInput extends Input {
     private long acceptedSequence = -1;
     private Sample lastSample;
     private final java.util.ArrayList<Sample> pendingSamples = new java.util.ArrayList<>();
+    private java.util.List<ClientTimingSchedule.Event> previousTimingEvents = java.util.List.of();
 
     public ClientBehaviorInput(ClientRequestGate gate, LongSupplier clock, BooleanSupplier allowed) {
         this(gate, clock, allowed, clock, NO_BEFORE_SAMPLE, NO_ACTIVATION, NO_DIAGNOSTICS);
@@ -54,6 +55,14 @@ public final class ClientBehaviorInput extends Input {
     public ClientBehaviorInput(ClientRequestGate gate, LongSupplier clock, BooleanSupplier allowed,
                                LongSupplier applicationClock, Runnable beforeSample,
                                ActivationObserver activationObserver, SampleObserver observer) {
+        this(gate, clock, allowed, applicationClock, beforeSample, activationObserver, observer, 0L);
+    }
+
+    public ClientBehaviorInput(ClientRequestGate gate, LongSupplier clock, BooleanSupplier allowed,
+                               LongSupplier applicationClock, Runnable beforeSample,
+                               ActivationObserver activationObserver, SampleObserver observer,
+                               long initialSamples) {
+        if (initialSamples < 0) throw new IllegalArgumentException("negative initial sample count");
         this.gate = gate;
         this.clock = java.util.Objects.requireNonNull(clock);
         this.allowed = allowed;
@@ -62,6 +71,7 @@ public final class ClientBehaviorInput extends Input {
         this.activationObserver = java.util.Objects.requireNonNull(activationObserver);
         this.observer = java.util.Objects.requireNonNull(observer);
         this.timing = new ClientTimingSchedule(this.clock, this.allowed);
+        this.samples = initialSamples;
     }
 
     public void bindAcceptedRequest(String episode, long sequence) {
@@ -145,8 +155,14 @@ public final class ClientBehaviorInput extends Input {
 
     public boolean timingResponseReady() { return timing.responseReady(); }
     public boolean timingOwns(long sequence) { return timing.ownsSequence(sequence); }
-    public java.util.List<ClientTimingSchedule.Event> drainTimingEvents() { return timing.drainEvents(); }
-
+    public java.util.List<ClientTimingSchedule.Event> drainTimingEvents() {
+        var current = timing.drainEvents();
+        if (previousTimingEvents.isEmpty()) return current;
+        var result = new java.util.ArrayList<>(previousTimingEvents);
+        result.addAll(current);
+        previousTimingEvents = java.util.List.of();
+        return result;
+    }
     public void reportNotApplied(long movementTick, String episode, long sequence) {
         gate.requireOwnerThread();
         timing.notApplied(movementTick, episode, sequence);
@@ -236,11 +252,24 @@ public final class ClientBehaviorInput extends Input {
         return result;
     }
 
+    long releaseForRespawn() {
+        gate.cancel(acceptedSequence);
+        timing.revokePermission(samples + 1);
+        return acceptedSequence;
+    }
+
+    void inheritSampleHistory(ClientBehaviorInput previous) {
+        pendingSamples.addAll(previous.drainSamples());
+        leasedSamples = previous.leasedSamples;
+        droppedSamples = previous.droppedSamples;
+        previousTimingEvents = previous.drainTimingEvents();
+    }
+
     public void expireOnClientTick() {
         gate.requireOwnerThread();
         // Client ticks continue even when player simulation does not. Do not consume a sample,
         // reset request identity, or clear vanilla's previous edge just for logical exhaustion.
-        if (!allowed.getAsBoolean()) { timing.cancelAll(); clear(); }
+        if (!allowed.getAsBoolean()) { timing.revokePermission(samples + 1); clear(); }
         else if (gate.wallClockExpired(clock.getAsLong()) && !timing.hasFallback()) clear();
     }
 
@@ -281,9 +310,10 @@ public final class ClientBehaviorInput extends Input {
         }
         pendingSamples.add(lastSample);
         observer.accept(lastSample);
-        if (active) {
-            if (!defaultActive) timing.parentSampled(movementTick, acceptedEpisode, acceptedSequence);
-            timing.sampled(movementTick);
-        }
+        // Only the values assigned above are an actual parent sample. Preparation/admission
+        // cannot authorize its default or report window_applied.
+        if (active && !defaultActive) timing.parentSampled(movementTick, acceptedEpisode, acceptedSequence);
+        timing.discardUnsampledParent(movementTick);
+        if (active) timing.sampled(movementTick);
     }
 }

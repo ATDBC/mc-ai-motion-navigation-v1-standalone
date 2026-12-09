@@ -1,0 +1,21 @@
+{
+  "schema": "mc2p.d130-2c-limited-repair.v1",
+  "status": "PARTIAL_STOPPED",
+  "completed": [
+    "parent request identity frozen at first dispatch",
+    "actual window_applied tick frozen",
+    "component close report records source session worker runtime",
+    "route snapshot session driver worker moved before final live anchor",
+    "formal D130 Fabric entry delegates to shared runner when given a phase adapter",
+    "formal D130 Fabric entry fails closed without the missing concrete adapter"
+  ],
+  "not_completed": [
+    "concrete FabricScheduledTrial phase adapter",
+    "top-level Minecraft/Fabric launch",
+    "D130-3 Windows timing and matrix"
+  ],
+  "stop_reason": "A direct copy of the historical D122 Fabric fixture would exceed the approximately 500 line repair bound and create a second setup path.",
+  "fabric_run": false,
+  "targeted_tests": "16/16",
+  "adjacent_tests": "17/17 before a test selector tool error; two selected D123 methods were then boundedly interrupted"
+}

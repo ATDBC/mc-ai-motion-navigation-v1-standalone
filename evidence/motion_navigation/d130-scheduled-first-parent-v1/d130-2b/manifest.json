@@ -1,0 +1,18 @@
+{
+  "schema_version": "mc2p.d130-evidence-manifest.v1",
+  "files": {
+    "green-d116.txt": "eb9e3be3bdd8de9d042a9262668281432f8b61447e35afd13cc6096562792742",
+    "green-targeted.txt": "72e3b0cf28010fa67bfb8adaf488a4b9f9f87438df5c41833977d22008184dd3",
+    "harness-semantic-hashes.json": "bc4751b0fad74362622b2c3128e30a9de236c59bf82888f0e97193244c61f51f",
+    "interrupted-adjacent-heavy.txt": "cedfb1f9d5c26165e12b5efc14bd1cbf74f79dd23fc25f671829ea5c6d8b3353",
+    "interrupted-d123-full.txt": "1db69cc28c7d01f85ad4f8ab6d8479a148098de4df6bf62c127ef3d7f2772990",
+    "README.md": "5f104783e2839366c80af50a462c3c058ba1f571080ce8e08bc31962960fb05d",
+    "red.txt": "7b93ddec02e7d4fee7ed19a85d5049578465613d176cdd26ce7278fd6a25f903",
+    "standalone-config.txt": "0c106526a0ed772e7677d6aa88a776499e1ff1c7b2e5aa166d44b88c25ff9592",
+    "standalone-d130-tests.txt": "2cd292ab00ccf6d4efaa81fd0f57e24fab16250cd1778d1b4f78ffeff44187a1",
+    "standalone-export.txt": "f2c870ee5cf7f0523797eec3b2e7a96c8283ebd36b2a3aeac51748c35262108b",
+    "standalone-verify.txt": "1f475421c1989a042ac1977cd50253dc246ff3784cf37a6ab274865dfe33e67f",
+    "summary.json": "9fcb437975ebda9a2bbaf606449e4e94a415c63048cbd49af6661ed98972158c",
+    "tool-error-invalid-module.txt": "a230e434f8f402f6cb68d261808154d1990b3f560cbed84686030cfa90547f05"
+  }
+}

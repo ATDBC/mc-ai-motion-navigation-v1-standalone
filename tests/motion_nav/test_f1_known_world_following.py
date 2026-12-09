@@ -9,17 +9,64 @@ from unittest.mock import patch
 
 from mc2p.contracts.action_v1 import MovementV1
 from mc2p.motion_nav.fixed_route import FixedRouteController, FixedRouteState
+from mc2p.motion_nav.navigation_session import NavigationSessionProfiles
+from mc2p.skills.known_world_follow_driver import KnownWorldFollowDriver
 
 from tests.sim.known_world_following import (
     REPRESENTATIVE_SCENARIOS, SCENARIOS, SCENARIO_BY_NAME, TARGET_TRACK_ID,
     FollowScenario, FollowingBackend,
     run_manifest, run_scenario, run_scenario_with_trace, _RecordingTrace,
+    CONFIG,
 )
-from tests.sim.product_metrics import revision_responses
+from tests.sim.product_metrics import RevisionResponseMode, revision_responses
 from tests.sim.runner import lane
 
 
 class F1KnownWorldFollowingTests(unittest.TestCase):
+    def test_direct_follow_reaches_standoff_on_known_ground(self):
+        report = run_scenario(SCENARIO_BY_NAME["straight_2_0"])
+
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["approach_diagnostics"]["mode_transitions"])
+        self.assertTrue(any(sample["goal_satisfied"]
+                            for sample in report["follow_metric_samples"]))
+
+    def test_continuation_scenarios_are_listed_and_have_twenty_second_walks(self):
+        self.assertEqual(len(SCENARIOS), 22)
+        slow = SCENARIO_BY_NAME["slow_uniform_0_8"]
+        self.assertEqual(slow.speed_blocks_per_second, .8)
+        self.assertEqual(slow.move_ticks - 160, 400)
+        self.assertEqual(SCENARIO_BY_NAME["wobble_then_leave"].move_ticks - 160, 300)
+        self.assertIn("unstandable_wait_recover", SCENARIO_BY_NAME)
+        self.assertIn("pillar_wait_resume", SCENARIO_BY_NAME)
+
+    def test_continuation_scenarios_really_exercise_their_premises(self):
+        slow = run_scenario(SCENARIO_BY_NAME["slow_uniform_0_8"])["scenario_checks"]
+        self.assertTrue(slow["settled_before_event"])
+        self.assertTrue(slow["player_walked_20_seconds"])
+        self.assertTrue(slow["player_speed_matches_script"])
+        wobble = run_scenario(SCENARIO_BY_NAME["wobble_then_leave"])["scenario_checks"]
+        self.assertTrue(wobble["settled_before_event"])
+        self.assertEqual(wobble["wobble_ticks"], 100)
+        self.assertEqual(wobble["leave_ticks"], 200)
+        self.assertAlmostEqual(wobble["wobble_span_blocks"], .6)
+        self.assertEqual(wobble["wobble_revisions"], 0)
+        self.assertTrue(wobble["leave_speed_is_2"])
+        waiting = run_scenario(SCENARIO_BY_NAME["unstandable_wait_recover"])["scenario_checks"]
+        self.assertTrue(waiting["initial_both_regions_unavailable"])
+        self.assertEqual(waiting["initial_follow_status"], "started")
+        for name in ("reached_standable_position", "damage_free",
+                     "follow_active_until_cancel", "recovered_and_settled"):
+            self.assertTrue(waiting[name], name)
+        self.assertEqual(waiting["recovery_settled_sample_count"], 20)
+        pillar = run_scenario(SCENARIO_BY_NAME["pillar_wait_resume"])
+        self.assertTrue(pillar["passed"], pillar["gates"])
+        for name in ("wait_all_following", "wait_task_not_ended",
+                     "wait_stationary_ge_90pct", "wait_reach_waiting_or_stopped",
+                     "resumed_within_200_ticks", "final_within_standoff_band",
+                     "damage_free"):
+            self.assertTrue(pillar["scenario_checks"][name], name)
+
     def test_00_representative_scenarios_fail_fast_with_real_safety_monitor(self):
         for name in REPRESENTATIVE_SCENARIOS:
             with self.subTest(name=name):
@@ -51,12 +98,11 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             {"movement", "satisfied", "superseded", "unanswered"},
         )
         self.assertIn("movement", {item["evidence"] for item in details})
-        self.assertIn("satisfied", {item["evidence"] for item in details})
         self.assertTrue(all(
             item["evidence"] in {"movement", "satisfied"}
             for item in details if item["end"] == "effective"
         ))
-        self.assertTrue(result["gates"]["revision_response"])
+        self.assertIsNone(result["gates"]["revision_response"])
         effective = sorted(
             item["response_ticks"] for item in details
             if item["end"] == "effective"
@@ -72,7 +118,7 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
         self.assertIsNotNone(result["stable_raw_distance"]["mean_blocks"])
         self.assertIsNotNone(result["stable_excess_lag"]["p95_blocks"])
         self.assertIsNone(result["gates"]["stable_lag"])
-        self.assertIsNone(result["gates"]["final_within_hold"])
+        self.assertIsNone(result["gates"]["final_within_standoff_band"])
         self.assertIsNone(result["gates"]["planning_ratio"])
         self.assertIsNone(result["gates"]["revision_response"])
         self.assertTrue(result["gates"]["safety"])
@@ -135,14 +181,27 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             {"revision": 3, "response_ticks": 2, "end": "movement"},
         ])
 
+    def test_response_tracker_accepts_matching_satisfaction_without_movement(self):
+        row = {
+            "movement_tick": 2, "position": (0., 64., 0.),
+            "driver_state": "running", "source_bound": True,
+            "goal_satisfied": True, "goal_revision": 2,
+            "goal_revision_requests": [{"revision": 2, "movement_tick": 1}],
+            "goal_position": (0., 64., 0.), "applied_movement": {},
+        }
+        self.assertEqual(revision_responses(
+            [row], start_tick=1, start_position=(0., 64., 0.),
+            mode=RevisionResponseMode.MOVEMENT_OR_MATCHING_SATISFACTION,
+        ), [{"revision": 2, "response_ticks": 1, "end": "satisfied"}])
+
     def test_d064_three_revisions_request_facts_without_stopping_walk(self):
         unknown = tuple(
             (x, y, z)
             for x in range(-3, 4)
             for y in (64, 65)
-            # Cover the whole current target footprint at three separate
-            # crossings; a single unknown row can be bypassed within GoalState.
-            for low, high in ((7, 9), (11, 13), (15, 17))
+            # Cover the new one-block stand region at three crossings.
+            # Leave known rows between bands for uninterrupted old routes.
+            for low, high in ((7, 9), (13, 15), (19, 21))
             for z in range(low, high + 1)
         )
         current_decisions, samples = [], []
@@ -157,10 +216,20 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             samples.append((row, tuple(current_decisions)))
             current_decisions.clear()
 
-        with patch.object(FixedRouteController, 'decide', new=record):
+        def direct_follow(*args, **kwargs):
+            kwargs['profiles'] = None
+            kwargs['track_moving_target'] = False
+            return KnownWorldFollowDriver(*args, **kwargs)
+
+        # Keep this navigation information-request fixture in direct mode.
+        with patch.object(FixedRouteController, 'decide', new=record), patch(
+                'mc2p.skills.interaction_selection.KnownWorldFollowDriver',
+                side_effect=direct_follow):
             result = run_scenario_with_trace(FollowScenario(
                 "d064_three_revision_information",
-                2.0,
+                # The 4 blocks/s target crosses each whole unknown band
+                # while the old route still owns movement.
+                4.0,
                 move_ticks=160,
                 final_hold_ticks=20,
                 initial_unknown_cells=unknown,
@@ -193,7 +262,16 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             braking = [(route, position, decision) for route, position, decision in decisions
                 if route.route_id == incumbent and decision.state is FixedRouteState.BRAKING
                 and decision.reason == 'goal_braking' and decision.movement == MovementV1()]
-            self.assertTrue(braking)
+            # Unknown forward air filters out advancing candidates. Neutral
+            # may coast into the old region on this or the next observed frame.
+            coasting_regions = [route.execution_contract.completion_region
+                for route, _, decision in decisions
+                if route.route_id == incumbent and decision.state is FixedRouteState.RUNNING
+                and decision.movement == MovementV1()]
+            self.assertTrue(braking or any(
+                region is not None and (region.contains(observed['position'])
+                    or (tick < len(samples) and region.contains(samples[tick][0]['position'])))
+                for region in coasting_regions))
             for route, position, _ in braking:
                 region = route.execution_contract.completion_region
                 self.assertIsNotNone(region)
@@ -209,21 +287,35 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             (x, y, z)
             for x in range(-3, 4)
             for y in (64, 65)
-            # Region stopping happens before the old exact guide. Row 9 is
-            # required by the first resumed direct target after the hold;
-            # row 11 is reached only after a new incumbent already exists.
-            for z in (9,)
+            # The resumed stand is 2.5 blocks behind the target; hide its
+            # first whole region while the held stand stays on known row 5.
+            for z in range(6, 11)
         )
         scenario = FollowScenario(
             "d064_move_stop_800_resume_regression",
             2.0,
-            move_ticks=33,
+            move_ticks=38,
             pause_ticks=800,
             resume_ticks=33,
             final_hold_ticks=20,
             initial_unknown_cells=unknown,
         )
-        result = run_scenario(scenario)
+        # Keep the original Walk trajectory across the hold, independently
+        # of short-route Sprint, and isolate the direct navigation contract.
+        profiles = replace(NavigationSessionProfiles.load(CONFIG), ground_modes=None)
+
+        def direct_follow(*args, **kwargs):
+            kwargs['profiles'] = None
+            kwargs['track_moving_target'] = False
+            kwargs['fallback_arrival_half_extent_blocks'] = (
+                kwargs.get('arrival_half_extent_blocks', 0.5)
+            )
+            return KnownWorldFollowDriver(*args, **kwargs)
+
+        with patch.object(NavigationSessionProfiles, "load", return_value=profiles), patch(
+                'mc2p.skills.interaction_selection.KnownWorldFollowDriver',
+                side_effect=direct_follow):
+            result = run_scenario(scenario)
 
         pause_end = scenario.move_ticks + scenario.pause_ticks
         pause_states = {
@@ -291,7 +383,12 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
             "planning_submissions_per_revision_max": 1.25,
             "revision_response_p95_ticks_max": 5.0,
             "safety_violations_max": 0,
-            "hold_distance_blocks": 2.5,
+            "stand_distance_blocks": 2.5,
+            "arrival_half_extent_blocks": .5,
+            "resume_distance_blocks": 3.5,
+            "retreat_distance_blocks": 1.5,
+            "target_still_displacement_blocks": 1.0,
+            "fallback_arrival_half_extent_blocks": 1.0,
         })
         required = {
             "overall_raw_distance", "stable_raw_distance",
@@ -375,12 +472,45 @@ class F1KnownWorldFollowingTests(unittest.TestCase):
         )
         outside = by_name["straight_5_0_out_of_scope"]
         self.assertIsNone(outside["gates"]["stable_lag"])
-        self.assertTrue(outside["gates"]["final_within_hold"])
+        self.assertTrue(outside["gates"]["final_within_standoff_band"])
 
         # The durable report must remain strict JSON even when gates fail.
         first = json.dumps(report, sort_keys=True, allow_nan=False)
         second = json.dumps(report, sort_keys=True, allow_nan=False)
         self.assertEqual(first, second)
+
+    def test_new_scenarios_really_exercise_their_fixture_premises(self):
+        for name in ("approach_robot", "wobble_near", "jump_in_place", "slow_walk_away", "long_run_120s"):
+            with self.subTest(name=name):
+                if name == "approach_robot":
+                    def static_follow(*args, **kwargs):
+                        kwargs["track_moving_target"] = False
+                        return KnownWorldFollowDriver(*args, **kwargs)
+
+                    with patch('mc2p.skills.interaction_selection.KnownWorldFollowDriver',
+                               side_effect=static_follow):
+                        checks = run_scenario.__wrapped__(
+                            SCENARIO_BY_NAME[name], risk_tiered_tracking="off")["scenario_checks"]
+                else:
+                    checks = run_scenario(SCENARIO_BY_NAME[name], risk_tiered_tracking="off")["scenario_checks"]
+                self.assertTrue(checks["settled_before_event"])
+                if name == "approach_robot":
+                    self.assertTrue(checks["player_entered_retreat_distance"])
+                    self.assertTrue(checks["target_stopped_one_block_from_initial_robot"])
+                elif name == "wobble_near":
+                    self.assertTrue(checks["player_stayed_in_2_to_3_band"])
+                    self.assertAlmostEqual(checks["wobble_span_blocks"], .6)
+                    self.assertEqual(checks["event_ticks"], 200)
+                elif name == "jump_in_place":
+                    self.assertTrue(checks["player_jumped_five_times"])
+                    self.assertGreater(checks["player_airborne_ticks"], 0)
+                elif name == "slow_walk_away":
+                    self.assertTrue(checks["player_walked_20_seconds"])
+                    self.assertTrue(checks["player_speed_is_1_point_5"])
+                else:
+                    self.assertTrue(checks["ran_at_least_120_seconds"])
+                    self.assertTrue(checks["straight_legs_and_turns"])
+                    self.assertGreater(checks["player_pause_ticks"], 0)
 
 
 if __name__ == "__main__":

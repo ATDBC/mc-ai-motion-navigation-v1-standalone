@@ -7,7 +7,12 @@ import math
 from typing import Mapping
 
 from mc2p.contracts.common import ContractViolation, require_identifier, require_nonnegative_int
-from mc2p.motion_nav.world_model import Aabb, BlockPos, WorldSessionId
+from mc2p.motion_nav.world_model import Aabb, BlockPos, WorldSessionId, _position
+
+
+def food_allows_sprint(food_points: int) -> bool:
+    """Whether food alone permits sprinting, before any ability exemptions."""
+    return food_points >= 7
 
 
 class StateBuildStatus(StrEnum):
@@ -107,6 +112,8 @@ class PhysicsState:
     flying: bool
     allow_flying: bool
     is_using_item: bool = False
+    # The vanilla support owner can survive one tick after the feet leave its box.
+    supporting_block_pos: BlockPos | None = None
 
     def __post_init__(self) -> None:
         require_identifier(self.ruleset_id, "ruleset id")
@@ -116,6 +123,8 @@ class PhysicsState:
         require_nonnegative_int(self.movement_tick_id, "movement tick id")
         _finite_tuple(self.position, 3, "position")
         _finite_tuple(self.velocity_blocks_per_tick, 3, "velocity")
+        if self.supporting_block_pos is not None:
+            _position(self.supporting_block_pos)
         for name in ("yaw_radians", "pitch_radians", "body_width", "body_height",
                      "fall_distance_blocks", "movement_speed_attribute", "step_height_blocks",
                      "gravity_attribute", "jump_strength_attribute", "saturation_points"):
@@ -150,7 +159,7 @@ class PhysicsState:
         return Aabb(x - half, y, z - half, x + half, y + self.body_height, z + half)
 
     def to_mapping(self) -> dict:
-        return {
+        result = {
             "ruleset_id": self.ruleset_id, "state_schema": self.state_schema,
             "session": self.session.value, "movement_tick_id": self.movement_tick_id,
             "position": list(self.position), "velocity_blocks_per_tick": list(self.velocity_blocks_per_tick),
@@ -174,6 +183,9 @@ class PhysicsState:
             "flying": self.flying, "allow_flying": self.allow_flying,
             "is_using_item": self.is_using_item,
         }
+        if self.supporting_block_pos is not None:
+            result["supporting_block_pos"] = list(self.supporting_block_pos)
+        return result
 
     @classmethod
     def from_mapping(cls, value: Mapping) -> "PhysicsState":
@@ -183,6 +195,8 @@ class PhysicsState:
         data["session"] = WorldSessionId(data["session"])
         data["position"] = tuple(data["position"])
         data["velocity_blocks_per_tick"] = tuple(data["velocity_blocks_per_tick"])
+        if data.get("supporting_block_pos") is not None:
+            data["supporting_block_pos"] = tuple(data["supporting_block_pos"])
         data["status_effects"] = tuple(PhysicsEffect(**item) for item in data["status_effects"])
         try:
             return cls(**data)
@@ -305,6 +319,8 @@ class StepResult:
     unsupported_reasons: tuple[str, ...] = ()
     invalid_reasons: tuple[str, ...] = ()
     resource_update: ResourceUpdate | None = None
+    # Unlike geometry and contact misses, these cells affect only movement coefficients.
+    missing_material_cells: tuple[BlockPos, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.status) is not CalculationStatus:
@@ -313,6 +329,10 @@ class StepResult:
             raise ContractViolation("only a complete physics step can carry next_state")
         if self.status is CalculationStatus.NEEDS_WORLD and not self.missing_cells:
             raise ContractViolation("NEEDS_WORLD requires missing cells")
+        if self.missing_material_cells and (
+                self.status is not CalculationStatus.NEEDS_WORLD
+                or self.missing_material_cells != self.missing_cells):
+            raise ContractViolation("material-only misses must identify all missing cells")
         if self.status is CalculationStatus.UNSUPPORTED and not self.unsupported_reasons:
             raise ContractViolation("UNSUPPORTED requires reasons")
         if self.status is CalculationStatus.INVALID_INPUT and not self.invalid_reasons:

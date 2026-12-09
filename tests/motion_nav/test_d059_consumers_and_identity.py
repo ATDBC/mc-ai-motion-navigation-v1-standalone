@@ -1,6 +1,8 @@
 """D059-D consumer, identity, and same-frame safety contracts."""
 from __future__ import annotations
 
+from mc2p.motion_nav.actions.profiles import ActionProfiles
+
 from dataclasses import replace
 import unittest
 from unittest.mock import patch, PropertyMock
@@ -111,9 +113,7 @@ def _oracle_session(*, exact_terminal: bool):
     adapter = NavigationObservationAdapter()
     session = NavigationSession(
         "d059-consumer-session",
-        NavigationSessionProfiles(
-            ordinary_profile(), jump_profile(), step_profile(),
-        ),
+        NavigationSessionProfiles(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()})),
         planner_worker=_InlinePlanner(),
         clock_ns=lambda: 1_000_000_000,
     )
@@ -202,9 +202,7 @@ class D059ConsumersAndIdentityTests(unittest.TestCase):
             goal_revision=1,
         )
         initial = make_frame(world, 2, candidate.path[0].position)
-        executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         executor.start(route.action_route, initial)
         control = RouteControl(route, executor)
         supervisor = ExecutionSupervisor()
@@ -377,9 +375,7 @@ class D059ConsumersAndIdentityTests(unittest.TestCase):
         with self.assertRaises(ContractViolation):
             RouteControl(route, executor, route_mismatch)
 
-        other_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        other_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         other_executor.start(
             route.action_route,
             make_frame(world, 2, candidate.path[0].position),
@@ -402,13 +398,9 @@ class D059ConsumersAndIdentityTests(unittest.TestCase):
             goal_revision=2,
         )
         current = make_frame(world, 2, first_candidate.path[0].position)
-        first_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        first_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         first_executor.start(first_route.action_route, current)
-        second_executor = ActionRouteExecutor(
-            ordinary_profile(), jump_profile(), step_profile(),
-        )
+        second_executor = ActionRouteExecutor(ordinary_profile(), ActionProfiles({'jump_up': jump_profile(), 'step': step_profile()}))
         second_executor.start(second_route.action_route, current)
         supervisor = ExecutionSupervisor()
         ledger = InputApplicationLedger()
